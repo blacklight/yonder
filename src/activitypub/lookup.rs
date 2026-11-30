@@ -332,8 +332,13 @@ pub(crate) struct FetchedDoc {
 pub(crate) enum RemoteFetch {
     /// 2xx with a parseable JSON body.
     Doc(FetchedDoc),
-    /// 404/410, or the URL can never be fetched (SSRF guard) —
-    /// retrying won't help.
+    /// 410 — the origin explicitly deleted the object. Kept distinct
+    /// from 404 because 404 can also mean "not visible to this
+    /// fetcher" for audience-restricted objects. The final URL lets
+    /// callers verify redirects did not leave the object origin.
+    Deleted { final_url: String },
+    /// 404, or the URL can never be fetched (SSRF guard, dead host) —
+    /// retrying won't help, but this is not proof of deletion.
     Gone,
     /// 429 — the remote is throttling us. Callers that retry inline
     /// (outbox sync) back off first; everything else can treat it like
@@ -375,8 +380,8 @@ pub(crate) fn unreachable_host_error(e: &ActivityPubError) -> bool {
 /// too. `RemoteFetch::Failed` when the instance actor lacks key
 /// material or signing fails.
 pub(crate) async fn fetch_remote_object_detailed(ap: &ApContext, url: &str) -> Result<RemoteFetch> {
-    fetch_remote_object_detailed_bounded(
-        ap,
+    fetch_remote_object_detailed_core(
+        &ap.core,
         url,
         std::time::Duration::from_secs(ap.core.config.federation.request_timeout_seconds),
     )
@@ -392,7 +397,18 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<RemoteFetch> {
-    let actor = super::actors::load_local_actor(&ap.core.db, super::actors::INSTANCE_USERNAME)
+    fetch_remote_object_detailed_core(&ap.core, url, timeout).await
+}
+
+/// Signed GET for callers that only hold [`super::ApCore`]. The key ids
+/// are derived from the canonical instance actor URI rather than the
+/// multi-handler mirror, so the wire identity is identical.
+pub(crate) async fn fetch_remote_object_detailed_core(
+    core: &super::ApCore,
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<RemoteFetch> {
+    let actor = super::actors::load_local_actor(&core.db, super::actors::INSTANCE_USERNAME)
         .await?
         .ok_or_else(|| Error::Internal("instance actor missing".to_string()))?;
     let Some(pem) = &actor.private_key_pem else {
@@ -406,7 +422,8 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
     // URI as the `self` link, and remote instances (Mastodon
     // authorized_fetch) reject a keyId that dereferences to a *different*
     // actor URI than the WebFinger loopback returns.
-    let key_id = ap.multi.instance.key_id.clone();
+    let instance_actor_id = format!("{}/ap/actor", core.base_url.trim_end_matches('/'));
+    let key_id = format!("{instance_actor_id}#main-key");
     let ed25519 = actor
         .ed25519_private_key_pem
         .as_deref()
@@ -414,12 +431,12 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
         .transpose()
         .map_err(|e| Error::Validation(format!("invalid instance ed25519 key: {e}")))?
         .map(|key| pubby_sdk::crypto::Ed25519Identity {
-            key_id: format!("{}#ed25519-key", ap.multi.instance.actor_id),
+            key_id: format!("{instance_actor_id}#ed25519-key"),
             key,
         });
-    let user_agent = ap.core.config.federation.user_agent.clone();
-    let scheme = ap.core.config.federation.signature_scheme.into();
-    let http = super::delivery::http_client_with_timeout(ap, timeout);
+    let user_agent = core.config.federation.user_agent.clone();
+    let scheme = core.config.federation.signature_scheme.into();
+    let http = super::delivery::http_client_core_with_timeout(core, timeout);
     let url = url.to_string();
     Ok(sync_call(move || {
         let base_headers: HashMap<String, String> = [
@@ -465,8 +482,14 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
                     RemoteFetch::Failed
                 }
             },
-            Ok(resp) if resp.status == 404 || resp.status == 410 => {
-                tracing::debug!(status = resp.status, url = %url, "remote object gone");
+            Ok(resp) if resp.status == 410 => {
+                tracing::debug!(status = resp.status, url = %url, "remote object deleted");
+                RemoteFetch::Deleted {
+                    final_url: resp.final_url,
+                }
+            }
+            Ok(resp) if resp.status == 404 => {
+                tracing::debug!(status = resp.status, url = %url, "remote object not found");
                 RemoteFetch::Gone
             }
             Ok(resp) if resp.status == 429 => {
@@ -478,8 +501,8 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
                 RemoteFetch::Failed
             }
             Err(e) => {
-                // The SSRF guard's refusal is permanent — the URL can
-                // never be fetched, same as a 410 on the wire.
+                // The SSRF guard's refusal is permanent — retrying can
+                // never fetch the URL, though this is not deletion proof.
                 if super::delivery::permanent_delivery_error(&e) || unreachable_host_error(&e) {
                     tracing::warn!(error = %e, url = %url, "remote object unfetchable");
                     RemoteFetch::Gone

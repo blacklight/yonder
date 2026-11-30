@@ -227,7 +227,9 @@ async fn resolve_outbox_url(
             }
             Ok(lookup::actor_collection_uri(&fetched.doc, "outbox"))
         }
-        RemoteFetch::Gone => Err(Error::NotFound("remote actor".to_string())),
+        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => {
+            Err(Error::NotFound("remote actor".to_string()))
+        }
         RemoteFetch::RateLimited | RemoteFetch::Failed => Err(Error::Internal(format!(
             "remote actor fetch failed: {actor_id}"
         ))),
@@ -328,7 +330,9 @@ async fn run(
     };
     let root = match fetch_doc(ap, &outbox_url, deadline).await? {
         RemoteFetch::Doc(fetched) => fetched.doc,
-        RemoteFetch::Gone => return Err(Error::NotFound("remote outbox".to_string())),
+        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => {
+            return Err(Error::NotFound("remote outbox".to_string()))
+        }
         RemoteFetch::RateLimited | RemoteFetch::Failed => {
             return Err(Error::Internal(format!(
                 "remote outbox unreachable: {outbox_url}"
@@ -355,9 +359,10 @@ async fn run(
                         fetched.doc
                     }
                     // A dead page keeps what we have — partial report.
-                    RemoteFetch::Gone | RemoteFetch::RateLimited | RemoteFetch::Failed => {
-                        break 'pages
-                    }
+                    RemoteFetch::Gone
+                    | RemoteFetch::Deleted { .. }
+                    | RemoteFetch::RateLimited
+                    | RemoteFetch::Failed => break 'pages,
                 }
             }
         };
@@ -526,6 +531,9 @@ async fn ingest_announce(
     let activity = pubby_sdk::Activity::from_json(item);
     if activity.actor != actor_id {
         return Ok(false);
+    }
+    if crate::groups::announce::ingest_announce(&ap.core, &activity).await? {
+        return Ok(true);
     }
     let Some(uri) = crate::interactions::object_uri(item.get("object")) else {
         return Ok(false);

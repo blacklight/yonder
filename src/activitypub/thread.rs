@@ -296,7 +296,7 @@ async fn fetch(ap: &ApContext, url: &str, walk: &mut Walk) -> Result<Fetch> {
     walk.fetches += 1;
     match outbox::fetch_doc(ap, url, walk.deadline).await? {
         RemoteFetch::Doc(f) => Ok(Fetch::Doc(f.doc, f.url)),
-        RemoteFetch::Gone => Ok(Fetch::Gone),
+        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => Ok(Fetch::Gone),
         RemoteFetch::RateLimited | RemoteFetch::Failed => Ok(Fetch::Transient),
     }
 }
@@ -507,7 +507,7 @@ pub(crate) async fn expand_replies(
                         }
                         // A permanently dead page keeps what we have;
                         // a retry can't heal it, so it isn't partial.
-                        RemoteFetch::Gone => break,
+                        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => break,
                     }
                 }
             };

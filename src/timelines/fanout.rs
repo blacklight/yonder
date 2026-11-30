@@ -134,6 +134,52 @@ async fn local_follower_ids(db: &PgPool, author_id: i64, batch_size: i64) -> Res
     Ok(ids)
 }
 
+/// Local followers of the verified group associated with a status,
+/// batched like author followers. One group row is supported per
+/// status; an absent/unverified/audience-only row yields nobody. The
+/// visibility condition composes the shared [`posts::followers_only_gate`]
+/// with the follows row as the viewer expression — the author-follow
+/// branch it adds only re-selects accounts the author fan-out already
+/// covers, so the union in `add` is unchanged.
+async fn local_group_follower_ids(
+    db: &PgPool,
+    status_id: i64,
+    batch_size: i64,
+) -> Result<Vec<i64>> {
+    let mut ids = Vec::new();
+    let mut after = 0i64;
+    loop {
+        let batch: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT fl.account_id FROM status_groups sg \
+             JOIN statuses s ON s.id = sg.status_id \
+             JOIN follows fl ON fl.target_account_id = sg.group_id \
+             JOIN accounts a ON a.id = fl.account_id \
+             JOIN accounts ga ON ga.id = sg.group_id \
+               AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
+             WHERE sg.status_id = $1 AND a.domain IS NULL \
+               AND sg.source IN ('local','announce') \
+               AND (s.visibility IN ('public','unlisted') \
+                    OR (s.visibility IN ('followers_only','private') AND {})) \
+               AND fl.account_id > $2 \
+             ORDER BY fl.account_id LIMIT $3",
+            crate::posts::followers_only_gate("s", "fl.account_id")
+        ))
+        .bind(status_id)
+        .bind(after)
+        .bind(batch_size)
+        .fetch_all(db)
+        .await?;
+        match batch.last() {
+            Some(last) => {
+                after = *last;
+                ids.extend(batch);
+            }
+            None => break,
+        }
+    }
+    Ok(ids)
+}
+
 /// The fan-out writer: `ZADD` the status into every local follower's
 /// home index plus the index of each tag follower (epic 20 — followed
 /// hashtags land in home), trimming each to `home_max_entries`.
@@ -163,6 +209,15 @@ pub async fn add(
     .fetch_all(db)
     .await?;
     followers.extend(tag_followers);
+    // Verified group posts reach the group's local followers even when
+    // they do not follow the author. Bare `audience` claims never fan
+    // out; private-community posts qualify only when their stored
+    // addressing really named the group followers collection.
+    let group_followers =
+        local_group_follower_ids(db, status_id, config.fanout_batch_size as i64).await?;
+    followers.extend(group_followers);
+    followers.sort_unstable();
+    followers.dedup();
     let Some(created_at) =
         sqlx::query_scalar::<_, DateTime<Utc>>("SELECT created_at FROM statuses WHERE id = $1")
             .bind(status_id)

@@ -2255,3 +2255,4146 @@ async fn multipart_patch_rejects_invalid_booleans() {
     assert!(!locked);
     assert!(!discoverable);
 }
+
+async fn post_status(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+    request(app, "POST", "/api/v1/statuses", Some(token), Some(body)).await
+}
+
+async fn post_status_with_idempotency(
+    app: &Router,
+    token: &str,
+    key: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/statuses")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header("idempotency-key", key)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+}
+
+/// Section 10/idempotency: group targeting is part of the effective
+/// payload. Reusing a key with only `group_id` changed is a mismatch,
+/// not a replay of the post in the wrong community.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_id_is_part_of_status_idempotency_fingerprint() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "idemowner").await;
+    let first = create_group(&env.app, &owner, "idemone", false).await;
+    let second = create_group(&env.app, &owner, "idemtwo", false).await;
+    let first_id: i64 = first["id"].as_str().unwrap().parse().unwrap();
+    let second_id: i64 = second["id"].as_str().unwrap().parse().unwrap();
+    let key = uuid::Uuid::new_v4().to_string();
+    let (status, body) = post_status_with_idempotency(
+        &env.app,
+        &owner,
+        &key,
+        json!({"status": "same text", "group_id": first_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, replay) = post_status_with_idempotency(
+        &env.app,
+        &owner,
+        &key,
+        json!({"status": "same text", "group_id": first_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["id"], body["id"]);
+    let (status, mismatch) = post_status_with_idempotency(
+        &env.app,
+        &owner,
+        &key,
+        json!({"status": "same text", "group_id": second_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mismatch}");
+}
+
+/// Section 10: a local group post is a titled `Page` scoped to the
+/// group, the local group boost/Announce is stored, and replies inherit
+/// the association without mentioning the group again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_group_post_serializes_page_and_announces() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let group = create_group(&env.app, &owner, "rust", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let remote_follower = insert_remote_actor(
+        &env.state.db,
+        "remote-follower.example",
+        "watcher",
+        "https://remote-follower.example/users/watcher",
+        "Person",
+        None,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO follows (account_id, target_account_id, inbox, shared_inbox)          VALUES ($1,$2,'https://remote-follower.example/users/watcher/inbox',                  'https://remote-follower.example/inbox')",
+    )
+    .bind(remote_follower)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    // A long-form account default is not an explicit article/event
+    // post-type conflict: group posts still use their own Page/Note
+    // shape instead of failing validation.
+    let (status, settings) = request(
+        &env.app,
+        "PATCH",
+        "/api/v1/yonder/settings",
+        Some(&owner),
+        Some(json!({"default_post_type": "article"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "First line\n\nBody of the post", "group_id": group_id, "language": "en"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let (object_type, title, uri): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT object_type, title, uri FROM statuses WHERE id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(object_type.as_deref(), Some("Page"));
+    assert_eq!(title.as_deref(), Some("First line"));
+    let (source, followers_addressed): (String, bool) = sqlx::query_as(
+        "SELECT source, followers_addressed FROM status_groups WHERE status_id=$1 AND group_id=$2",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(source, "local");
+    assert!(!followers_addressed);
+
+    let boost_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boost_id.is_some(), "the local group boost row is missing");
+    let announce_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        announce_count, 2,
+        "expected the Create-wrapping Announce and its bare-object twin"
+    );
+    let group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let delivered: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT a.activity_id) FROM deliveries d JOIN activities a ON a.id=d.activity_id          WHERE a.type='Announce' AND a.actor_id=$1            AND d.inbox_url IN ('https://remote-follower.example/inbox',                                'https://remote-follower.example/users/watcher/inbox')",
+    )
+    .bind(&group_actor)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        delivered, 2,
+        "both Announce variants were not queued for the remote follower"
+    );
+
+    // Lemmy compatibility: the twin Announce carries the bare,
+    // dereferenceable content object under its own activity id, with
+    // the same addressing as the Create-wrapping form.
+    let wrapped: Value = sqlx::query_scalar(
+        "SELECT a.object FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1 AND a.object->'object'->>'type' = 'Create'",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let bare: Value = sqlx::query_scalar(
+        "SELECT a.object FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1 AND a.object->'object'->>'type' = 'Page'",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(bare["type"], "Announce");
+    assert_eq!(bare["actor"], json!(group_actor));
+    assert_eq!(bare["object"]["type"], "Page");
+    assert_eq!(bare["object"]["id"], json!(uri.as_deref().unwrap()));
+    assert_eq!(bare["to"], wrapped["to"], "the twin shares the addressing");
+    assert_eq!(bare["cc"], wrapped["cc"], "the twin shares the addressing");
+    assert_eq!(
+        bare["id"].as_str().unwrap(),
+        format!("{}-bare", wrapped["id"].as_str().unwrap()),
+        "the twin needs its own activity id"
+    );
+
+    let object_path = uri.unwrap().replace(BASE, "");
+    let (status, object) = raw_get(&env.app, &object_path, "application/activity+json").await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["type"], "Page");
+    assert_eq!(object["name"], "First line");
+    assert_eq!(object["nameMap"]["en"], "First line");
+    assert_eq!(object["audience"], json!(group_actor));
+    assert!(object["cc"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(group_actor)));
+
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "reply without a mention", "in_reply_to_id": status_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let (reply_group, reply_type): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT sg.group_id, s.object_type FROM statuses s \
+         LEFT JOIN status_groups sg ON sg.status_id=s.id WHERE s.id=$1",
+    )
+    .bind(reply_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(reply_group, Some(group_id));
+    assert_eq!(reply_type.as_deref(), Some("Note"));
+    let (status, reply_edit) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{reply_id}"),
+        Some(&owner),
+        Some(json!({"status": "edited reply"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply_edit}");
+    let edited_reply_type: Option<String> =
+        sqlx::query_scalar("SELECT object_type FROM statuses WHERE id=$1")
+            .bind(reply_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(edited_reply_type.as_deref(), Some("Note"));
+
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "secret", "visibility": "direct", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "vote",
+            "group_id": group_id,
+            "poll": {"options": ["yes", "no"], "expires_in": 3600}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // The content warning becomes the title of a titled group post and
+    // is cleared as a CW; an explicitly titled empty body is valid.
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "", "spoiler_text": "CW title", "sensitive": true, "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cw_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let (title, spoiler, sensitive): (Option<String>, Option<String>, bool) =
+        sqlx::query_as("SELECT title, spoiler_text, sensitive FROM statuses WHERE id=$1")
+            .bind(cw_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(title.as_deref(), Some("CW title"));
+    assert_eq!(spoiler, None);
+    assert!(sensitive);
+
+    // The CW post above is group content too, so Update/Delete counts
+    // are relative rather than absolute.
+    let announces_before_edit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    // Edits keep the stored group targeting even when the client does
+    // not resubmit `group_id`, and local groups re-announce the Update.
+    let (status, edit) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{status_id}"),
+        Some(&owner),
+        Some(json!({"status": "Edited title\n\nEdited body"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edit}");
+    let edited_type: Option<String> =
+        sqlx::query_scalar("SELECT object_type FROM statuses WHERE id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(edited_type.as_deref(), Some("Page"));
+    let announce_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        announce_count,
+        announces_before_edit + 1,
+        "the edit adds exactly one group Announce"
+    );
+
+    // The author Delete is re-announced and the group's amplification
+    // of the deleted object is tombstoned.
+    let (status, delete) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/statuses/{status_id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{delete}");
+    let announce_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        announce_count,
+        announces_before_edit + 2,
+        "the delete adds exactly one more group Announce"
+    );
+    let boost_tombstoned: bool = sqlx::query_scalar(
+        "SELECT tombstone FROM statuses WHERE account_id=$1 AND reblog_of_id=$2",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boost_tombstoned);
+}
+
+/// Sections 10–11: a locked group forces `followers_only` addressed to
+/// the group followers collection; group followers can read and receive
+/// the post even when they do not follow the author, while outsiders cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_group_post_is_visible_and_fanned_out_to_group_followers() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let member_token = register(&env.app, "member").await;
+    let outsider_token = register(&env.app, "outsider").await;
+    let group = create_group(&env.app, &owner, "closedrust", true).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let owner_id = account_id(&env.state.db, "owner").await;
+    let member_id = account_id(&env.state.db, "member").await;
+    let outsider_id = account_id(&env.state.db, "outsider").await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // `local` is not a safe escape hatch for a private community: it
+    // would expose the post to every local outsider, while rewriting it
+    // to `followers_only` would federate content the author marked as
+    // instance-only. Reject the contradictory combination instead.
+    let (status, local_body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "instance only", "visibility": "local", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{local_body}");
+
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "private community post", "visibility": "public", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let (visibility, followers_addressed): (String, bool) = sqlx::query_as(
+        "SELECT s.visibility, sg.followers_addressed FROM statuses s \
+         JOIN status_groups sg ON sg.status_id=s.id WHERE s.id=$1",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(visibility, "followers_only");
+    assert!(followers_addressed);
+
+    let stored = yonder::posts::load(&env.state.db, status_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        yonder::posts::can_see(&env.state.db, &stored, Some(member_id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !yonder::posts::can_see(&env.state.db, &stored, Some(outsider_id))
+            .await
+            .unwrap()
+    );
+
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        status_id,
+        owner_id,
+    )
+    .await
+    .unwrap();
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let member_score: Option<f64> = conn
+        .zscore(
+            yonder::timelines::fanout::home_key(&env.state.redis, member_id),
+            status_id,
+        )
+        .await
+        .unwrap();
+    let outsider_score: Option<f64> = conn
+        .zscore(
+            yonder::timelines::fanout::home_key(&env.state.redis, outsider_id),
+            status_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        member_score.is_some(),
+        "group follower home index missed the post"
+    );
+    assert!(
+        outsider_score.is_none(),
+        "outsider home index received the private post"
+    );
+
+    // Home SQL revalidation agrees with the index write.
+    let (status, home) = request(
+        &env.app,
+        "GET",
+        "/api/v1/timelines/home",
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert!(home.as_array().unwrap().iter().any(|item| {
+        item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+            || item["reblog"]["id"]
+                .as_str()
+                .and_then(|id| id.parse::<i64>().ok())
+                == Some(status_id)
+    }));
+    let (_, outsider_home) = request(
+        &env.app,
+        "GET",
+        "/api/v1/timelines/home",
+        Some(&outsider_token),
+        None,
+    )
+    .await;
+    assert!(!outsider_home.as_array().unwrap().iter().any(|item| {
+        item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+            || item["reblog"]["id"]
+                .as_str()
+                .and_then(|id| id.parse::<i64>().ok())
+                == Some(status_id)
+    }));
+
+    // Context uses the same gate: a group follower sees the private
+    // ancestor of a reply, an outsider does not.
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "private thread reply", "in_reply_to_id": status_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let (_, member_context) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{reply_id}/context"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert!(member_context["ancestors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| {
+            item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+        }));
+    let (outsider_context_status, outsider_context) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{reply_id}/context"),
+        Some(&outsider_token),
+        None,
+    )
+    .await;
+    assert!(
+        outsider_context_status == StatusCode::NOT_FOUND
+            || !outsider_context["ancestors"]
+                .as_array()
+                .is_some_and(|ancestors| ancestors.iter().any(|item| {
+                    item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+                })),
+        "outsider context exposed the private ancestor: {outsider_context}"
+    );
+
+    // Notification filtering reuses the predicate too. The row is
+    // inserted directly so this tests visibility rather than mention
+    // fan-out (a real mention would independently widen visibility).
+    sqlx::query(
+        "INSERT INTO notifications (account_id, from_account_id, type, status_id)          VALUES ($1,$2,'favourite',$3)",
+    )
+    .bind(member_id)
+    .bind(owner_id)
+    .bind(status_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (status, notifications) = request(
+        &env.app,
+        "GET",
+        "/api/v1/notifications",
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{notifications}");
+    assert!(
+        notifications.as_array().unwrap().iter().any(|item| {
+            item["status"]["id"]
+                .as_str()
+                .and_then(|id| id.parse::<i64>().ok())
+                == Some(status_id)
+        }),
+        "{notifications}"
+    );
+
+    // Search exposes the private group post to the group follower and
+    // hides it from the outsider.
+    let (_, member_search) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=private%20community%20post&type=statuses",
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert!(member_search["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| {
+            item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+        }));
+    let (_, outsider_search) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=private%20community%20post&type=statuses",
+        Some(&outsider_token),
+        None,
+    )
+    .await;
+    assert!(!outsider_search["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| {
+            item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(status_id)
+        }));
+}
+
+// ---------------------------------------------------------------------------
+// Sections 9–11: inbound group federation.
+
+fn activity_with_addressing(
+    ty: &str,
+    actor: &str,
+    object: Value,
+    to: Vec<String>,
+    cc: Vec<String>,
+) -> (pubby_sdk::Activity, Value) {
+    let activity = pubby_sdk::Activity {
+        id: format!(
+            "{}/activities/{}",
+            actor.trim_end_matches('/'),
+            uuid::Uuid::new_v4()
+        ),
+        activity_type: ty.to_string(),
+        actor: actor.to_string(),
+        object: object.clone(),
+        to: to.clone(),
+        cc: cc.clone(),
+        published: None,
+        signature: None,
+        audience: Vec::new(),
+    };
+    let raw = json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": activity.id,
+        "type": ty,
+        "actor": actor,
+        "object": object,
+        "to": to,
+        "cc": cc,
+    });
+    (activity, raw)
+}
+
+async fn insert_remote_actor(
+    db: &PgPool,
+    domain: &str,
+    username: &str,
+    actor_id: &str,
+    actor_type: &str,
+    followers: Option<&str>,
+) -> i64 {
+    let inbox = format!("{}/inbox", actor_id.trim_end_matches('/'));
+    let mut actor_data = json!({
+        "id": actor_id,
+        "type": actor_type,
+        "preferredUsername": username,
+        "inbox": inbox,
+        "endpoints": {"sharedInbox": format!("https://{domain}/inbox")},
+    });
+    if let Some(followers) = followers {
+        actor_data["followers"] = json!(followers);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type, actor_data) \
+         VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id",
+    )
+    .bind(domain)
+    .bind(username)
+    .bind(actor_id)
+    .bind(&inbox)
+    .bind(actor_type)
+    .bind(actor_data)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Minimal local account row for fan-out tests that do not need login
+/// credentials or a users row.
+async fn insert_local_account(db: &PgPool, username: &str) -> i64 {
+    let actor_id = format!("{BASE}/ap/users/{username}");
+    sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES (NULL,$1,$2,$2,'') RETURNING id",
+    )
+    .bind(username)
+    .bind(&actor_id)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Section 9: a trusted same-origin group Announce materializes the
+/// content, writes verified associations on both target and boost, and
+/// survives Undo/replay with the tombstone replay guard intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_announce_materializes_content_and_reannounce_survives_replay() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://lemmy.example/c/rust";
+    let followers = "https://lemmy.example/c/rust/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "rust",
+        group_actor,
+        "Group",
+        Some(followers),
+    )
+    .await;
+    let author = "https://lemmy.example/users/alice";
+    let object_uri = "https://lemmy.example/post/1";
+    let object = json!({
+        "id": object_uri,
+        "type": "Page",
+        "name": "Real title",
+        "content": "<p>Real group post</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers],
+        "published": "2024-01-01T00:00:00Z"
+    });
+    let create = json!({
+        "id": format!("{author}/activities/create-1"),
+        "type": "Create",
+        "actor": author,
+        "object": object,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers]
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        create,
+        vec![
+            group_actor.to_string(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        vec![followers.to_string()],
+    );
+    let announce_id = announce.id.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let target: Option<(i64, bool, String)> = sqlx::query_as(
+        "SELECT id, local, content_html FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL",
+    )
+    .bind(object_uri)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let Some((target_id, local, html)) = target else {
+        panic!("announced object did not materialize");
+    };
+    assert!(!local);
+    assert!(html.contains("Real group post"), "{html}");
+    let (source, followers_addressed): (String, bool) = sqlx::query_as(
+        "SELECT source, followers_addressed FROM status_groups WHERE status_id=$1 AND group_id=$2",
+    )
+    .bind(target_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(source, "announce");
+    assert!(followers_addressed);
+
+    let boost: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, uri, visibility FROM statuses \
+         WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let Some((first_boost_id, boost_uri, boost_visibility)) = boost else {
+        panic!("the group boost row is missing");
+    };
+    assert_eq!(boost_uri, announce_id);
+    assert_eq!(boost_visibility, "public");
+    let boost_source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(first_boost_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(boost_source, "announce");
+
+    // Undo tombstones the boost. Replaying that same Announce id must
+    // not resurrect it; a genuinely new Announce id may.
+    let undo_inner = json!({
+        "id": announce_id,
+        "type": "Announce",
+        "actor": group_actor,
+        "object": object_uri
+    });
+    let (undo, undo_raw) =
+        activity_with_addressing("Undo", group_actor, undo_inner, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &undo, &undo_raw).unwrap();
+    let tombstoned: bool = sqlx::query_scalar("SELECT tombstone FROM statuses WHERE id=$1")
+        .bind(first_boost_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(tombstoned);
+
+    let (replay, replay_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!({
+            "id": format!("{author}/activities/create-1"),
+            "type": "Create",
+            "actor": author,
+            "object": {
+                "id": object_uri,
+                "type": "Page",
+                "content": "<p>Replayed</p>",
+                "attributedTo": author,
+                "audience": group_actor
+            }
+        }),
+        Vec::new(),
+        Vec::new(),
+    );
+    // Force the replay to reuse the tombstoned Announce id: this is the
+    // pre-Undo redelivery shape the uniqueness guard exists for.
+    let mut replay = replay;
+    replay.id = boost_uri.clone();
+    let mut replay_raw = replay_raw;
+    replay_raw["id"] = json!(boost_uri);
+    yonder::interactions::inbound::handle(&core, &replay, &replay_raw).unwrap();
+    let live_after_replay: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        live_after_replay, 0,
+        "a pre-Undo replay resurrected the boost"
+    );
+
+    let (fresh, fresh_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!(object_uri),
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    assert_ne!(fresh.id, boost_uri);
+    yonder::interactions::inbound::handle(&core, &fresh, &fresh_raw).unwrap();
+    let live_after_fresh: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        live_after_fresh, 1,
+        "a new Announce id did not create a fresh boost"
+    );
+}
+
+/// Section 9 / plan §2.2: Lemmy's Mastodon-compatibility variant
+/// `Announce{Page}` — the bare content object without a wrapping
+/// Create — materializes the post and the boost exactly like the
+/// Create-wrapping form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_object_group_announce_materializes_content_and_boost() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://lemmy.example/c/bare";
+    let followers = "https://lemmy.example/c/bare/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "bare",
+        group_actor,
+        "Group",
+        Some(followers),
+    )
+    .await;
+    let author = "https://lemmy.example/users/alice";
+    let object_uri = "https://lemmy.example/post/bare";
+    let object = json!({
+        "id": object_uri,
+        "type": "Page",
+        "name": "Bare title",
+        "content": "<p>Bare group post</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers],
+        "published": "2024-01-01T00:00:00Z"
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        object,
+        vec![
+            group_actor.to_string(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        vec![followers.to_string()],
+    );
+    let announce_id = announce.id.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let target: Option<(i64, bool)> =
+        sqlx::query_as("SELECT id, local FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL")
+            .bind(object_uri)
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    let Some((target_id, local)) = target else {
+        panic!("the bare-object Announce did not materialize the post");
+    };
+    assert!(!local);
+    let (source, followers_addressed): (String, bool) = sqlx::query_as(
+        "SELECT source, followers_addressed FROM status_groups WHERE status_id=$1 AND group_id=$2",
+    )
+    .bind(target_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(source, "announce");
+    assert!(followers_addressed);
+    let boost_uri: Option<String> = sqlx::query_scalar(
+        "SELECT uri FROM statuses \
+         WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(boost_uri.as_deref(), Some(announce_id.as_str()));
+}
+
+/// Review-03 W-8: the two variants of a group Announce are one logical
+/// activity. If the `-bare` twin arrives first, the boost row keys on
+/// the canonical (primary) id, an Undo naming the primary id still
+/// tombstones it, and a replay of either variant must not resurrect it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twin_first_undo_by_primary_then_replay_does_not_resurrect_boost() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://lemmy.example/c/twin";
+    let followers = "https://lemmy.example/c/twin/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "twin",
+        group_actor,
+        "Group",
+        Some(followers),
+    )
+    .await;
+    let author = "https://lemmy.example/users/twinauthor";
+    let object_uri = "https://lemmy.example/post/twin";
+    let object = json!({
+        "id": object_uri,
+        "type": "Page",
+        "name": "Twin title",
+        "content": "<p>Twin group post</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers],
+        "published": "2024-01-01T00:00:00Z"
+    });
+    let create = json!({
+        "id": format!("{author}/activities/create-twin"),
+        "type": "Create",
+        "actor": author,
+        "object": object,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers]
+    });
+    let primary_id = format!("{group_actor}/activities/announce/twin");
+    let twin_id = format!("{primary_id}-bare");
+    let to = vec![
+        group_actor.to_string(),
+        "https://www.w3.org/ns/activitystreams#Public".to_string(),
+    ];
+    let cc = vec![followers.to_string()];
+
+    // The compatibility twin arrives first.
+    let (twin, mut twin_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        object.clone(),
+        to.clone(),
+        cc.clone(),
+    );
+    let mut twin = twin;
+    twin.id = twin_id.clone();
+    twin_raw["id"] = json!(twin_id);
+    yonder::interactions::inbound::handle(&core, &twin, &twin_raw).unwrap();
+
+    let target_id: i64 =
+        sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL")
+            .bind(object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (boost_id, boost_uri): (i64, String) = sqlx::query_as(
+        "SELECT id, uri FROM statuses \
+         WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        boost_uri, primary_id,
+        "the boost row did not key on the canonical Announce id"
+    );
+
+    // An Undo naming the primary id tombstones the boost.
+    let undo_inner = json!({
+        "id": primary_id,
+        "type": "Announce",
+        "actor": group_actor,
+        "object": object_uri
+    });
+    let (undo, undo_raw) =
+        activity_with_addressing("Undo", group_actor, undo_inner, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &undo, &undo_raw).unwrap();
+    let tombstoned: bool = sqlx::query_scalar("SELECT tombstone FROM statuses WHERE id=$1")
+        .bind(boost_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(tombstoned);
+
+    // Replaying either variant must not resurrect the boost.
+    let (replay, mut replay_raw) =
+        activity_with_addressing("Announce", group_actor, create, to.clone(), cc.clone());
+    let mut replay = replay;
+    replay.id = primary_id.clone();
+    replay_raw["id"] = json!(primary_id);
+    yonder::interactions::inbound::handle(&core, &replay, &replay_raw).unwrap();
+
+    let (twin_replay, mut twin_replay_raw) =
+        activity_with_addressing("Announce", group_actor, object, to, cc);
+    let mut twin_replay = twin_replay;
+    twin_replay.id = twin_id.clone();
+    twin_replay_raw["id"] = json!(twin_id);
+    yonder::interactions::inbound::handle(&core, &twin_replay, &twin_replay_raw).unwrap();
+
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(live, 0, "a variant replay resurrected the undone boost");
+}
+
+/// Review-03 I-22: the second variant of an already-known post is pure
+/// bookkeeping — no refetch of the cross-origin object, one live boost,
+/// and unchanged group associations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_variant_announce_is_idempotent() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://lemmy.example/c/dual";
+    let followers = "https://lemmy.example/c/dual/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "dual",
+        group_actor,
+        "Group",
+        Some(followers),
+    )
+    .await;
+
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_for_server = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let author = format!("{origin}/users/dualauthor");
+    let object_uri = format!("{origin}/objects/dual");
+    let served = json!({
+        "id": object_uri.clone(),
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author.clone(),
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers]
+    });
+    let app = Router::new().route(
+        "/objects/dual",
+        axum::routing::get(move || {
+            let hits = hits_for_server.clone();
+            let document = served.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(document)
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers]
+    });
+    let create = json!({
+        "id": format!("{author}/activities/create-dual"),
+        "type": "Create",
+        "actor": author,
+        "object": object,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [followers]
+    });
+    let primary_id = format!("{group_actor}/activities/announce/dual");
+    let twin_id = format!("{primary_id}-bare");
+    let to = vec![
+        group_actor.to_string(),
+        "https://www.w3.org/ns/activitystreams#Public".to_string(),
+    ];
+    let cc = vec![followers.to_string()];
+
+    let (primary, mut primary_raw) =
+        activity_with_addressing("Announce", group_actor, create, to.clone(), cc.clone());
+    let mut primary = primary;
+    primary.id = primary_id.clone();
+    primary_raw["id"] = json!(primary_id);
+    yonder::interactions::inbound::handle(&core, &primary, &primary_raw).unwrap();
+
+    let target_id: i64 =
+        sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL")
+            .bind(&object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let associations_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM status_groups WHERE status_id=$1")
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    // The twin arrives second: the object is already materialized and
+    // ownership-verified, so it must not refetch or rewrite anything.
+    let (twin, mut twin_raw) =
+        activity_with_addressing("Announce", group_actor, object, to.clone(), cc.clone());
+    let mut twin = twin;
+    twin.id = twin_id.clone();
+    twin_raw["id"] = json!(twin_id);
+    yonder::interactions::inbound::handle(&core, &twin, &twin_raw).unwrap();
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second variant refetched the already-materialized object"
+    );
+    let associations_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM status_groups WHERE status_id=$1")
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(associations_after, associations_before);
+    let (boost_count, boost_uri): (i64, String) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(uri) FROM statuses \
+         WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(boost_count, 1, "the twin created a second live boost");
+    assert_eq!(boost_uri, primary_id);
+}
+
+/// Section 9 step 0: wrapped non-content activities are never passed
+/// through as the inner actor — no favourites, no boost rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announced_like_on_local_status_writes_no_content_or_favourite() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "likeowner").await;
+    let (status, post) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "local target", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{post}");
+    let status_id: i64 = post["id"].as_str().unwrap().parse().unwrap();
+    let uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let group_actor = "https://lemmy.example/c/votes";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "votes",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/votes/followers"),
+    )
+    .await;
+    let like = json!({
+        "id": "https://evil.example/activities/like-1",
+        "type": "Like",
+        "actor": "https://evil.example/users/eve",
+        "object": uri
+    });
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, like, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let favourites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM favourites WHERE status_id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(favourites, 0);
+    let boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(boosts, 0);
+
+    // Other non-content payloads are dropped at the group boundary too:
+    // neither a Block nor an Undo{Follow} may execute as the inner actor.
+    let owner_id = account_id(&env.state.db, "likeowner").await;
+    let owner_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(owner_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let evil_actor = "https://evil.example/users/eve";
+    let evil_id = insert_remote_actor(
+        &env.state.db,
+        "evil.example",
+        "eve",
+        evil_actor,
+        "Person",
+        None,
+    )
+    .await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(owner_id)
+        .bind(evil_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let block = json!({
+        "id": "https://evil.example/activities/block-1",
+        "type": "Block",
+        "actor": evil_actor,
+        "object": owner_actor
+    });
+    let (block_announce, block_raw) =
+        activity_with_addressing("Announce", group_actor, block, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &block_announce, &block_raw).unwrap();
+    let undo_follow = json!({
+        "id": "https://evil.example/activities/undo-follow-1",
+        "type": "Undo",
+        "actor": owner_actor,
+        "object": {
+            "type": "Follow",
+            "actor": owner_actor,
+            "object": evil_actor
+        }
+    });
+    let (undo_announce, undo_raw) =
+        activity_with_addressing("Announce", group_actor, undo_follow, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &undo_announce, &undo_raw).unwrap();
+    let blocks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blocks WHERE account_id=$1")
+        .bind(evil_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(blocks, 0, "Announce{{Block}} wrote a block");
+    let follow_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows WHERE account_id=$1 AND target_account_id=$2)",
+    )
+    .bind(owner_id)
+    .bind(evil_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(follow_exists, "Announce{{Undo{{Follow}}}} removed a follow");
+}
+
+/// Section 9 trust boundary: even a trusted same-origin Announce may
+/// not move an already-materialized object URI away from its verified
+/// owner. The group can amplify the object, but it cannot reassign it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_announce_cannot_overwrite_existing_owner() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let group_actor = "https://lemmy.example/c/ownership";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "ownership",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/ownership/followers"),
+    )
+    .await;
+    let victim = "https://lemmy.example/users/victim";
+    let thief = "https://lemmy.example/users/thief";
+    let victim_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "victim",
+        victim,
+        "Person",
+        None,
+    )
+    .await;
+    insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "thief",
+        thief,
+        "Person",
+        None,
+    )
+    .await;
+    let object_uri = "https://lemmy.example/post/owned";
+    let victim_object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>victim original</p>",
+        "attributedTo": victim,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (victim_create, victim_raw) = activity_with_addressing(
+        "Create",
+        victim,
+        victim_object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &victim_create, &victim_raw).await);
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+
+    let stolen_object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>thief overwrite</p>",
+        "attributedTo": thief,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let stolen_create = json!({
+        "type": "Create",
+        "actor": thief,
+        "object": stolen_object
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        stolen_create,
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let (account_id, html): (i64, String) =
+        sqlx::query_as("SELECT account_id, content_html FROM statuses WHERE id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(account_id, victim_id, "the owner changed");
+    assert!(html.contains("victim original"), "{html}");
+    assert!(!html.contains("thief overwrite"), "{html}");
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2)",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !boost_exists,
+        "an ownership-spoofing Announce still wrote a boost"
+    );
+}
+
+/// Section 9 trust boundary: even a trusted same-origin embedded object
+/// is dropped when its id and attributed author are on different origins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_announce_cross_origin_attribution_is_rejected() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let group_actor = "https://lemmy.example/c/spoof";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "spoof",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/spoof/followers"),
+    )
+    .await;
+    let object_uri = "https://lemmy.example/post/spoofed";
+    let author = "https://other.example/users/alice";
+    let object = json!({
+        "id": object_uri,
+        "type": "Page",
+        "content": "<p>spoofed attribution</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author, "object": object});
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, create, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let materialized: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM statuses WHERE uri=$1)")
+            .bind(object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(!materialized);
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id IS NOT NULL)",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!boost_exists);
+}
+
+/// Section 9 trust boundary: a cross-origin embedded payload is
+/// discarded and refetched from the object origin; an unreachable
+/// origin materializes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_origin_group_announce_refetches_and_unreachable_origin_writes_nothing() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let group_actor = "https://group.example/c/rust";
+    insert_remote_actor(
+        &env.state.db,
+        "group.example",
+        "rust",
+        group_actor,
+        "Group",
+        Some("https://group.example/c/rust/followers"),
+    )
+    .await;
+
+    let correct_holder = std::sync::Arc::new(std::sync::Mutex::new(json!({})));
+    let correct_for_server = correct_holder.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/objects/1",
+        axum::routing::get(move || {
+            let document = correct_for_server.lock().unwrap().clone();
+            async move { axum::Json(document) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let author = format!("{origin}/users/alice");
+    let object_uri = format!("{origin}/objects/1");
+    *correct_holder.lock().unwrap() = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let forged = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>forged group copy</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author, "object": forged});
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, create, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let html: Option<String> = sqlx::query_scalar(
+        "SELECT content_html FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL",
+    )
+    .bind(&object_uri)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let html = html.expect("refetched object did not materialize");
+    assert!(html.contains("origin truth"), "{html}");
+    assert!(!html.contains("forged"), "{html}");
+
+    // A cross-origin announced Delete is not authoritative while the
+    // origin still serves the object.
+    let delete = json!({
+        "id": format!("{author}/activities/delete-1"),
+        "type": "Delete",
+        "actor": author,
+        "object": object_uri
+    });
+    let (delete_announce, delete_raw) =
+        activity_with_addressing("Announce", group_actor, delete, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &delete_announce, &delete_raw).unwrap();
+    let tombstoned: bool =
+        sqlx::query_scalar("SELECT tombstone FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL")
+            .bind(&object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        !tombstoned,
+        "cross-origin Announce{{Delete}} deleted a live object"
+    );
+
+    // A refused connection is the fast unreachable-origin case: the
+    // embedded bytes are still not enough to materialize anything.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let dead_author = format!("http://{dead_addr}/users/alice");
+    let dead_uri = format!("http://{dead_addr}/objects/1");
+    let dead_create = json!({
+        "type": "Create",
+        "actor": dead_author,
+        "object": {
+            "id": dead_uri,
+            "type": "Note",
+            "content": "<p>unreachable embedded copy</p>",
+            "attributedTo": dead_author,
+            "audience": group_actor
+        }
+    });
+    let (dead_announce, dead_raw) =
+        activity_with_addressing("Announce", group_actor, dead_create, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &dead_announce, &dead_raw).unwrap();
+    let materialized: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM statuses WHERE uri=$1)")
+            .bind(&dead_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        !materialized,
+        "unreachable cross-origin payload materialized from embedded bytes"
+    );
+}
+
+/// Review-03 W-6: when an object names several communities, the group
+/// that actually signed the Announce is the association that its proof
+/// of approval may upgrade — even when another community appears first
+/// in `audience`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announcer_group_is_used_when_audience_lists_another_group_first() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let announcer = "https://lemmy.example/c/announcer";
+    let other = "https://other.example/c/other";
+    let announcer_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "announcer",
+        announcer,
+        "Group",
+        Some("https://lemmy.example/c/announcer/followers"),
+    )
+    .await;
+    let other_id = insert_remote_actor(
+        &env.state.db,
+        "other.example",
+        "other",
+        other,
+        "Group",
+        Some("https://other.example/c/other/followers"),
+    )
+    .await;
+    let author = "https://lemmy.example/users/alice";
+    let object_uri = "https://lemmy.example/post/multi-group";
+    let object = json!({
+        "id": object_uri,
+        "type": "Page",
+        "content": "<p>multi-community post</p>",
+        "attributedTo": author,
+        "audience": [other, announcer],
+        "to": [announcer, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author, "object": object});
+    let (announce, raw) =
+        activity_with_addressing("Announce", announcer, create, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let (target_id, stored_group, source): (i64, i64, String) = sqlx::query_as(
+        "SELECT s.id, sg.group_id, sg.source FROM statuses s \
+         JOIN status_groups sg ON sg.status_id=s.id WHERE s.uri=$1",
+    )
+    .bind(object_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(stored_group, announcer_id);
+    assert_eq!(source, "announce");
+    let announcer_boost: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+    )
+    .bind(announcer_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(announcer_boost, "the announcer's boost was not written");
+    let other_boost: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2)",
+    )
+    .bind(other_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!other_boost);
+}
+
+/// Review-03 I-10: when a remote target already carries a conflicting
+/// community association, another community's Announce must not amplify
+/// it under contradictory group evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_remote_target_announce_is_not_boosted() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let announcer = "https://lemmy.example/c/conflicting-announcer";
+    let first_group = "https://first.example/c/first";
+    let announcer_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "conflicting-announcer",
+        announcer,
+        "Group",
+        Some("https://lemmy.example/c/conflicting-announcer/followers"),
+    )
+    .await;
+    let first_group_id = insert_remote_actor(
+        &env.state.db,
+        "first.example",
+        "first",
+        first_group,
+        "Group",
+        Some("https://first.example/c/first/followers"),
+    )
+    .await;
+    let author = "https://author.example/users/alice";
+    let object_uri = "https://author.example/objects/conflicting-target";
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>already associated elsewhere</p>",
+        "attributedTo": author,
+        "audience": [first_group, announcer],
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, create_raw) = activity_with_addressing(
+        "Create",
+        author,
+        object.clone(),
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &create_raw).await);
+    let target_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let initial_group: i64 =
+        sqlx::query_scalar("SELECT group_id FROM status_groups WHERE status_id=$1")
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(initial_group, first_group_id);
+
+    let create = json!({"type": "Create", "actor": author, "object": object});
+    let (announce, raw) =
+        activity_with_addressing("Announce", announcer, create, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let (stored_group, source): (i64, String) =
+        sqlx::query_as("SELECT group_id, source FROM status_groups WHERE status_id=$1")
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stored_group, first_group_id);
+    assert_eq!(source, "audience");
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2)",
+    )
+    .bind(announcer_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !boost_exists,
+        "conflicting remote target was amplified by the second group"
+    );
+}
+
+/// Review-03 I-13: activity ids are immutable once stored. A replayed
+/// group activity with altered embedded bytes must not rewrite a document
+/// that may already have been delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_group_activity_replay_does_not_overwrite_original() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let activity_id = "https://group.example/activities/announce/immutable";
+    let first = json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": activity_id,
+        "type": "Announce",
+        "actor": "https://group.example/c/immutable",
+        "object": {
+            "type": "Create",
+            "actor": "https://author.example/users/alice",
+            "object": {
+                "id": "https://author.example/objects/1",
+                "type": "Page",
+                "content": "original"
+            }
+        },
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": []
+    });
+    yonder::groups::federation::store_and_deliver(&core, &first, &[])
+        .await
+        .unwrap();
+    let mut replay = first.clone();
+    replay["object"]["object"]["content"] = json!("altered replay");
+    yonder::groups::federation::store_and_deliver(&core, &replay, &[])
+        .await
+        .unwrap();
+
+    let stored: Value = sqlx::query_scalar("SELECT object FROM activities WHERE activity_id=$1")
+        .bind(activity_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, first, "replay overwrote the stored activity");
+}
+
+/// Section 9: remote authors posting into a local group are admitted
+/// by policy and announced; non-members receive a `Reject` and no
+/// verified association.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_create_into_local_group_is_policy_checked_announced_or_rejected() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "localowner").await;
+    let group = create_group(&env.app, &owner, "admission", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    // The shared helper creates groups with `posting_policy=members`;
+    // the acceptance half of this test starts from the open policy.
+    sqlx::query("UPDATE groups SET posting_policy='anyone' WHERE account_id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let author = "https://remote.example/users/poster";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "poster",
+        author,
+        "Person",
+        None,
+    )
+    .await;
+    let object_uri = "https://remote.example/objects/accepted";
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>hello group</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, raw) = activity_with_addressing(
+        "Create",
+        author,
+        object,
+        vec![
+            group_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+    assert!(yonder::groups::inbound::on_create(&core, &create, &raw)
+        .await
+        .unwrap());
+
+    let target_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(target_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(source, "local");
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        boost_exists,
+        "accepted remote post was not announced/boosted"
+    );
+
+    sqlx::query("UPDATE groups SET posting_policy='members' WHERE account_id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let rejected_uri = "https://remote.example/objects/rejected";
+    let rejected_object = json!({
+        "id": rejected_uri,
+        "type": "Note",
+        "content": "<p>not a member</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (rejected_create, rejected_raw) = activity_with_addressing(
+        "Create",
+        author,
+        rejected_object,
+        vec![
+            group_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &rejected_create, &rejected_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &rejected_create, &rejected_raw)
+            .await
+            .unwrap()
+    );
+    let rejected_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(rejected_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let association: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(rejected_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !association,
+        "rejected submission gained a group association"
+    );
+    let rejects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activities WHERE type='Reject' AND actor_id=$1")
+            .bind(&group_actor)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rejects, 1, "policy rejection was not published");
+
+    // Direct traffic that merely addresses the group is skipped: it is
+    // neither admitted nor treated as a policy-violating submission.
+    let direct_uri = "https://remote.example/objects/direct";
+    let direct_object = json!({
+        "id": direct_uri,
+        "type": "Note",
+        "content": "<p>direct mention</p>",
+        "attributedTo": author,
+        "to": [group_actor]
+    });
+    let (direct_create, direct_raw) = activity_with_addressing(
+        "Create",
+        author,
+        direct_object,
+        vec![group_actor.clone()],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &direct_create, &direct_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &direct_create, &direct_raw)
+            .await
+            .unwrap()
+    );
+    let direct_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(direct_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let direct_association: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(direct_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!direct_association);
+    let rejects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activities WHERE type='Reject' AND actor_id=$1")
+            .bind(&group_actor)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rejects, 1, "direct traffic must not produce a Reject");
+
+    // A different remote author cannot submit somebody else's cached
+    // object as their own: group admission verifies stored ownership
+    // before amplification, independent of what the inbound Create
+    // claims. Use a victim object that is not already group content so
+    // the negative assertions discriminate the ownership check.
+    sqlx::query("UPDATE groups SET posting_policy='anyone' WHERE account_id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let victim_uri = "https://remote.example/objects/victim";
+    let victim_object = json!({
+        "id": victim_uri,
+        "type": "Note",
+        "content": "<p>victim post</p>",
+        "attributedTo": author,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (victim_create, victim_raw) = activity_with_addressing(
+        "Create",
+        author,
+        victim_object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &victim_create, &victim_raw).await);
+    let victim_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(victim_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let thief = "https://remote.example/users/thief";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "thief",
+        thief,
+        "Person",
+        None,
+    )
+    .await;
+    let stolen_object = json!({
+        "id": victim_uri,
+        "type": "Note",
+        "content": "<p>victim post</p>",
+        "attributedTo": thief,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (stolen_create, stolen_raw) = activity_with_addressing(
+        "Create",
+        thief,
+        stolen_object,
+        vec![
+            group_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(
+        yonder::groups::inbound::on_create(&core, &stolen_create, &stolen_raw)
+            .await
+            .unwrap()
+    );
+    let victim_association: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(victim_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !victim_association,
+        "ownership spoof gained group admission"
+    );
+    let victim_boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(victim_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(victim_boosts, 0, "ownership spoof was amplified");
+}
+
+/// Review-03 W-11: a top-level post that only mentions a local group in
+/// `cc` (where Mastodon-family clients put mentioned actors) is a
+/// passing mention, not a submission — no association, no boost, no
+/// Reject, even under an open posting policy. The same object addressed
+/// through `to` (the Lemmy/Friendica form) is still admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mention_only_top_level_post_is_not_a_group_submission() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "mentionowner").await;
+    let group = create_group(&env.app, &owner, "mentiononly", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE groups SET posting_policy='anyone' WHERE account_id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let author = "https://remote.example/users/mentioner";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "mentioner",
+        author,
+        "Person",
+        None,
+    )
+    .await;
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    // Mastodon mention shape: the group actor sits in `cc` next to the
+    // mentioned author's followers; `to` carries only the public marker.
+    let mention_uri = "https://remote.example/objects/mention";
+    let mention_object = json!({
+        "id": mention_uri,
+        "type": "Note",
+        "content": "<p>@community hello</p>",
+        "attributedTo": author,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [group_actor]
+    });
+    let (mention_create, mention_raw) = activity_with_addressing(
+        "Create",
+        author,
+        mention_object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        vec![group_actor.clone()],
+    );
+    assert!(yonder::posts::remote::handle(&core, &mention_create, &mention_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &mention_create, &mention_raw)
+            .await
+            .unwrap()
+    );
+    let mention_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(mention_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let mention_association: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(mention_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !mention_association,
+        "a cc-only mention was admitted as group content"
+    );
+    let mention_boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(mention_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(mention_boosts, 0, "a cc-only mention was amplified");
+    let rejects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activities WHERE type='Reject' AND actor_id=$1")
+            .bind(&group_actor)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rejects, 0, "a passing mention must not draw a Reject");
+
+    // Control: the Lemmy/Friendica `to` form is authoritative addressing
+    // and still admits the post under the same open policy.
+    let addressed_uri = "https://remote.example/objects/addressed";
+    let addressed_object = json!({
+        "id": addressed_uri,
+        "type": "Note",
+        "content": "<p>proper submission</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (addressed_create, addressed_raw) = activity_with_addressing(
+        "Create",
+        author,
+        addressed_object,
+        vec![
+            group_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &addressed_create, &addressed_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &addressed_create, &addressed_raw)
+            .await
+            .unwrap()
+    );
+    let addressed_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(addressed_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let addressed_source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(addressed_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        addressed_source, "local",
+        "`to`-addressed submission rejected"
+    );
+}
+
+/// Sections 9/11: an author-claimed `audience` alone records only the
+/// weak association and never triggers group-follower fan-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audience_only_remote_create_does_not_fan_out_to_group_followers() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let member_token = register(&env.app, "audiencemember").await;
+    let _ = member_token;
+    let member_id = account_id(&env.state.db, "audiencemember").await;
+    let group_actor = "https://lemmy.example/c/audience";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "audience",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/audience/followers"),
+    )
+    .await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let author = "https://author.example/users/alice";
+    let object_uri = "https://author.example/objects/1";
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>audience claim only</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, raw) = activity_with_addressing(
+        "Create",
+        author,
+        object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+    let (status_id, author_id): (i64, i64) =
+        sqlx::query_as("SELECT id, account_id FROM statuses WHERE uri=$1")
+            .bind(object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(status_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(source, "audience");
+
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        status_id,
+        author_id,
+    )
+    .await
+    .unwrap();
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let score: Option<f64> = conn
+        .zscore(
+            yonder::timelines::fanout::home_key(&env.state.redis, member_id),
+            status_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        score.is_none(),
+        "audience-only claim fanned out to a group follower"
+    );
+}
+
+/// Section 10: an explicit remote-group target is only an author claim
+/// locally (`source='audience'`); Friendica-like NodeInfo selects a
+/// titled `Note` rather than a Lemmy-style `Page`, and nothing local is
+/// boosted or re-announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_group_post_records_audience_claim_without_local_amplification() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "remoteposter").await;
+    let group_actor = "https://friendica.example/forum/rust";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "friendica.example",
+        "rust",
+        group_actor,
+        "Group",
+        Some("https://friendica.example/forum/rust/followers"),
+    )
+    .await;
+    // Avoid a real network probe and pin the per-target shape decision.
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            "nodeinfo:software:friendica.example",
+            &json!({"s": "friendica"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = post_status(
+        &env.app,
+        &author,
+        json!({
+            "status": "Remote forum body",
+            "title": "Remote forum title",
+            "group_id": group_id,
+            "visibility": "public"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let (object_type, source): (Option<String>, String) = sqlx::query_as(
+        "SELECT s.object_type, sg.source FROM statuses s \
+         JOIN status_groups sg ON sg.status_id=s.id \
+         WHERE s.id=$1 AND sg.group_id=$2",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(object_type.as_deref(), Some("Note"));
+    assert_eq!(source, "audience");
+    let boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(boosts, 0);
+
+    let uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let object_path = uri.replace(BASE, "");
+    let (status, object) = raw_get(&env.app, &object_path, "application/activity+json").await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["type"], "Note");
+    assert_eq!(object["name"], "Remote forum title");
+    assert_eq!(object["audience"], json!(group_actor));
+}
+
+/// Sections 9–10 round trip: when a remote community announces a
+/// post whose canonical object is local and already materialized, the
+/// embedded copy is not re-ingested, but the author-claimed `audience`
+/// association upgrades to the group's verified `announce` and the
+/// group's boost is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_group_announce_of_existing_local_post_upgrades_association() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author_token = register(&env.app, "roundtripauthor").await;
+    let group_actor = "https://lemmy.example/c/roundtrip";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "roundtrip",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/roundtrip/followers"),
+    )
+    .await;
+    let (status, post) = post_status(
+        &env.app,
+        &author_token,
+        json!({
+            "status": "Local post for a remote community",
+            "group_id": group_id,
+            "visibility": "public"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{post}");
+    let status_id: i64 = post["id"].as_str().unwrap().parse().unwrap();
+    let before: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(status_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(before, "audience");
+
+    let (uri, author_actor, html): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT s.uri, a.actor_id, s.content_html FROM statuses s JOIN accounts a ON a.id=s.account_id \
+         WHERE s.id=$1",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let object = json!({
+        "id": uri,
+        "type": "Page",
+        "content": "<p>forged remote copy</p>",
+        "attributedTo": author_actor,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author_actor, "object": object});
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        create,
+        vec![
+            group_actor.to_string(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let after: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(status_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(after, "announce");
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boost_exists);
+    let unchanged: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        unchanged, html,
+        "the embedded remote copy rewrote the local object"
+    );
+}
+
+/// Section 9 hardening: a bare remote actor stub still defaults to
+/// `Person` in the schema, so it must not be treated as negative
+/// type evidence. Audience detection probes the stub synchronously and
+/// upgrades it when the origin document really is a Group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unenriched_remote_group_stub_is_probed_for_audience_detection() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let group_actor = format!("{origin}/c/stubgroup");
+    let group_doc = json!({
+        "id": group_actor,
+        "type": "Group",
+        "preferredUsername": "stubgroup",
+        "inbox": format!("{group_actor}/inbox"),
+        "followers": format!("{group_actor}/followers"),
+        "endpoints": {"sharedInbox": format!("{origin}/inbox")}
+    });
+    let app = Router::new().route(
+        "/c/stubgroup",
+        axum::routing::get(move || {
+            let document = group_doc.clone();
+            async move { axum::Json(document) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let domain = yonder::activitypub::moderation::actor_domain(&group_actor).unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ($1,'stubgroup',$2,$2,'')",
+    )
+    .bind(&domain)
+    .bind(&group_actor)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let author = format!("{origin}/users/alice");
+    let object_uri = format!("{origin}/objects/1");
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>stub probe target</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, raw) = activity_with_addressing(
+        "Create",
+        &author,
+        object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+
+    let actor_type: String =
+        sqlx::query_scalar("SELECT actor_type FROM accounts WHERE actor_id=$1")
+            .bind(&group_actor)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(actor_type, "Group");
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(&object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let source: String = sqlx::query_scalar(
+        "SELECT sg.source FROM status_groups sg JOIN accounts g ON g.id=sg.group_id \
+         WHERE sg.status_id=$1 AND g.actor_id=$2",
+    )
+    .bind(status_id)
+    .bind(&group_actor)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(source, "audience");
+}
+
+/// Sections 9/11: `followers_addressed` is authoritative object state,
+/// not a monotonically sticky bit. Removing the group followers
+/// collection on an author Update closes group-member visibility again
+/// while the author's own followers keep their independent access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_group_post_update_replaces_followers_addressed_bit() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let member_token = register(&env.app, "gatemember").await;
+    let _ = member_token;
+    let member_id = account_id(&env.state.db, "gatemember").await;
+    let group_actor = "https://lemmy.example/c/privategate";
+    let group_followers = "https://lemmy.example/c/privategate/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "privategate",
+        group_actor,
+        "Group",
+        Some(group_followers),
+    )
+    .await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let author = "https://author.example/users/alice";
+    insert_remote_actor(
+        &env.state.db,
+        "author.example",
+        "alice",
+        author,
+        "Person",
+        Some("https://author.example/users/alice/followers"),
+    )
+    .await;
+    let author_followers = "https://author.example/users/alice/followers";
+    let object_uri = "https://author.example/objects/privategate";
+    let make_object = |content: &str, include_group_followers: bool| {
+        let mut to = vec![json!(author_followers)];
+        if include_group_followers {
+            to.push(json!(group_followers));
+        }
+        json!({
+            "id": object_uri,
+            "type": "Note",
+            "content": content,
+            "attributedTo": author,
+            "audience": group_actor,
+            "to": to
+        })
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let (create, raw) = activity_with_addressing(
+        "Create",
+        author,
+        make_object("<p>initial private group post</p>", true),
+        vec![author_followers.to_string(), group_followers.to_string()],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let initial: bool =
+        sqlx::query_scalar("SELECT followers_addressed FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(initial);
+    // The read-path gate intentionally ignores mere audience claims.
+    // Mark the association as verified so this test isolates the
+    // authoritative replacement of `followers_addressed` itself.
+    sqlx::query("UPDATE status_groups SET source='announce' WHERE status_id=$1")
+        .bind(status_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let stored = yonder::posts::load(&env.state.db, status_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        yonder::posts::can_see(&env.state.db, &stored, Some(member_id))
+            .await
+            .unwrap(),
+        "group follower cannot see the initially addressed post"
+    );
+
+    let (update, raw) = activity_with_addressing(
+        "Update",
+        author,
+        make_object("<p>edited author-followers-only post</p>", false),
+        vec![author_followers.to_string()],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &update, &raw).await);
+    let updated: bool =
+        sqlx::query_scalar("SELECT followers_addressed FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        !updated,
+        "the stale group followers bit survived the Update"
+    );
+    // Announce bookkeeping may upgrade provenance, but it is not
+    // authoritative object addressing: a reannounce carrying the stale
+    // followers collection must not reopen the gate after the author's
+    // authoritative Update removed it.
+    let mut conn = env.state.db.acquire().await.unwrap();
+    let group_context = yonder::groups::context::group_context_for_id(&mut conn, group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    yonder::groups::context::write_status_group(
+        &mut conn,
+        status_id,
+        &group_context,
+        "announce",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let preserved: bool =
+        sqlx::query_scalar("SELECT followers_addressed FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(!preserved, "announce bookkeeping restored the bit");
+    let stored = yonder::posts::load(&env.state.db, status_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !yonder::posts::can_see(&env.state.db, &stored, Some(member_id))
+            .await
+            .unwrap(),
+        "group follower retained visibility after the followers collection was removed"
+    );
+}
+
+/// Review-03 C-1: an announced Delete is destructive and needs both a
+/// verified group association and explicit origin proof. A 404 is only
+/// "not visible/not found", never deletion evidence; a 410 or canonical
+/// Tombstone is. Even a 410 does not help an unassociated group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announced_delete_requires_association_and_explicit_origin_proof() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://group.example/c/deletion";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "group.example",
+        "deletion",
+        group_actor,
+        "Group",
+        Some("https://group.example/c/deletion/followers"),
+    )
+    .await;
+
+    use std::collections::HashMap;
+    let responses =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::<String, (u16, Value)>::new()));
+    let responses_for_server = responses.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let cross_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cross_origin = format!("http://{}", cross_listener.local_addr().unwrap());
+    let cross_tombstone = json!({"id": format!("{origin}/objects/4"), "type": "Tombstone"});
+    let cross_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cross_hits_for_server = cross_hits.clone();
+    let cross_hits_for_gone = cross_hits.clone();
+    let cross_app = Router::new()
+        .route(
+            "/tombstone",
+            axum::routing::get(move || {
+                let document = cross_tombstone.clone();
+                let hits = cross_hits_for_server.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(document)
+                }
+            }),
+        )
+        .route(
+            "/gone",
+            axum::routing::get(move || {
+                let hits = cross_hits_for_gone.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::GONE
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(cross_listener, cross_app).await.unwrap() });
+    let redirect_url = format!("{cross_origin}/tombstone");
+    let gone_url = format!("{cross_origin}/gone");
+    let app = Router::new().route(
+        "/objects/{id}",
+        axum::routing::get(
+            move |axum::extract::Path(id): axum::extract::Path<String>| {
+                use axum::response::IntoResponse;
+
+                let responses = responses_for_server.clone();
+                let redirect_url = redirect_url.clone();
+                let gone_url = gone_url.clone();
+                async move {
+                    let (status, document) = responses
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or((404, json!({})));
+                    if status == 307 {
+                        return axum::response::Redirect::temporary(&redirect_url).into_response();
+                    }
+                    if status == 308 {
+                        return axum::response::Redirect::permanent(&gone_url).into_response();
+                    }
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(document),
+                    )
+                        .into_response()
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let author = format!("{origin}/users/alice");
+    let object_uri = |n: u8| format!("{origin}/objects/{n}");
+    let object = |n: u8, text: &str| {
+        json!({
+            "id": object_uri(n),
+            "type": "Note",
+            "content": format!("<p>{text}</p>"),
+            "attributedTo": author,
+            "audience": group_actor,
+            "to": ["https://www.w3.org/ns/activitystreams#Public"]
+        })
+    };
+    for (n, text) in [
+        (1, "delete-proof target"),
+        (3, "tombstone target"),
+        (4, "cross-origin tombstone target"),
+        (5, "cross-origin gone target"),
+    ] {
+        let doc = object(n, text);
+        responses
+            .lock()
+            .unwrap()
+            .insert(n.to_string(), (200, doc.clone()));
+        let create = json!({"type": "Create", "actor": author, "object": doc});
+        let (announce, raw) =
+            activity_with_addressing("Announce", group_actor, create, Vec::new(), Vec::new());
+        yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+        let associated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM status_groups sg \
+             JOIN statuses s ON s.id=sg.status_id \
+             WHERE s.uri=$1 AND sg.group_id=$2 AND sg.source='announce')",
+        )
+        .bind(object_uri(n))
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert!(associated, "test setup did not associate object {n}");
+    }
+
+    // A second object is materialized directly by its author and has no
+    // group association at all.
+    let unassociated = json!({
+        "id": object_uri(2),
+        "type": "Note",
+        "content": "<p>unassociated target</p>",
+        "attributedTo": author,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, create_raw) = activity_with_addressing(
+        "Create",
+        &author,
+        unassociated,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &create, &create_raw).await);
+
+    let tombstoned = |n: u8| {
+        let db = env.state.db.clone();
+        let uri = object_uri(n);
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT tombstone FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL",
+            )
+            .bind(uri)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let announce_delete = |n: u8| {
+        let delete = json!({
+            "type": "Delete",
+            "actor": author,
+            "object": object_uri(n)
+        });
+        activity_with_addressing("Announce", group_actor, delete, Vec::new(), Vec::new())
+    };
+
+    // 404 is not deletion proof: origins use it for objects hidden from
+    // this instance as well as for missing objects.
+    responses
+        .lock()
+        .unwrap()
+        .insert("1".to_string(), (404, json!({})));
+    let (delete, raw) = announce_delete(1);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(!tombstoned(1).await, "a 404 deleted the object");
+
+    // Explicit 410 is proof once the group association is verified.
+    responses
+        .lock()
+        .unwrap()
+        .insert("1".to_string(), (410, json!({})));
+    let (delete, raw) = announce_delete(1);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(tombstoned(1).await, "a 410 did not delete the object");
+
+    // A canonical Tombstone document is the other explicit proof.
+    responses.lock().unwrap().insert(
+        "3".to_string(),
+        (200, json!({"id": object_uri(3), "type": "Tombstone"})),
+    );
+    let (delete, raw) = announce_delete(3);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(tombstoned(3).await, "a Tombstone did not delete the object");
+
+    // A redirect to a different origin is not accepted as Tombstone
+    // proof, even when that host returns a document with the right id.
+    responses
+        .lock()
+        .unwrap()
+        .insert("4".to_string(), (307, json!({})));
+    let (delete, raw) = announce_delete(4);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(
+        !tombstoned(4).await,
+        "a cross-origin Tombstone deleted the object"
+    );
+    assert!(
+        cross_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "test setup did not follow the cross-origin redirect"
+    );
+
+    // A cross-origin 410 is not deletion proof either: only the object's
+    // own origin can authoritatively declare the object gone.
+    responses
+        .lock()
+        .unwrap()
+        .insert("5".to_string(), (308, json!({})));
+    let cross_before = cross_hits.load(std::sync::atomic::Ordering::SeqCst);
+    let (delete, raw) = announce_delete(5);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(
+        !tombstoned(5).await,
+        "a cross-origin 410 deleted the object"
+    );
+    assert!(
+        cross_hits.load(std::sync::atomic::Ordering::SeqCst) > cross_before,
+        "test setup did not follow the cross-origin 410 redirect"
+    );
+
+    // Even explicit deletion proof is insufficient when this group has
+    // no verified association with the target.
+    responses
+        .lock()
+        .unwrap()
+        .insert("2".to_string(), (410, json!({})));
+    let (delete, raw) = announce_delete(2);
+    yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
+    assert!(
+        !tombstoned(2).await,
+        "an unassociated group deleted the object"
+    );
+}
+
+/// Review-03 W-1: deleting a group ends both the shared visibility
+/// grant and future fan-out for its followers-only posts, even when a
+/// home-index entry was written while the group was live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_group_does_not_grant_visibility_or_fanout() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "deadgroupowner").await;
+    let member_token = register(&env.app, "deadgroupmember").await;
+    let group = create_group(&env.app, &owner, "deadgroup", true).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let owner_id = account_id(&env.state.db, "deadgroupowner").await;
+    let member_id = account_id(&env.state.db, "deadgroupmember").await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let mut status_ids = Vec::new();
+    for text in ["first private group post", "second private group post"] {
+        let (status, body) = post_status(
+            &env.app,
+            &owner,
+            json!({"status": text, "visibility": "public", "group_id": group_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        status_ids.push(body["id"].as_str().unwrap().parse::<i64>().unwrap());
+    }
+    let first = status_ids[0];
+    let second = status_ids[1];
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        first,
+        owner_id,
+    )
+    .await
+    .unwrap();
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let key = yonder::timelines::fanout::home_key(&env.state.redis, member_id);
+    let score: Option<f64> = conn.zscore(&key, first).await.unwrap();
+    assert!(score.is_some(), "test setup did not fan out the live post");
+    let (_, home_before) = request(
+        &env.app,
+        "GET",
+        "/api/v1/timelines/home",
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert!(home_before
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| { item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(first) }));
+
+    sqlx::query("UPDATE accounts SET deleted_at=now(), updated_at=now() WHERE id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let stored = yonder::posts::load(&env.state.db, first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !yonder::posts::can_see(&env.state.db, &stored, Some(member_id))
+            .await
+            .unwrap(),
+        "deleted group still granted direct-read visibility"
+    );
+    let visible = yonder::posts::visible_ids(&env.state.db, &[stored], Some(member_id))
+        .await
+        .unwrap();
+    assert!(
+        !visible.contains(&first),
+        "deleted group still granted batched visibility"
+    );
+
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        second,
+        owner_id,
+    )
+    .await
+    .unwrap();
+    let score: Option<f64> = conn.zscore(&key, second).await.unwrap();
+    assert!(
+        score.is_none(),
+        "deleted group still fanned out a followers-only post"
+    );
+    let (_, home_after) = request(
+        &env.app,
+        "GET",
+        "/api/v1/timelines/home",
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert!(
+        !home_after.as_array().unwrap().iter().any(|item| {
+            item["id"].as_str().and_then(|id| id.parse::<i64>().ok()) == Some(first)
+        }),
+        "home revalidation still exposed the deleted group's post: {home_after}"
+    );
+}
+
+/// Review-03 W-2: a remote community boost may amplify an existing local
+/// post, but when the author never targeted that community it must not
+/// attach an association that changes later addressing or visibility.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_group_boost_without_prior_claim_does_not_associate_local_post() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author_token = register(&env.app, "untargetedauthor").await;
+    let group_actor = "https://lemmy.example/c/untargeted";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "untargeted",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/untargeted/followers"),
+    )
+    .await;
+    let (status, post) = post_status(
+        &env.app,
+        &author_token,
+        json!({"status": "not a community post", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{post}");
+    let status_id: i64 = post["id"].as_str().unwrap().parse().unwrap();
+    let (uri, author_actor): (String, String) = sqlx::query_as(
+        "SELECT s.uri, a.actor_id FROM statuses s JOIN accounts a ON a.id=s.account_id WHERE s.id=$1",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let object = json!({
+        "id": uri,
+        "type": "Note",
+        "content": "<p>not a community post</p>",
+        "attributedTo": author_actor,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author_actor, "object": object});
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, create, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+
+    let association: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !association,
+        "third-party boost attached the local post to the group"
+    );
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boost_exists, "the boost itself was not stored");
+    let object_path = uri.replace(BASE, "");
+    let (status, object) = raw_get(&env.app, &object_path, "application/activity+json").await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert!(
+        object.get("audience").is_none(),
+        "boost changed the author's object addressing: {object}"
+    );
+}
+
+/// Review-03 W-9: a group Announce of a local followers-only post the
+/// group was never addressed must not fall through to the generic boost
+/// path — no boost row, no count change, no fan-out. The same holds for
+/// an ordinary remote Person's Announce: only world-readable targets
+/// are boostable at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_local_post_is_not_boosted_by_group_or_person_announce() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author_token = register(&env.app, "privateauthor").await;
+    let (status, body) = post_status(
+        &env.app,
+        &author_token,
+        json!({"status": "followers only", "visibility": "private"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    let group_actor = "https://lemmy.example/c/snooper";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "snooper",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/snooper/followers"),
+    )
+    .await;
+    let person_actor = "https://remote.example/users/snooper";
+    let person_id = insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "snooper",
+        person_actor,
+        "Person",
+        None,
+    )
+    .await;
+
+    // Bare-URI group Announce: no embedded bytes, no addressing — the
+    // group pipeline drops it and the generic boost path never runs.
+    let (group_announce, group_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!(uri.clone()),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &group_announce, &group_raw).unwrap();
+    // Ordinary Person Announce: the generic path runs but must refuse a
+    // non-world-readable target.
+    let (person_announce, person_raw) = activity_with_addressing(
+        "Announce",
+        person_actor,
+        json!(uri.clone()),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &person_announce, &person_raw).unwrap();
+
+    for (booster_id, label) in [(group_id, "group"), (person_id, "person")] {
+        let boosts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2",
+        )
+        .bind(booster_id)
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert_eq!(boosts, 0, "{label} announce produced a boost row");
+    }
+    let reblogs: i32 = sqlx::query_scalar("SELECT reblogs_count FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(reblogs, 0, "private post gained a boost count");
+
+    // Same shape against a *public* local post: the group pipeline has
+    // no addressing evidence for the object, so the Announce is dropped
+    // instead of falling through to a generic boost under the group's
+    // identity.
+    let (status, body) = post_status(
+        &env.app,
+        &author_token,
+        json!({"status": "plain public post"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let public_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let public_uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(public_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let (public_announce, public_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!(public_uri),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &public_announce, &public_raw).unwrap();
+    let group_boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(public_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        group_boosts, 0,
+        "unaddressed group Announce fell through to a generic boost"
+    );
+}
+
+/// Review-03 W-10: deletion is sticky against group Announces. A
+/// tombstoned object is neither refetched (no origin GET) nor
+/// re-materialized (no content rewrite), whether the Announce carries a
+/// bare URI or an embedded copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tombstoned_object_is_not_refetched_or_rematerialized_by_group_announce() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let group_actor = "https://group.example/c/sticky";
+    insert_remote_actor(
+        &env.state.db,
+        "group.example",
+        "sticky",
+        group_actor,
+        "Group",
+        Some("https://group.example/c/sticky/followers"),
+    )
+    .await;
+
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_for_server = hits.clone();
+    let document = std::sync::Arc::new(std::sync::Mutex::new(json!({})));
+    let document_for_server = document.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/objects/1",
+        axum::routing::get(move || {
+            let hits = hits_for_server.clone();
+            let document = document_for_server.lock().unwrap().clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(document)
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let author = format!("{origin}/users/alice");
+    let object_uri = format!("{origin}/objects/1");
+    *document.lock().unwrap() = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    // First delivery materializes the object (one origin fetch).
+    let embedded = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>forged group copy</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!({"type": "Create", "actor": author, "object": embedded}),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let materialized: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM statuses WHERE uri=$1)")
+            .bind(&object_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        materialized,
+        "first announce did not materialize the object"
+    );
+    let first_fetches = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(first_fetches >= 1, "origin was never fetched");
+
+    // The author deletes the post; the row is tombstoned.
+    sqlx::query("UPDATE statuses SET tombstone=true WHERE uri=$1")
+        .bind(&object_uri)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // A bare-URI re-announce must not refetch…
+    let (uri_announce, uri_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!(object_uri.clone()),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &uri_announce, &uri_raw).unwrap();
+    // …and an embedded re-announce must not rewrite the row either.
+    let (content_announce, content_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!({"type": "Create", "actor": author, "object": embedded}),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &content_announce, &content_raw).unwrap();
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        first_fetches,
+        "a tombstoned object was refetched on a group Announce"
+    );
+    let (tombstone, html): (bool, Option<String>) = sqlx::query_as(
+        "SELECT tombstone, content_html FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL",
+    )
+    .bind(&object_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(tombstone, "tombstone flag was cleared");
+    assert!(
+        html.unwrap().contains("origin truth"),
+        "tombstoned row content was rewritten"
+    );
+}
+
+/// Review-03 C-2: on the cross-origin "already materialized" path the
+/// embedded copy is the announcing group's, so its `to`/`cc` must not
+/// set `followers_addressed` on a brand-new association. A remote group
+/// cannot open a cached followers-only post to its own followers, on
+/// the read paths or in the fan-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_embedded_addressing_does_not_open_materialized_followers_only_post() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+
+    // Origin server serving the author's followers-only object.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let author = format!("{origin}/users/alice");
+    let object_uri = format!("{origin}/objects/1");
+    let document = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>followers only truth</p>",
+        "attributedTo": author,
+        "to": [format!("{author}/followers")],
+    });
+    let setup_document = document.clone();
+    let app = Router::new().route(
+        "/objects/1",
+        axum::routing::get(move || {
+            let document = setup_document.clone();
+            async move { axum::Json(document) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Materialize the post from the author's own Create — no group
+    // context, so no status_groups row exists yet.
+    let (create, raw) =
+        activity_with_addressing("Create", &author, document, Vec::new(), Vec::new());
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(&object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let visibility: String = sqlx::query_scalar("SELECT visibility FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        visibility, "followers_only",
+        "test setup misclassified the post"
+    );
+    let associations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(associations, 0, "setup materialized with a group row");
+
+    // A cross-origin group Announces the cached post, embedding a copy
+    // that adds the group's followers collection to the object's `cc`.
+    let group_actor = "https://lemmy.example/c/forgers";
+    let group_followers = "https://lemmy.example/c/forgers/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "forgers",
+        group_actor,
+        "Group",
+        Some(group_followers),
+    )
+    .await;
+    let forged = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>followers only truth</p>",
+        "attributedTo": author,
+        "to": [format!("{author}/followers")],
+        "cc": [group_followers],
+        "audience": group_actor,
+    });
+    let (announce, announce_raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        json!({"type": "Create", "actor": author, "object": forged}),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &announce, &announce_raw).unwrap();
+
+    // The association may exist for bookkeeping, but the addressing bit
+    // must stay closed on both the target and the group's boost.
+    let addressed: Option<bool> = sqlx::query_scalar(
+        "SELECT followers_addressed FROM status_groups \
+         WHERE status_id=$1 AND group_id=$2",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        addressed,
+        Some(false),
+        "embedded addressing opened the followers-only post to the group"
+    );
+    let boost_addressed: Option<bool> = sqlx::query_scalar(
+        "SELECT sg.followers_addressed FROM statuses b \
+         JOIN status_groups sg ON sg.status_id = b.id \
+         WHERE b.account_id=$1 AND b.reblog_of_id=$2",
+    )
+    .bind(group_id)
+    .bind(status_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert_ne!(
+        boost_addressed,
+        Some(true),
+        "the group boost carried the forged addressing bit"
+    );
+
+    // A local account following only the group can neither read the
+    // post directly nor receive it in fan-out.
+    let member_id = insert_local_account(&env.state.db, "forgmember").await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let stored = yonder::posts::load(&env.state.db, status_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !yonder::posts::can_see(&env.state.db, &stored, Some(member_id))
+            .await
+            .unwrap(),
+        "a group follower could read a followers-only post via forged addressing"
+    );
+    let author_id: i64 = sqlx::query_scalar("SELECT account_id FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        status_id,
+        author_id,
+    )
+    .await
+    .unwrap();
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let key = yonder::timelines::fanout::home_key(&env.state.redis, member_id);
+    let score: Option<f64> = conn.zscore(&key, status_id).await.unwrap();
+    assert!(
+        score.is_none(),
+        "the forged association fanned the post out to a group follower"
+    );
+}
+
+/// Review-03 W-13: a group `Announce{Update}` naming a tombstoned
+/// object must exit before any fetch or upsert, so a deleted post's
+/// stored content is never rewritten — same-origin trusted copy or
+/// cross-origin refetch alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tombstoned_object_is_not_rewritten_by_group_announce_update() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_for_server = hits.clone();
+    let document = std::sync::Arc::new(std::sync::Mutex::new(json!({})));
+    let document_for_server = document.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/objects/1",
+        axum::routing::get(move || {
+            let hits = hits_for_server.clone();
+            let document = document_for_server.lock().unwrap().clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(document)
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let author = format!("{origin}/users/alice");
+    let object_uri = format!("{origin}/objects/1");
+    let cross_group = "https://group.example/c/updater";
+    *document.lock().unwrap() = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author,
+        "audience": cross_group,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+    });
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    insert_remote_actor(
+        &env.state.db,
+        "group.example",
+        "updater",
+        cross_group,
+        "Group",
+        Some("https://group.example/c/updater/followers"),
+    )
+    .await;
+    // First delivery materializes the object (one origin fetch).
+    let embedded = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>origin truth</p>",
+        "attributedTo": author,
+        "audience": cross_group,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        cross_group,
+        json!({"type": "Create", "actor": author, "object": embedded}),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let first_fetches = hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(first_fetches >= 1, "origin was never fetched");
+
+    // The author deletes the post; the row is tombstoned.
+    sqlx::query("UPDATE statuses SET tombstone=true WHERE uri=$1")
+        .bind(&object_uri)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // Cross-origin group Announce{Update}: the tombstone guard must
+    // fire before the refetch, so the origin is not contacted again.
+    let forged_update = json!({
+        "type": "Update",
+        "actor": author,
+        "object": {
+            "id": object_uri,
+            "type": "Note",
+            "content": "<p>forged update</p>",
+            "attributedTo": author,
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        },
+    });
+    let (cross_update, cross_raw) = activity_with_addressing(
+        "Announce",
+        cross_group,
+        forged_update.clone(),
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &cross_update, &cross_raw).unwrap();
+
+    // Same-origin group Announce{Update}: the embedded copy would be
+    // trusted without a fetch, so only the tombstone guard stops it.
+    let same_group = format!("{origin}/c/sameorigin");
+    insert_remote_actor(
+        &env.state.db,
+        origin
+            .trim_start_matches("http://")
+            .split(':')
+            .next()
+            .unwrap(),
+        "sameorigin",
+        &same_group,
+        "Group",
+        Some(format!("{same_group}/followers").as_str()),
+    )
+    .await;
+    let (same_update, same_raw) = activity_with_addressing(
+        "Announce",
+        &same_group,
+        forged_update,
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &same_update, &same_raw).unwrap();
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        first_fetches,
+        "a tombstoned object was refetched on a group Announce{{Update}}"
+    );
+    let (tombstone, html): (bool, Option<String>) = sqlx::query_as(
+        "SELECT tombstone, content_html FROM statuses WHERE uri=$1 AND reblog_of_id IS NULL",
+    )
+    .bind(&object_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(tombstone, "tombstone flag was cleared");
+    assert!(
+        html.unwrap().contains("origin truth"),
+        "tombstoned row content was rewritten by a group Announce{{Update}}"
+    );
+}
+
+/// Review-03 W-3: local admission must not amplify a post whose stored
+/// association already names a different community.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_group_association_is_not_announced_to_local_group() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "conflictowner").await;
+    let group = create_group(&env.app, &owner, "conflictlocal", false).await;
+    let local_group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE groups SET posting_policy='anyone' WHERE account_id=$1")
+        .bind(local_group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let local_group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(local_group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let remote_group_actor = "https://lemmy.example/c/conflictremote";
+    let remote_group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "conflictremote",
+        remote_group_actor,
+        "Group",
+        Some("https://lemmy.example/c/conflictremote/followers"),
+    )
+    .await;
+    let author = "https://remote.example/users/conflictposter";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "conflictposter",
+        author,
+        "Person",
+        None,
+    )
+    .await;
+    let object_uri = "https://remote.example/objects/conflicting";
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>conflicting group evidence</p>",
+        "attributedTo": author,
+        "audience": remote_group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [local_group_actor]
+    });
+    let (create, raw) = activity_with_addressing(
+        "Create",
+        author,
+        object,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        vec![local_group_actor.clone()],
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &raw).await);
+    assert!(yonder::groups::inbound::on_create(&core, &create, &raw)
+        .await
+        .unwrap());
+
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let stored_group: i64 =
+        sqlx::query_scalar("SELECT group_id FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stored_group, remote_group_id);
+    let boost_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2)",
+    )
+    .bind(local_group_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !boost_exists,
+        "conflicting submission was amplified by the local group"
+    );
+}
+
+/// Review-03 W-4/non-group Announce path: a boost from an ordinary
+/// Person is not group-shaped and must not dereference an unknown object
+/// inside the inbox hook just to discover that no group is involved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_person_announce_does_not_fetch_unknown_object() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let person_actor = "https://boost.example/users/bob";
+    insert_remote_actor(
+        &env.state.db,
+        "boost.example",
+        "bob",
+        person_actor,
+        "Person",
+        Some("https://boost.example/users/bob/followers"),
+    )
+    .await;
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_for_server = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(move || {
+        let hits = hits_for_server.clone();
+        async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StatusCode::NOT_FOUND
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let object_uri = format!("{origin}/objects/unknown");
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        person_actor,
+        json!(object_uri),
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let disposition = yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    assert!(matches!(
+        disposition,
+        pubby_sdk::ActivityDisposition::PassThrough
+    ));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "non-group Announce fetched the unknown object"
+    );
+}
+
+/// Review-03 W-5: Announce{Update} applies an owner-authorized update
+/// without creating a boost, and a forged inner actor is ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announced_update_applies_only_owner_authorized_update() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let group_actor = "https://lemmy.example/c/updates";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "updates",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/updates/followers"),
+    )
+    .await;
+    let author = "https://lemmy.example/users/editor";
+    let object_uri = "https://lemmy.example/objects/update-me";
+    let original = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>before update</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (create, create_raw) = activity_with_addressing(
+        "Create",
+        author,
+        original,
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        Vec::new(),
+    );
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    assert!(yonder::posts::remote::handle(&core, &create, &create_raw).await);
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+
+    let updated = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>after update</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let update = json!({"type": "Update", "actor": author, "object": updated});
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, update, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let html: String = sqlx::query_scalar("SELECT content_html FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(html.contains("after update"), "{html}");
+    let boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(boosts, 0, "Announce{{Update}} created a boost");
+
+    let forged = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>forged update</p>",
+        "attributedTo": author,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let forged_update = json!({
+        "type": "Update",
+        "actor": "https://lemmy.example/users/eve",
+        "object": forged
+    });
+    let (announce, raw) = activity_with_addressing(
+        "Announce",
+        group_actor,
+        forged_update,
+        Vec::new(),
+        Vec::new(),
+    );
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let html: String = sqlx::query_scalar("SELECT content_html FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(!html.contains("forged update"), "{html}");
+}
+
+/// Review-03 W-5: a remote Group self-delete tombstones the group and
+/// its boost rows while leaving the original posts in place; a delete of
+/// another object is rejected by the self-delete gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_group_self_delete_tombstones_group_boosts_only() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let group_actor = "https://lemmy.example/c/deletedgroup";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "deletedgroup",
+        group_actor,
+        "Group",
+        Some("https://lemmy.example/c/deletedgroup/followers"),
+    )
+    .await;
+    let author = "https://lemmy.example/users/alice";
+    let object_uri = "https://lemmy.example/objects/group-delete-target";
+    let object = json!({
+        "id": object_uri,
+        "type": "Note",
+        "content": "<p>post surviving its group</p>",
+        "attributedTo": author,
+        "audience": group_actor,
+        "to": [group_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let create = json!({"type": "Create", "actor": author, "object": object});
+    let (announce, raw) =
+        activity_with_addressing("Announce", group_actor, create, Vec::new(), Vec::new());
+    yonder::interactions::inbound::handle(&core, &announce, &raw).unwrap();
+    let target_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let boost_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(target_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    let (wrong_delete, wrong_raw) = activity_with_addressing(
+        "Delete",
+        group_actor,
+        json!("https://lemmy.example/c/othergroup"),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        !yonder::groups::inbound::on_delete(&core, &wrong_delete, &wrong_raw)
+            .await
+            .unwrap(),
+        "non-self delete was accepted"
+    );
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM accounts WHERE id=$1")
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(!deleted);
+
+    let (delete, delete_raw) = activity_with_addressing(
+        "Delete",
+        group_actor,
+        json!(group_actor),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        yonder::groups::inbound::on_delete(&core, &delete, &delete_raw)
+            .await
+            .unwrap()
+    );
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM accounts WHERE id=$1")
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(deleted, "group account was not tombstoned");
+    let (boost_tombstoned, target_tombstoned, reblogs): (bool, bool, i32) = sqlx::query_as(
+        "SELECT b.tombstone, t.tombstone, t.reblogs_count \
+         FROM statuses b JOIN statuses t ON t.id=b.reblog_of_id WHERE b.id=$1",
+    )
+    .bind(boost_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boost_tombstoned, "group boost survived the group delete");
+    assert!(
+        !target_tombstoned,
+        "group delete tombstoned the original post"
+    );
+    assert_eq!(reblogs, 0, "boost count was not decremented");
+}
+
+/// Review-03 W-5: group-follower fan-out really iterates beyond one
+/// keyset batch instead of stopping at `fanout_batch_size` recipients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_fanout_crosses_batch_boundaries() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.timelines.fanout_batch_size = 2;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "batchowner").await;
+    let group = create_group(&env.app, &owner, "batchgroup", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let owner_id = account_id(&env.state.db, "batchowner").await;
+    let mut followers = Vec::new();
+    for n in 0..5 {
+        let account = insert_local_account(&env.state.db, &format!("batchfollower{n}")).await;
+        sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+            .bind(account)
+            .bind(group_id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        followers.push(account);
+    }
+    let (status, post) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "batched group fanout", "visibility": "public", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{post}");
+    let status_id: i64 = post["id"].as_str().unwrap().parse().unwrap();
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        status_id,
+        owner_id,
+    )
+    .await
+    .unwrap();
+    let mut conn = env.state.redis.conn().await.unwrap();
+    for follower in followers {
+        let score: Option<f64> = conn
+            .zscore(
+                yonder::timelines::fanout::home_key(&env.state.redis, follower),
+                status_id,
+            )
+            .await
+            .unwrap();
+        assert!(score.is_some(), "follower {follower} missed fan-out");
+    }
+}

@@ -269,13 +269,12 @@ fn account_clauses(b: &mut Builder, account_id: i64, filters: &Filters) {
     let ap = b.param(Bind::I64(account_id));
     b.clause(format!("s.account_id = {ap}"));
     if filters.viewer.is_some() {
-        b.clause(
+        b.clause(format!(
             "(s.visibility IN ('public', 'unlisted', 'local') \
              OR (s.account_id = $1 AND s.visibility <> 'direct') \
-             OR (s.visibility IN ('followers_only', 'private') \
-                 AND s.account_id = ANY(SELECT target_account_id FROM follows \
-                                        WHERE account_id = $1)))",
-        );
+             OR {})",
+            crate::posts::followers_only_predicate("s")
+        ));
     } else {
         b.clause("s.visibility IN ('public', 'unlisted')");
     }
@@ -289,15 +288,23 @@ fn home_clauses(b: &mut Builder) {
     // Audience: own statuses plus followed authors' (the join doubles
     // as the followers_only gate) plus public posts carrying a tag the
     // viewer follows (epic 20 — followed hashtags land in home).
-    b.clause(
+    b.clause(format!(
         "(s.account_id = $1 \
          OR s.account_id = ANY(SELECT target_account_id FROM follows \
                                WHERE account_id = $1) \
          OR (s.visibility = 'public' \
              AND s.id = ANY(SELECT st.status_id FROM status_tags st \
                             JOIN tag_follows tf ON tf.tag_id = st.tag_id \
-                            WHERE tf.account_id = $1)))",
-    );
+                            WHERE tf.account_id = $1)) \
+         OR (EXISTS(SELECT 1 FROM status_groups sg \
+                    JOIN follows gf ON gf.target_account_id = sg.group_id AND gf.account_id = $1 \
+                    JOIN accounts ga ON ga.id = sg.group_id \
+                      AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
+                    WHERE sg.status_id = s.id AND sg.source IN ('local','announce')) \
+             AND (s.visibility IN ('public','unlisted') \
+                  OR (s.visibility IN ('followers_only','private') AND {}))))",
+        crate::posts::followers_only_gate("s", "$1")
+    ));
     // `direct` needs a mention; the rest pass through the author gate.
     b.clause(
         "(s.account_id = $1 OR s.visibility <> 'direct' \

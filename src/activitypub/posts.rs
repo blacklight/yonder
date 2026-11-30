@@ -255,29 +255,89 @@ fn article_summary_html(status: &StatusRow) -> Option<String> {
     (!paragraphs.is_empty()).then(|| paragraphs.join(""))
 }
 
-/// The full object document (Note/Article/Question) for a stored
+/// The group actor associated with a status, with the stored followers
+/// collection URL needed for private-community addressing.
+struct ObjectGroup {
+    actor_id: String,
+    followers_url: Option<String>,
+}
+
+async fn object_group(ctx: &PostContext, status_id: i64) -> Result<Option<ObjectGroup>> {
+    let row = sqlx::query(
+        "SELECT a.actor_id, a.domain, a.actor_data FROM status_groups sg \
+         JOIN accounts a ON a.id=sg.group_id \
+         WHERE sg.status_id=$1 AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_optional(&ctx.db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let actor_id: String = row.get("actor_id");
+    let domain: Option<String> = row.get("domain");
+    let actor_data: Value = row.get("actor_data");
+    let followers_url =
+        super::lookup::actor_collection_uri(&actor_data, "followers").or_else(|| {
+            domain
+                .is_none()
+                .then(|| crate::groups::context::local_group_followers_url(&actor_id))
+        });
+    Ok(Some(ObjectGroup {
+        actor_id,
+        followers_url,
+    }))
+}
+
+/// The full object document (Note/Article/Question/Page) for a stored
 /// status — served verbatim by the object GET and embedded in
 /// Create/Update.
 pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value> {
     let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
-    let followers = format!("{actor_id}/followers");
+    let author_followers = format!("{actor_id}/followers");
+    let group = object_group(ctx, status.id).await?;
+    // Private group posts are addressed to the community's followers
+    // collection, not the author's: membership in a locked/private
+    // community is the access list, and the author may have no follower
+    // overlap with it at all.
+    let followers = if matches!(status.visibility.as_str(), "followers_only" | "private") {
+        group
+            .as_ref()
+            .and_then(|g| g.followers_url.clone())
+            .unwrap_or_else(|| author_followers.clone())
+    } else {
+        author_followers
+    };
     let mentions = mention_audience(ctx, status.id).await?;
     let mention_urls = posts::mentions::mention_actor_urls(&mentions);
-    let (to, cc) = posts::addressing(&status.visibility, &followers, &mention_urls);
+    let audience = group.as_ref().map(|g| g.actor_id.clone());
+    let (to, cc) = posts::addressing(
+        &status.visibility,
+        &followers,
+        &mention_urls,
+        audience.as_deref(),
+    );
 
     let mut object = Object::new(status.uri.clone().unwrap_or_default());
-    let article = posts::is_article(status);
     let event = event_bundle(ctx, status).await?;
-    object.object_type = if status.poll_id.is_some() {
-        "Question"
-    } else if article {
-        "Article"
-    } else if event.is_some() {
-        "Event"
-    } else {
-        "Note"
+    object.object_type = status.object_type.clone().unwrap_or_else(|| {
+        if status.poll_id.is_some() {
+            "Question"
+        } else if posts::is_article(status) {
+            "Article"
+        } else if event.is_some() {
+            "Event"
+        } else {
+            "Note"
+        }
+        .to_string()
+    });
+    let article = object.object_type == "Article";
+    let group_post = group.is_some();
+    if let Some(audience) = &audience {
+        object.audience = vec![audience.clone()];
     }
-    .to_string();
+    if group_post && object.object_type == "Page" {
+        object.name = status.title.clone().filter(|t| !t.is_empty());
+    }
     object.content = status
         .content_html
         .clone()
@@ -325,6 +385,18 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
     object.language = status.language.clone();
 
     let mut doc = object.to_json();
+    // Friendica-style titled Notes don't use `Object.name` above
+    // (Mastodon treats a Note's name as insignificant), and pubby's
+    // model has no `nameMap` field for either shape. The group contract
+    // requires the wire name/nameMap for both.
+    if group_post && matches!(object.object_type.as_str(), "Note" | "Page") {
+        if let Some(title) = status.title.as_deref().filter(|t| !t.is_empty()) {
+            doc["name"] = json!(title);
+            if let Some(lang) = status.language.as_deref() {
+                doc["nameMap"] = json!({ lang: title });
+            }
+        }
+    }
     // `source` (markdown round-trip) — `Object` has no field for it.
     doc["source"] = json!({
         "content": status.content,
@@ -809,18 +881,14 @@ fn object_for_activity(doc: &Value) -> Object {
     Object::from_json(doc)
 }
 
-/// Create activity → `delivery::publish` (stores the `activities` row,
-/// invalidates doc-cache prefixes, fans out through the durable
-/// ledger).
-pub async fn publish_create(
+/// Build the author-signed Create document for a stored local status.
+/// Shared by ordinary publication and a local group's verified
+/// Announce wrapper.
+pub(crate) async fn create_activity_document(
     ap: &ApContext,
     ctx: &PostContext,
     status: &StatusRow,
-    _resolved: &[ResolvedMention],
-) -> Result<()> {
-    if status.visibility == "local" {
-        return Ok(());
-    }
+) -> Result<Value> {
     let username = username_of(ctx, status.account_id).await?;
     let doc = build_object(ctx, status).await?;
     let obj = object_for_activity(&doc);
@@ -834,20 +902,45 @@ pub async fn publish_create(
     if posts::is_event(status) {
         activity["@context"] = context::event_context();
     }
-    delivery::publish(ap, &username, &activity).await?;
+    Ok(activity)
+}
+
+/// Publish an already-built author Create. Group posts build it once so
+/// the byte-for-byte same activity is both delivered by the author and
+/// embedded in the group's Announce.
+pub(crate) async fn publish_create_activity(
+    ap: &ApContext,
+    ctx: &PostContext,
+    status: &StatusRow,
+    activity: &Value,
+) -> Result<()> {
+    if status.visibility == "local" {
+        return Ok(());
+    }
+    let username = username_of(ctx, status.account_id).await?;
+    delivery::publish(ap, &username, activity).await?;
     Ok(())
 }
 
-/// `PUT` edit → `Update` activity carrying the full new object.
-pub async fn publish_update(
+/// Create activity → `delivery::publish` (stores the `activities` row,
+/// invalidates doc-cache prefixes, fans out through the durable
+/// ledger).
+pub async fn publish_create(
     ap: &ApContext,
     ctx: &PostContext,
     status: &StatusRow,
     _resolved: &[ResolvedMention],
 ) -> Result<()> {
-    if status.visibility == "local" {
-        return Ok(());
-    }
+    let activity = create_activity_document(ap, ctx, status).await?;
+    publish_create_activity(ap, ctx, status, &activity).await
+}
+
+/// Build the author-signed Update document for a stored local status.
+pub(crate) async fn update_activity_document(
+    ap: &ApContext,
+    ctx: &PostContext,
+    status: &StatusRow,
+) -> Result<Value> {
     let username = username_of(ctx, status.account_id).await?;
     let doc = build_object(ctx, status).await?;
     let obj = object_for_activity(&doc);
@@ -887,6 +980,21 @@ pub async fn publish_update(
             }
         }
     }
+    Ok(activity)
+}
+
+/// `PUT` edit → `Update` activity carrying the full new object.
+pub async fn publish_update(
+    ap: &ApContext,
+    ctx: &PostContext,
+    status: &StatusRow,
+    _resolved: &[ResolvedMention],
+) -> Result<()> {
+    if status.visibility == "local" {
+        return Ok(());
+    }
+    let username = username_of(ctx, status.account_id).await?;
+    let activity = update_activity_document(ap, ctx, status).await?;
     delivery::publish(ap, &username, &activity).await?;
     Ok(())
 }
@@ -908,15 +1016,28 @@ async fn event_participant_actors(ctx: &PostContext, status_id: i64) -> Result<V
     .map_err(Into::into)
 }
 
-/// Delete → `Delete(object_uri)` to the stored audience's inboxes.
-pub async fn publish_delete(ap: &ApContext, ctx: &PostContext, status: &StatusRow) -> Result<()> {
+/// Build the author-signed Delete document for a status URI.
+pub(crate) async fn delete_activity_document(
+    ap: &ApContext,
+    ctx: &PostContext,
+    status: &StatusRow,
+) -> Result<Value> {
     let username = username_of(ctx, status.account_id).await?;
     let Some(uri) = status.uri.clone() else {
-        return Ok(());
+        return Err(Error::Validation("status has no AP uri".into()));
     };
     let handler = crate::activitypub::handler_for_username(ap, &username)?
         .ok_or_else(|| Error::NotFound(format!("actor {username}")))?;
-    let activity = sync_call(move || handler.outbox.build_delete_activity_obj(&uri)).await;
+    Ok(sync_call(move || handler.outbox.build_delete_activity_obj(&uri)).await)
+}
+
+/// Delete → `Delete(object_uri)` to the stored audience's inboxes.
+pub async fn publish_delete(ap: &ApContext, ctx: &PostContext, status: &StatusRow) -> Result<()> {
+    let username = username_of(ctx, status.account_id).await?;
+    if status.uri.is_none() {
+        return Ok(());
+    }
+    let activity = delete_activity_document(ap, ctx, status).await?;
     delivery::publish(ap, &username, &activity).await?;
     Ok(())
 }

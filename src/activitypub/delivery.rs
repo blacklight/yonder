@@ -480,10 +480,20 @@ pub fn http_client(ctx: &ApContext) -> HttpClient {
 /// interactive lookup) shrink the ureq global timeout instead of
 /// letting one slow origin stall the request past it.
 pub fn http_client_with_timeout(ctx: &ApContext, timeout: std::time::Duration) -> HttpClient {
+    http_client_core_with_timeout(&ctx.core, timeout)
+}
+
+/// [`http_client_with_timeout`] for callers that only hold the shared
+/// core — inbound group Announce trust fetches run inside pubby's
+/// synchronous hook, where the outer [`ApContext`] is unavailable.
+pub fn http_client_core_with_timeout(
+    core: &super::ApCore,
+    timeout: std::time::Duration,
+) -> HttpClient {
     let timeout = timeout.min(std::time::Duration::from_secs(
-        ctx.core.config.federation.request_timeout_seconds,
+        core.config.federation.request_timeout_seconds,
     ));
-    if ctx.core.config.federation.allow_private_targets {
+    if core.config.federation.allow_private_targets {
         HttpClient::new_relaxed(timeout)
     } else {
         HttpClient::new(timeout)

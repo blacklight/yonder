@@ -184,10 +184,8 @@ fn status_visible(alias: &str) -> String {
              vs.account_id = $1 OR vs.visibility IN ('public', 'unlisted', 'local') \
              OR EXISTS (SELECT 1 FROM status_mentions vsm \
                         WHERE vsm.status_id = vs.id AND vsm.account_id = $1) \
-             OR (vs.visibility IN ('followers_only', 'private') \
-                 AND EXISTS (SELECT 1 FROM follows vf \
-                             WHERE vf.account_id = $1 \
-                               AND vf.target_account_id = vs.account_id)))))"
+             OR {})))",
+        crate::posts::followers_only_predicate("vs")
     )
 }
 

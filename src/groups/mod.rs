@@ -6,4 +6,8 @@
 //! and ownership reassignment used by the REST and account-lifecycle
 //! surfaces.
 
+pub mod announce;
 pub mod api;
+pub mod context;
+pub mod federation;
+pub mod inbound;

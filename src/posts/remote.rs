@@ -62,6 +62,20 @@ pub(crate) async fn handle_as(
     raw: &Value,
     origin: IngestOrigin,
 ) -> bool {
+    handle_as_with_group_hint(core, activity, raw, origin, None).await
+}
+
+/// [`handle_as`] with the announcing group that was already verified by
+/// the group ingestion pipeline. The hint only chooses which author
+/// audience claim is materialized first; provenance remains `audience`
+/// until the Announce ingester upgrades it.
+pub(crate) async fn handle_as_with_group_hint(
+    core: &ApCore,
+    activity: &pubby_sdk::Activity,
+    raw: &Value,
+    origin: IngestOrigin,
+    group_hint: Option<&crate::groups::context::GroupContext>,
+) -> bool {
     let object = raw.get("object").cloned().unwrap_or(Value::Null);
     match activity.activity_type.as_str() {
         "Create" | "Update" => {
@@ -74,7 +88,7 @@ pub(crate) async fn handle_as(
             {
                 return true;
             }
-            match upsert(core, activity, &object).await {
+            match upsert(core, activity, &object, group_hint).await {
                 Err(e) => tracing::warn!(error = %e, "remote status upsert failed"),
                 Ok(outcome) => {
                     if let Some(uri) = object.get("id").and_then(|v| v.as_str()) {
@@ -616,6 +630,7 @@ fn infer_visibility(
     activity: &pubby_sdk::Activity,
     object: &Value,
     actor_id: &str,
+    group: Option<&crate::groups::context::GroupContext>,
 ) -> &'static str {
     // Activity addressing is parsed on the `Activity`; object
     // addressing supplements it (some servers address only the inner
@@ -634,6 +649,17 @@ fn infer_visibility(
     let followers = followers_url(actor_id);
     if to.iter().chain(cc.iter()).any(|u| *u == followers) {
         return "followers_only";
+    }
+    // Threadiverse private communities address the *group's* followers
+    // collection rather than the author's (which group posts may not
+    // even have). The URL comes from the stored actor document for
+    // remote groups — never a synthesized guess.
+    if let Some(group) = group {
+        if let Some(group_followers) = &group.followers_url {
+            if to.iter().chain(cc.iter()).any(|u| u == group_followers) {
+                return "followers_only";
+            }
+        }
     }
     "direct"
 }
@@ -670,7 +696,12 @@ enum Upsert {
 /// `Person` while `attributedTo` is the `Group` — the actor may be the
 /// attributedTo, the object-level `actor`, or a disclosed organizer,
 /// provided its host matches the object id's host.
-async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -> Result<Upsert> {
+async fn upsert(
+    core: &ApCore,
+    activity: &pubby_sdk::Activity,
+    object: &Value,
+    group_hint: Option<&crate::groups::context::GroupContext>,
+) -> Result<Upsert> {
     let Some(author) = attributed_to(object) else {
         return Ok(Upsert::Ignored);
     };
@@ -750,8 +781,24 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
         // (some servers never send the Create).
     }
 
+    // Group context is detected before the write transaction: resolving
+    // an unknown remote group may perform a bounded signed fetch, which
+    // must never happen while rows are locked. A verified group Announce
+    // supplies the group here so a multi-community object cannot have its
+    // initial audience claim stolen by whichever community sorts first.
+    let group_context = if let Some(group) = group_hint {
+        Some(group.clone())
+    } else {
+        match crate::groups::context::detect(core, activity, object).await {
+            Ok(group) => group,
+            Err(e) => {
+                tracing::warn!(uri = %object_id, error = %e, "group context detection failed");
+                None
+            }
+        }
+    };
     let account_id = ensure_account(core, &author).await?;
-    let visibility = infer_visibility(activity, object, &author);
+    let visibility = infer_visibility(activity, object, &author, group_context.as_ref());
     let is_event_obj = object_type == "Event";
     // Parsed once here — pure — and reused for media resolution and
     // the post-upsert `events` sync inside the transaction.
@@ -794,7 +841,8 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
     // Events are NOT folded like Mastodon "converted" types: the name
     // lives in `statuses.title`, the structured fields in the `events`
     // table, and `summary` never becomes body text or a CW.
-    let converted = matches!(object_type, "Article" | "Page" | "Audio" | "Video");
+    let converted =
+        matches!(object_type, "Article" | "Page" | "Audio" | "Video") && group_context.is_none();
     // Inline `<img>`s in remote HTML are only trusted when the same
     // object also delivers the image as an attachment (Yonder/Mastodon
     // style) — or, for the converted long-form types, unconditionally:
@@ -1407,6 +1455,24 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
                 .bind(new_q)
                 .execute(&mut *tx)
                 .await?;
+        }
+    }
+    // Author-claimed group audience. Only remote groups are written
+    // here: local-group admission is policy-checked by `groups::inbound`
+    // before the verified `local` row is written. `announce` rows are
+    // written (or upgrade this row) by the Announce ingester.
+    if let Some(group) = &group_context {
+        if !group.local {
+            let followers_addressed = crate::groups::context::followers_addressed(group, object);
+            crate::groups::context::write_status_group(
+                &mut tx,
+                status_id,
+                group,
+                "audience",
+                followers_addressed,
+                false,
+            )
+            .await?;
         }
     }
     tx.commit().await?;
@@ -2227,7 +2293,7 @@ impl RemoteStatusFetchJob {
             }
         }
         let fetched = match lookup::fetch_remote_object_detailed(ap, uri).await? {
-            lookup::RemoteFetch::Gone => {
+            lookup::RemoteFetch::Gone | lookup::RemoteFetch::Deleted { .. } => {
                 let _ = cache
                     .set(&key, &json!({"s": "fail"}), FAIL_MARKER_TTL)
                     .await;

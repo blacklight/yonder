@@ -191,6 +191,18 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
             // `handle` logs its own failures and never errors the
             // hook — PassThrough keeps pubby's dispatch intact.
             sync_block(crate::posts::remote::handle(&core, activity, raw));
+            if activity.activity_type == "Create" {
+                if let Err(e) = sync_block(crate::groups::inbound::on_create(&core, activity, raw))
+                {
+                    tracing::warn!(error = %e, "group Create admission failed");
+                }
+            }
+            if activity.activity_type == "Delete" {
+                if let Err(e) = sync_block(crate::groups::inbound::on_delete(&core, activity, raw))
+                {
+                    tracing::warn!(error = %e, "group Delete handling failed");
+                }
+            }
             // Catodon-style `inviteTo` DMs — self-guards on the
             // extension property; logs and swallows its own errors.
             if activity.activity_type == "Create" {
@@ -738,7 +750,7 @@ impl RemoteActorFetchJob {
                 clear_fetch_markers(&self.ctx.core.db, actor_url, account_id).await;
                 Ok(FetchOutcome::Remote)
             }
-            super::lookup::RemoteFetch::Gone => {
+            super::lookup::RemoteFetch::Gone | super::lookup::RemoteFetch::Deleted { .. } => {
                 // The remote says the actor doesn't exist (or the URL
                 // is unfetchable) — a retry can't help. Stamp the
                 // markers so reads and the sweep stop re-enqueueing,

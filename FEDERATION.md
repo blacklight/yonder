@@ -18,6 +18,116 @@ interoperability notes (FEP-8a8e).
 | Webmention | incoming verification + outgoing notifications |
 | NodeInfo 2.0/2.1 | yes |
 
+
+## Threadiverse groups
+
+Yonder implements the Lemmy/Friendica-style group model with `Group`
+actors. Local groups are provisioned as actor documents with
+`attributedTo` pointing at their moderators collection,
+`manuallyApprovesFollowers` reflecting the locked state, and web URLs
+under `/c/{name}`.
+
+### Outbound
+
+- A top-level post targeting a group is a `Page` for Lemmy/PieFed/Mbin
+  and other Threadiverse targets, or a titled `Note` for
+  Friendica/unknown software. It carries `name`, the community in
+  `audience`, and the community in `to`/`cc` according to visibility.
+  Replies in group threads stay `Note`s and inherit the community
+  audience/addressing.
+- Posts accepted by a local group are amplified as
+  `Announce{Create{object}}` signed by the group. Public posts use the
+  Lemmy-shaped audience (`to: [group, Public]`, `cc: [group
+  followers]`); private-community posts address the group followers
+  collection instead of `Public`. Like Lemmy, a second compatibility
+  Announce carrying the bare content object (`Announce{object}`) is
+  sent under a distinct activity id so Mastodon-family servers that
+  resolve `Announce.object` by id can dereference the post directly.
+  Author `Update`/`Delete` activities
+  are re-announced by the local group, and the group's local boost row
+  is tombstoned on deletes.
+- Remote authors posting directly to a local group are admitted only
+  when the group is unlocked or they are approved followers, and when
+  its posting policy allows them. Policy failures are answered with
+  `Reject{Create}` signed by the group. A top-level post is a
+  submission only when it addresses the group authoritatively — in
+  `audience`, or in `to` (the Lemmy/Friendica form); a `cc`-only
+  reference is a Mastodon-style passing mention, not a submission.
+  Direct messages and passing mention-like replies are not submissions.
+
+### Inbound trust rules
+
+A group `Announce` is **not** trusted as a plain boost of embedded
+JSON:
+
+1. Content objects are trusted inline only when the announcing group
+   and the object share an origin. Otherwise the embedded bytes and
+   Create envelope are discarded and the object id is refetched from
+   its origin with a signed, bounded, SSRF-guarded GET. If the origin
+   cannot be reached, nothing materializes. Deletion is sticky: an
+   Announce naming a tombstoned object is dropped before any fetch or
+   rewrite — including an `Announce{Update}` — so a removed post is
+   never re-materialized or rewritten by a group.
+2. Even after that decision, the object id and `attributedTo` author
+   must share an origin, and the inner author's domain/account must not
+   be suspended. A remote group cannot materialize or rewrite a local
+   author identity. An already-materialized object may still be
+   associated/boosted because its stored ownership is already verified;
+   the embedded copy is not re-ingested, and because that copy is the
+   announcing group's, its `to`/`cc` are not evidence of the author's
+   addressing — a brand-new association starts with the
+   private-community bit closed, and only a fresh author-signed ingest
+   reopens it.
+3. `Like`, `Dislike`, `Undo`, `Update`, `Delete`, `Block`,
+   collection-management, moderation and unknown activities wrapped in
+   an Announce are never reattributed to their inner actor and never
+   produce content or boost rows. Votes only mark remote counters
+   stale. `Update`/`Delete` apply only when the inner actor owns the
+   stored object. A cross-origin Delete also requires a verified
+   association between the target and the announcing group, plus
+   explicit deletion proof from the origin: HTTP `410 Gone` or a
+   canonical `Tombstone` document fetched without crossing to another
+   origin. HTTP `404` and network failures are not deletion evidence
+   because they can mean the object is hidden from this instance or
+   temporarily unavailable.
+4. `status_groups.source` records how a group association was proven:
+   `local` for a post accepted by a local group, `announce` for the
+   group's own signed amplification, and `audience` for an author claim
+   alone. Only `local`/`announce` widen group-follower fan-out or
+   private-community visibility; `audience` never does. If an object
+   names several communities, the verified announcing community wins the
+   single association slot when it is present in the object's own
+   audience/addressing. A community does not amplify a remote object
+   whose stored association already belongs to a different community.
+5. Replays are idempotent. A live duplicate Announce is ignored, while
+   a replay of an Announce id whose boost was tombstoned by
+   `Undo{Announce}` does not resurrect the boost. A new Announce id can
+   create a fresh boost for the same object. Locally stored group
+   activity documents are immutable under their ActivityPub id, so a
+   replay with altered embedded bytes cannot rewrite an activity that
+   may already have been delivered.
+6. Once the announcer is verified as a Group, the Announce never falls
+   through to the ordinary boost path: an unfetchable, undetectable or
+   unattributable payload is dropped instead of becoming a boost under
+   the group's identity. Independently, the ordinary boost path only
+   accepts world-readable (`public`/`unlisted`) targets and stores the
+   target's visibility, so no remote Announce — group or person — can
+   produce a boost of a followers-only or instance-local post.
+
+Private-community posts are recognized when the group's stored
+`followers` collection URL (read from its actor document, never
+synthesized for remote groups) appears in the content object's `to` or
+`cc`. The redistribution envelope of an Announce is never evidence: not
+by itself, and not on an already-materialized object whose embedded
+copy the announcing group controls. Authoritative author
+`Create`/`Update` documents replace this write-time bit; Announce
+bookkeeping does not reopen it after the collection is removed.
+Private-community posts are visible to local
+followers of the verified group through the same visibility predicate on
+home, thread context, notifications, search and direct reads. That
+grant ends when the group account is deleted or suspended; deleted or
+suspended groups also do not fan out new group posts to their followers.
+
 ## FEP-8a8e: Events
 
 ### Outbound

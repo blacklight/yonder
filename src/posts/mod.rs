@@ -200,23 +200,39 @@ pub fn addressing(
     visibility: &str,
     followers: &str,
     mentions: &[String],
+    audience: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let public = pubby_sdk::AS_PUBLIC.to_string();
+    let push_audience = |items: &mut Vec<String>| {
+        if let Some(audience) = audience {
+            if !audience.is_empty() && !items.iter().any(|item| item == audience) {
+                items.push(audience.to_string());
+            }
+        }
+    };
     match visibility {
         "public" => {
             let mut cc = vec![followers.to_string()];
+            push_audience(&mut cc);
             cc.extend(mentions.iter().cloned());
             (vec![public], cc)
         }
         "unlisted" => {
             let mut to = vec![followers.to_string()];
             to.extend(mentions.iter().cloned());
-            (to, vec![public])
+            let mut cc = vec![public];
+            push_audience(&mut cc);
+            (to, cc)
         }
-        "direct" | "local" => (mentions.to_vec(), Vec::new()),
+        "direct" | "local" => {
+            let mut to = mentions.to_vec();
+            push_audience(&mut to);
+            (to, Vec::new())
+        }
         // followers_only / private
         _ => {
             let mut to = vec![followers.to_string()];
+            push_audience(&mut to);
             to.extend(mentions.iter().cloned());
             (to, Vec::new())
         }
@@ -500,20 +516,55 @@ pub async fn can_see(
         },
         // followers_only / private
         _ => match viewer_account_id {
-            Some(viewer) => Ok(sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM follows \
-                 WHERE account_id = $1 AND target_account_id = $2) \
+            Some(viewer) => Ok(sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS(SELECT 1 FROM statuses s \
+                     WHERE s.id = $2 AND {}) \
                  OR EXISTS(SELECT 1 FROM status_mentions \
-                 WHERE status_id = $3 AND account_id = $1)",
-            )
+                     WHERE status_id = $2 AND account_id = $1)",
+                followers_only_gate("s", "$1")
+            ))
             .bind(viewer)
-            .bind(status.account_id)
             .bind(status.id)
             .fetch_one(db)
             .await?),
             None => Ok(false),
         },
     }
+}
+
+/// SQL gate for follower-only audiences. `viewer` is a SQL expression
+/// that yields the viewer's account id (usually the `$1` bind; the
+/// fan-out passes a column), and the status row sits under `alias`.
+/// Besides the author-follow rule, a verified group post
+/// (`local`/`announce`, never a bare `audience` claim) is visible to
+/// accounts following that live group when the object was actually
+/// addressed to the group's followers collection.
+///
+/// This is the single copy of the private-community audience rule —
+/// timelines, context, notifications, search, direct reads and the
+/// group fan-out all compose it so the privacy semantics cannot drift.
+pub(crate) fn followers_only_gate(alias: &str, viewer: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM follows f \
+                 WHERE f.account_id = {viewer} AND f.target_account_id = {alias}.account_id) \
+         OR EXISTS (SELECT 1 FROM status_groups sg \
+                    JOIN follows gf ON gf.target_account_id = sg.group_id \
+                      AND gf.account_id = {viewer} \
+                    JOIN accounts ga ON ga.id = sg.group_id \
+                      AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
+                    WHERE sg.status_id = {alias}.id \
+                      AND sg.source IN ('local','announce') \
+                      AND sg.followers_addressed))"
+    )
+}
+
+/// The full visibility branch for stored `followers_only` and its wire
+/// alias `private`. The viewer is the `$1` bind.
+pub(crate) fn followers_only_predicate(alias: &str) -> String {
+    format!(
+        "({alias}.visibility IN ('followers_only', 'private') AND {})",
+        followers_only_gate(alias, "$1")
+    )
 }
 
 /// Long-form text (FEP-b2b8): `Article` (and the Mastodon-flavored
@@ -593,29 +644,25 @@ pub async fn visible_ids(
     .await?
     .into_iter()
     .collect();
-    let targets: Vec<i64> = gated
-        .iter()
-        .filter(|s| s.visibility != "direct")
-        .map(|s| s.account_id)
-        .collect();
-    let followed: std::collections::HashSet<i64> = if targets.is_empty() {
-        Default::default()
-    } else {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT target_account_id FROM follows \
-             WHERE account_id = $1 AND target_account_id = ANY($2)",
-        )
-        .bind(v)
-        .bind(&targets)
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .collect()
-    };
+    // Batched form of the [`can_see`] follower gate: the shared
+    // followers-only fragment covers both the author-follow and the
+    // verified-group branch in one query. This path backs notification
+    // rendering, so a private-community post visible through a group
+    // follow must not drop out of the batch.
+    let gated_visible: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(&format!(
+        "SELECT s.id FROM statuses s \
+         WHERE s.id = ANY($2) AND s.visibility <> 'direct' AND {}",
+        followers_only_gate("s", "$1")
+    ))
+    .bind(v)
+    .bind(&gated_ids)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
     for s in gated {
         if !hidden_statuses.contains(&s.id)
-            && (mentioned.contains(&s.id)
-                || (s.visibility != "direct" && followed.contains(&s.account_id)))
+            && (mentioned.contains(&s.id) || gated_visible.contains(&s.id))
         {
             visible.insert(s.id);
         }
@@ -659,19 +706,27 @@ mod tests {
     fn addressing_matrix() {
         let f = "https://ex/ap/users/u/followers".to_string();
         let m = vec!["https://remote/users/x".to_string()];
-        let (to, cc) = addressing("public", &f, &m);
+        let (to, cc) = addressing("public", &f, &m, None);
         assert_eq!(to, vec![pubby_sdk::AS_PUBLIC.to_string()]);
         assert!(cc.contains(&f) && cc.contains(&m[0]));
-        let (to, cc) = addressing("unlisted", &f, &m);
+        let (to, cc) = addressing("unlisted", &f, &m, None);
         assert!(to.contains(&f) && cc == vec![pubby_sdk::AS_PUBLIC.to_string()]);
-        let (to, cc) = addressing("followers_only", &f, &m);
+        let (to, cc) = addressing("followers_only", &f, &m, None);
         assert!(to.contains(&f) && cc.is_empty());
-        let (to, cc) = addressing("direct", &f, &m);
+        let (to, cc) = addressing("direct", &f, &m, None);
         assert_eq!(to, m);
         assert!(cc.is_empty());
         // `local` never federates — its audience is nominal mentions.
-        let (to, cc) = addressing("local", &f, &m);
+        let (to, cc) = addressing("local", &f, &m, None);
         assert_eq!(to, m);
         assert!(cc.is_empty());
+
+        let group = "https://remote/c/test";
+        let (to, cc) = addressing("public", &f, &m, Some(group));
+        assert!(cc.contains(&group.to_string()) && !to.contains(&group.to_string()));
+        let (to, _) = addressing("followers_only", &f, &m, Some(group));
+        assert!(to.contains(&group.to_string()));
+        let (to, cc) = addressing("unlisted", &f, &m, Some(group));
+        assert!(cc.contains(&group.to_string()) && !to.contains(&group.to_string()));
     }
 }

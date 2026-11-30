@@ -136,6 +136,12 @@ pub enum JobCommand {
     /// Payload: `{"status_id": <id>}`.
     #[command(name = "thread_path")]
     ThreadPath(JobArgs),
+    /// Sweep subscribed remote thread roots and enqueue their refresh.
+    ///
+    /// Payload: `{}` — normally enqueued by the optional
+    /// `remote_context.thread_refresh_schedule` cron.
+    #[command(name = "thread_refresh")]
+    ThreadRefresh(JobArgs),
     /// Evict cached remote media past the retention window.
     ///
     /// Payload: `{}`.
@@ -320,6 +326,7 @@ impl JobCommand {
             Self::CleanupRemoteActivities(a) => (JobKind::CleanupRemoteActivities, a),
             Self::ThreadExpand(a) => (JobKind::ThreadExpand, a),
             Self::ThreadPath(a) => (JobKind::ThreadPath, a),
+            Self::ThreadRefresh(a) => (JobKind::ThreadRefresh, a),
             Self::CleanupRemoteMedia(a) => (JobKind::CleanupRemoteMedia, a),
             Self::VerifyProfileLinks(a) => (JobKind::VerifyProfileLinks, a),
             Self::AccountDeletion(a) => (JobKind::AccountDeletion, a),

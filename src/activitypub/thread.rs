@@ -673,6 +673,21 @@ async fn expand(
     if let Err(e) = ingest(ap, &target_url, &target).await {
         tracing::warn!(error = %e, "thread target re-ingest failed");
     }
+    // A subscription keyed to the target while it was the orphan chain
+    // top can now move to the real root. This is housekeeping only —
+    // fan-out matches the whole chain even before the move — so a
+    // failure here must not fail the expansion or trigger a retry.
+    if status_id != 0 {
+        if let Err(e) = crate::groups::threads::rekey_subscriptions_for_tree(
+            &ap.core.db,
+            status_id,
+            ap.core.config.remote_context.path_max,
+        )
+        .await
+        {
+            tracing::warn!(status_id, error = %e, "thread subscription rekey failed");
+        }
+    }
     // Engagement counters ride the expansion — the target doc carries
     // the `likes`/`shares` collection refs.
     if let Err(e) = maybe_refresh_counts(ap, status_id, &target, walk).await {
@@ -1078,6 +1093,17 @@ impl JobHandler for ThreadPathJob {
                     .await?;
             }
             tx.commit().await?;
+            if let Some(parent_id) = relinked {
+                if let Err(e) = crate::groups::threads::rekey_subscriptions_for_tree(
+                    &ctx.db,
+                    parent_id,
+                    ctx.config.remote_context.path_max,
+                )
+                .await
+                {
+                    tracing::warn!(status_id, error = %e, "thread subscription rekey failed");
+                }
+            }
             record_path_done(&ctx.db, status_id).await?;
             Ok(())
         }
@@ -1097,8 +1123,56 @@ impl JobHandler for ThreadPathJob {
     }
 }
 
+/// `JobKind::ThreadRefresh` — the config-gated periodic sweep for
+/// subscribed remote roots. The sweep only fans out `ThreadExpand`
+/// jobs; each expansion keeps the normal per-status lock, walk caps
+/// and domain circuit breaker. The batch is bounded so an oversized
+/// subscription table cannot turn one cron tick into an unbounded
+/// fan-out, and least-recently-expanded roots go first so the cap does
+/// not permanently starve older rows.
+pub struct ThreadRefreshJob {
+    ap: ApContext,
+}
+
+impl ThreadRefreshJob {
+    /// Create the handler.
+    pub fn new(ap: ApContext) -> Self {
+        ThreadRefreshJob { ap }
+    }
+}
+
+#[async_trait::async_trait]
+impl JobHandler for ThreadRefreshJob {
+    async fn run(&self, ctx: &JobContext, _payload: &Value) -> Result<()> {
+        const BATCH: i64 = 100;
+        let roots = sqlx::query_scalar::<_, i64>(
+            "SELECT s.id FROM thread_subscriptions ts \
+             JOIN statuses s ON s.id = ts.root_status_id \
+             LEFT JOIN status_expansions se ON se.status_id = s.id \
+             WHERE NOT s.local AND s.uri IS NOT NULL AND NOT s.tombstone \
+             GROUP BY s.id \
+             ORDER BY MIN(se.subtree_done_at) NULLS FIRST, s.id DESC LIMIT $1",
+        )
+        .bind(BATCH)
+        .fetch_all(&ctx.db)
+        .await?;
+        for root in roots {
+            self.ap
+                .core
+                .dispatcher
+                .enqueue(
+                    JobKind::ThreadExpand,
+                    json!({"status_id": root, "round": 0}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Register this module's job handlers.
 pub(crate) fn register(registry: &mut crate::jobs::Registry, ap: &ApContext) {
     registry.register(JobKind::ThreadExpand, ThreadExpandJob::new(ap.clone()));
     registry.register(JobKind::ThreadPath, ThreadPathJob::new(ap.clone()));
+    registry.register(JobKind::ThreadRefresh, ThreadRefreshJob::new(ap.clone()));
 }

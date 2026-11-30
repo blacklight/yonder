@@ -128,6 +128,14 @@ home, thread context, notifications, search and direct reads. That
 grant ends when the group account is deleted or suspended; deleted or
 suspended groups also do not fan out new group posts to their followers.
 
+A verified group redistribution is also a delivery signal for Yonder's
+local thread subscriptions: when it newly materializes a reply, local
+users explicitly subscribed to that thread may receive a `status`
+notification even if the object was published long ago. This never
+widens visibility — subscriber, block, mute and audience checks still
+apply — and redistribution never triggers author-inbox-only mention
+notifications or ancestor-path fetching.
+
 ## FEP-8a8e: Events
 
 ### Outbound

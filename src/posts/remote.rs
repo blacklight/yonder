@@ -32,16 +32,24 @@ pub(crate) const NOTE_TYPES: &[&str] = &[
     "Note", "Question", "Article", "Page", "Audio", "Video", "Event",
 ];
 
-/// Where a remote object came from — inbox delivery vs a fetch
-/// (context expansion, search resolve, outbox sync). Fetched objects
-/// skip the inbox-only side effects: mention notifications (a
-/// backfilled thread must not notify about years-old replies) and
-/// the `ThreadPath` trigger (the walk that fetched them already
-/// materializes their path — a trigger per ingested ancestor would
-/// cascade past `path_max`).
+/// Where a remote object came from — author inbox delivery, verified
+/// group redistribution, or a fetch (context expansion, search resolve,
+/// outbox sync). Provenance controls inbox-only side effects:
+/// notification fan-out and the `ThreadPath` ancestor-fetch trigger.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IngestOrigin {
     Inbox,
+    /// Verified redistribution by a group Announce. It is not author
+    /// inbox delivery, so mention fan-out and `ThreadPath` stay closed —
+    /// a group's redistribution must not cause remote ancestor fetches
+    /// the author did not initiate. It is also not a backfill: explicit
+    /// thread subscribers may notify because the redistribution itself
+    /// is the delivery signal.
+    Announce,
+    /// Context expansion, search resolve, outbox sync or another
+    /// backfill. Fetched objects skip mention and thread notifications,
+    /// and skip `ThreadPath` because the walk that fetched them already
+    /// materializes their path.
     Fetch,
 }
 
@@ -121,9 +129,15 @@ pub(crate) async fn handle_as_with_group_hint(
                                         // objects skip the gate —
                                         // the walk that fetched them
                                         // already materializes their
-                                        // path.
+                                        // path. Group Announce
+                                        // redistribution skips it
+                                        // too: the ancestor walk is
+                                        // an author-delivery
+                                        // concept, and redistribution
+                                        // is not author delivery.
                                         let fetched = origin == IngestOrigin::Fetch;
-                                        let path_job_claimed = !fetched
+                                        let author_delivered = origin == IngestOrigin::Inbox;
+                                        let path_job_claimed = author_delivered
                                             && reply_needs_path(&status)
                                             && path_audience(core, &status).await.unwrap_or(false)
                                             && !thread_path_throttled(core, status.account_id)
@@ -141,7 +155,7 @@ pub(crate) async fn handle_as_with_group_hint(
                                                         .dispatcher
                                                         .enqueue_delayed(
                                                             JobKind::TimelineFanOut,
-                                                            json!({ "status_id": status.id }),
+                                                            json!({ "status_id": status.id, "thread_notify": true }),
                                                             Duration::from_secs(10),
                                                         )
                                                         .await;
@@ -157,20 +171,23 @@ pub(crate) async fn handle_as_with_group_hint(
                                                 }
                                             };
                                         if !path_job_claimed {
-                                            crate::timelines::fanout::enqueue(
+                                            crate::timelines::fanout::enqueue_with_thread_notify(
                                                 &core.dispatcher,
                                                 status.id,
+                                                !fetched,
                                             )
                                             .await;
                                             crate::timelines::stream::publish_update(&ctx, &status)
                                                 .await;
                                         }
                                         // Mention notifications are
-                                        // inbox-only — a
-                                        // fetched/backfilled thread
-                                        // must not re-notify about
-                                        // old replies.
-                                        if !fetched {
+                                        // author-inbox-only. A verified
+                                        // group Announce may notify
+                                        // explicit thread subscribers,
+                                        // but redistribution still is
+                                        // not proof the author meant
+                                        // to deliver mentions here.
+                                        if author_delivered {
                                             let res = crate::notifications::emit::emit_for_status(
                                                 &core.db,
                                                 &core.dispatcher,

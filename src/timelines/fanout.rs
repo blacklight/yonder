@@ -48,8 +48,22 @@ fn score(created_at: DateTime<Utc>) -> f64 {
 /// contract: the status row is already durable, so an enqueue failure
 /// is a warn, never a request error.
 pub async fn enqueue(dispatcher: &Dispatcher, status_id: i64) {
+    enqueue_with_thread_notify(dispatcher, status_id, true).await;
+}
+
+/// [`enqueue`] with explicit thread-notification provenance. Fetched
+/// or backfilled objects pass `false`: their replies may still enter
+/// subscribed home indexes, but they must not notify for old content.
+pub async fn enqueue_with_thread_notify(
+    dispatcher: &Dispatcher,
+    status_id: i64,
+    thread_notify: bool,
+) {
     if let Err(e) = dispatcher
-        .enqueue(JobKind::TimelineFanOut, json!({ "status_id": status_id }))
+        .enqueue(
+            JobKind::TimelineFanOut,
+            json!({ "status_id": status_id, "thread_notify": thread_notify }),
+        )
         .await
     {
         tracing::warn!(status_id, error = %e, "timeline fan-out enqueue failed");
@@ -216,8 +230,24 @@ pub async fn add(
     let group_followers =
         local_group_follower_ids(db, status_id, config.fanout_batch_size as i64).await?;
     followers.extend(group_followers);
-    followers.sort_unstable();
-    followers.dedup();
+    add_to_accounts(db, redis, config, status_id, &followers).await
+}
+
+/// `ZADD` one status into the home indexes of `account_ids`, sharing
+/// [`add`]'s score, batching and trim semantics. Thread subscriptions
+/// use this after their own per-viewer visibility check; callers pass
+/// local account ids only. Ids are deduplicated here so overlapping
+/// subscription/group/author paths never do duplicate Redis work.
+pub(crate) async fn add_to_accounts(
+    db: &PgPool,
+    redis: &Redis,
+    config: &TimelinesConfig,
+    status_id: i64,
+    account_ids: &[i64],
+) -> Result<()> {
+    if account_ids.is_empty() {
+        return Ok(());
+    }
     let Some(created_at) =
         sqlx::query_scalar::<_, DateTime<Utc>>("SELECT created_at FROM statuses WHERE id = $1")
             .bind(status_id)
@@ -226,13 +256,16 @@ pub async fn add(
     else {
         return Ok(());
     };
+    let mut account_ids = account_ids.to_vec();
+    account_ids.sort_unstable();
+    account_ids.dedup();
     let score = score(created_at);
     let mut conn = redis.conn().await?;
     let trim_stop = -(config.home_max_entries.max(1) as isize) - 1;
-    for chunk in followers.chunks(config.fanout_batch_size.max(1) as usize) {
+    for chunk in account_ids.chunks(config.fanout_batch_size.max(1) as usize) {
         let mut pipe = pipe();
-        for follower in chunk {
-            let key = home_key(redis, *follower);
+        for account_id in chunk {
+            let key = home_key(redis, *account_id);
             pipe.zadd(key.clone(), status_id, score)
                 .zremrangebyrank(key, 0, trim_stop)
                 .ignore();
@@ -435,7 +468,7 @@ pub async fn read_home(
             // sparse or exhausted page; SQL already answered it.
             // The index must be filter-free — read-time filters
             // like `hidden_languages` don't belong in it.
-            if let Err(e) = repopulate(db, redis, config, viewer).await {
+            if let Err(e) = repopulate(db, redis, config, viewer, filters.thread_path_max).await {
                 tracing::debug!(error = %e, "home index repopulate failed");
             }
         }
@@ -543,9 +576,11 @@ async fn repopulate(
     redis: &Redis,
     config: &TimelinesConfig,
     viewer: i64,
+    thread_path_max: u32,
 ) -> Result<()> {
     let filters = Filters {
         viewer: Some(viewer),
+        thread_path_max,
         ..Default::default()
     };
     let page = Page {

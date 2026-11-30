@@ -109,6 +109,17 @@ pub async fn start(config: &Config, dispatcher: &Dispatcher) -> Result<JobSchedu
             config.instance.stats_refresh_schedule.as_deref(),
             JobKind::InstanceStatsRefresh,
         ),
+        // Followed remote threads are delivery-driven first; this
+        // optional sweep covers software/thread shapes that do not
+        // deliver every reply to us.
+        (
+            if config.federation.enabled {
+                config.remote_context.thread_refresh_schedule.as_deref()
+            } else {
+                None
+            },
+            JobKind::ThreadRefresh,
+        ),
         // Epic-32 events: reminder sweep — emits
         // `pleroma:event_reminder` inside the configured lead window.
         (

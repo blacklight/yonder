@@ -294,6 +294,11 @@ impl Config {
                     .to_string(),
             ));
         }
+        if self.remote_context.path_max == 0 {
+            return Err(crate::Error::Validation(
+                "remote_context.path_max must be > 0".to_string(),
+            ));
+        }
         if !crate::i18n::SUPPORTED_LOCALES.contains(&self.i18n.fallback_locale.as_str()) {
             return Err(crate::Error::Validation(format!(
                 "i18n.fallback_locale must be one of: {}",
@@ -1710,6 +1715,10 @@ impl Default for WebmentionsConfig {
     }
 }
 
+/// Default ancestor cap shared by `RemoteContextConfig` and the home
+/// timeline's thread-subscription branch (`Filters::thread_path_max`).
+pub const DEFAULT_PATH_MAX: u32 = 20;
+
 /// `[remote_context]` — remote thread expansion (see
 /// `docs/posting.md` "Remote thread fetch"). Ancestor paths are
 /// fetched eagerly for followed authors' replies; subtrees and
@@ -1750,12 +1759,16 @@ pub struct RemoteContextConfig {
     /// Path-fetch jobs one remote author may trigger per hour —
     /// bounds amplification from a spammy followed account.
     pub path_jobs_per_author_hour: u32,
+    /// Optional cron expression (5-field) refreshing subscribed remote
+    /// thread roots. Unset/empty disables the sweep; each root expands
+    /// through the ordinary `ThreadExpand` job and its caps.
+    pub thread_refresh_schedule: Option<String>,
 }
 
 impl Default for RemoteContextConfig {
     fn default() -> Self {
         Self {
-            path_max: 20,
+            path_max: DEFAULT_PATH_MAX,
             descendant_depth: 2,
             descendant_breadth: 20,
             quick_budget_ms: 3000,
@@ -1766,6 +1779,7 @@ impl Default for RemoteContextConfig {
             retention_days: 30,
             prune_batch: 500,
             path_jobs_per_author_hour: 20,
+            thread_refresh_schedule: None,
         }
     }
 }

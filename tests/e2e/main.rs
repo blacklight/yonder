@@ -36,6 +36,7 @@ mod remote_thread;
 mod search;
 mod settings;
 mod social_graph;
+mod threads;
 mod timelines;
 mod transfer_archives;
 mod two_factor;

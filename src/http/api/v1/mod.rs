@@ -43,6 +43,7 @@ pub mod sessions;
 pub mod settings;
 pub mod statuses;
 pub mod tags;
+pub mod threads;
 pub mod timelines;
 pub mod tokens;
 pub mod transfer;
@@ -491,6 +492,22 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/reject",
             post(groups::reject_follow_request).route_layer(ratelimit::layer(state, "relation")),
+        )
+        // Thread subscriptions (Section 12) — reads behave like
+        // timelines, mutations like relationship writes.
+        .route(
+            "/api/v1/yonder/threads",
+            get(threads::list_subscribed).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/thread_subscription",
+            get(threads::state).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/thread_subscription",
+            post(threads::subscribe)
+                .delete(threads::unsubscribe)
+                .route_layer(ratelimit::layer(state, "relation")),
         )
         .route("/api/v1/yonder/events/{id}/ics", get(events::event_ics))
         // Section 11 RSVP + organizer management — dedicated
@@ -1319,6 +1336,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     groups::follow_requests,
     groups::authorize_follow_request,
     groups::reject_follow_request,
+    threads::subscribe,
+    threads::state,
+    threads::unsubscribe,
+    threads::list_subscribed,
     events::event_ics,
     events::event_rsvp,
     events::event_invitees,

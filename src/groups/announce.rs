@@ -432,7 +432,7 @@ async fn ingest_interaction(
             };
             if crate::search::resolve::attributed_to(&document).as_deref() == Some(owner.as_str()) {
                 let (activity, raw) = synthetic_activity("Update", &owner, document);
-                posts::remote::handle_as(core, &activity, &raw, IngestOrigin::Fetch).await;
+                posts::remote::handle_as(core, &activity, &raw, IngestOrigin::Announce).await;
             }
         }
         "Delete" => {
@@ -487,7 +487,7 @@ async fn ingest_interaction(
                 }
             }
             let (activity, raw) = synthetic_activity("Delete", &owner, json!(uri));
-            posts::remote::handle_as(core, &activity, &raw, IngestOrigin::Fetch).await;
+            posts::remote::handle_as(core, &activity, &raw, IngestOrigin::Announce).await;
         }
         _ => {}
     }
@@ -762,14 +762,15 @@ pub async fn ingest_announce(core: &ApCore, activity: &pubby_sdk::Activity) -> R
     activity_for_ingest.object = object.clone();
     if !already_materialized {
         // The bytes were vetted/refetched by the group trust pipeline,
-        // but they were not delivered by the author. Treat the write
-        // like fetched materialization: no inbox-only side effects such
-        // as mention-notification fan-out may be triggered by a group.
+        // but they were not delivered by the author. Redistribution is
+        // not proof of author-directed mentions, so mention fan-out
+        // stays closed; the Announce origin still counts as delivery
+        // for explicit thread subscriptions.
         posts::remote::handle_as_with_group_hint(
             core,
             &activity_for_ingest,
             &raw,
-            IngestOrigin::Fetch,
+            IngestOrigin::Announce,
             Some(&group),
         )
         .await;

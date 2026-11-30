@@ -532,6 +532,83 @@ pub async fn can_see(
     }
 }
 
+/// [`can_see`] for one status and many viewers in a constant number of
+/// queries. Thread-subscription fan-out uses this inversion: a popular
+/// thread must not cost one visibility round trip per subscriber for
+/// every reply. The semantics mirror `can_see` exactly — the author is
+/// always included, blocks/domain blocks hide every visibility level,
+/// `local` requires a local viewer, mentions grant access to gated
+/// audiences, and follower-only rows use the shared follower/group
+/// gate.
+pub async fn viewers_who_can_see(
+    db: &PgPool,
+    status: &StatusRow,
+    viewers: &[i64],
+) -> Result<std::collections::HashSet<i64>> {
+    let mut visible = std::collections::HashSet::new();
+    if viewers.is_empty() {
+        return Ok(visible);
+    }
+    let hidden =
+        crate::social::visibility::hidden_author_viewers(db, viewers, status.account_id).await?;
+    let unhidden: Vec<i64> = viewers
+        .iter()
+        .copied()
+        .filter(|viewer| *viewer == status.account_id || !hidden.contains(viewer))
+        .collect();
+    visible.extend(
+        unhidden
+            .iter()
+            .copied()
+            .filter(|viewer| *viewer == status.account_id),
+    );
+    match status.visibility.as_str() {
+        "public" | "unlisted" => visible.extend(unhidden),
+        "local" => {
+            let candidates: Vec<i64> = unhidden
+                .into_iter()
+                .filter(|viewer| !visible.contains(viewer))
+                .collect();
+            if !candidates.is_empty() {
+                let local: std::collections::HashSet<i64> = sqlx::query_scalar(
+                    "SELECT id FROM accounts WHERE id = ANY($1) AND domain IS NULL",
+                )
+                .bind(&candidates)
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .collect();
+                visible.extend(local);
+            }
+        }
+        // followers_only / private / direct
+        _ => {
+            let candidates: Vec<i64> = unhidden
+                .into_iter()
+                .filter(|viewer| !visible.contains(viewer))
+                .collect();
+            if !candidates.is_empty() {
+                let gated: std::collections::HashSet<i64> = sqlx::query_scalar(&format!(
+                    "SELECT v.viewer_id FROM unnest($1::bigint[]) AS v(viewer_id) \
+                     WHERE EXISTS(SELECT 1 FROM status_mentions sm \
+                         WHERE sm.status_id = $2 AND sm.account_id = v.viewer_id) \
+                        OR EXISTS(SELECT 1 FROM statuses s \
+                         WHERE s.id = $2 AND s.visibility <> 'direct' AND {})",
+                    followers_only_gate("s", "v.viewer_id")
+                ))
+                .bind(&candidates)
+                .bind(status.id)
+                .fetch_all(db)
+                .await?
+                .into_iter()
+                .collect();
+                visible.extend(gated);
+            }
+        }
+    }
+    Ok(visible)
+}
+
 /// SQL gate for follower-only audiences. `viewer` is a SQL expression
 /// that yields the viewer's account id (usually the `$1` bind; the
 /// fan-out passes a column), and the status row sits under `alias`.

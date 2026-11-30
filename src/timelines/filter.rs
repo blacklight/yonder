@@ -28,7 +28,7 @@ pub enum Bind {
 
 /// Read filters applied on top of a scope — all evaluated at read
 /// time so settings changes never require re-fanning out.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Filters {
     /// The viewing `accounts.id` — `None` for anonymous requests.
     /// Bound as `$1` when `Some`; required for `Home`/`List`.
@@ -56,6 +56,26 @@ pub struct Filters {
     /// `NOT (…)` predicate for one context. `None` when the viewer has
     /// no active hide rules — the common case, zero extra SQL.
     pub hide: Option<HideClause>,
+    /// Ancestor cap for the home thread-subscription branch. Mirrors
+    /// `remote_context.path_max`; the default is written out here so
+    /// feed/RSS callers that never use `Home` need no config plumbing.
+    pub thread_path_max: u32,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters {
+            viewer: None,
+            hidden_languages: Vec::new(),
+            only_media: false,
+            exclude_replies: false,
+            exclude_reblogs: false,
+            public_only: false,
+            exclude_local: false,
+            hide: None,
+            thread_path_max: crate::config::DEFAULT_PATH_MAX,
+        }
+    }
 }
 
 /// A precompiled `hide` predicate piece for epic-20 filters: clause
@@ -252,7 +272,7 @@ fn scope_clauses(b: &mut Builder, scope: &TimelineScope, filters: &Filters) {
                 b.clause("a.domain IS NULL");
             }
         }
-        TimelineScope::Home => home_clauses(b),
+        TimelineScope::Home => home_clauses(b, filters.thread_path_max),
         TimelineScope::List {
             list_id,
             replies_policy,
@@ -280,7 +300,32 @@ fn account_clauses(b: &mut Builder, account_id: i64, filters: &Filters) {
     }
 }
 
-fn home_clauses(b: &mut Builder) {
+fn home_clauses(b: &mut Builder, thread_path_max: u32) {
+    let cap = b.param(Bind::I64(thread_path_max.max(1) as i64));
+    // The subscription chain predicate is needed twice: once as an
+    // audience source and once as an exception to home's ordinary
+    // reply-to rule. PostgreSQL cannot share an EXISTS-scoped CTE
+    // across clauses, so the text repeats while the cap bind is shared.
+    // The leading subscription check is uncorrelated with the scanned
+    // row, so PostgreSQL evaluates it once per query as an InitPlan and
+    // skips the recursive chain walk entirely for viewers with no
+    // `in_timeline` subscriptions.
+    let thread_match = format!(
+        "EXISTS(SELECT 1 FROM thread_subscriptions ts0 \
+             WHERE ts0.account_id = $1 AND ts0.in_timeline) \
+         AND EXISTS( \
+             WITH RECURSIVE chain(id, parent, depth) AS ( \
+                 SELECT st.id, st.in_reply_to_id, 0 FROM statuses st WHERE st.id = s.id \
+                 UNION ALL \
+                 SELECT st.id, st.in_reply_to_id, chain.depth + 1 \
+                 FROM statuses st JOIN chain ON st.id = chain.parent \
+                 WHERE chain.depth < {cap} \
+             ) \
+             SELECT 1 FROM chain \
+             JOIN thread_subscriptions ts ON ts.root_status_id = chain.id \
+             WHERE ts.account_id = $1 AND ts.in_timeline \
+         )"
+    );
     // Every audience/relation check is an uncorrelated `ANY(subquery)`
     // — materialized once into a hash probe. The correlated `EXISTS`
     // forms re-probed an index per scanned status, which dominated
@@ -302,8 +347,15 @@ fn home_clauses(b: &mut Builder) {
                       AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
                     WHERE sg.status_id = s.id AND sg.source IN ('local','announce')) \
              AND (s.visibility IN ('public','unlisted') \
-                  OR (s.visibility IN ('followers_only','private') AND {}))))",
-        crate::posts::followers_only_gate("s", "$1")
+                  OR (s.visibility IN ('followers_only','private') AND {}))) \
+         OR ((s.in_reply_to_id IS NOT NULL OR s.in_reply_to_uri IS NOT NULL) \
+             AND {thread_match} \
+             AND (s.visibility IN ('public','unlisted','local') \
+                  OR s.account_id = $1 \
+                  OR {} \
+                  OR s.id = ANY(SELECT status_id FROM status_mentions WHERE account_id = $1))))",
+        crate::posts::followers_only_gate("s", "$1"),
+        crate::posts::followers_only_predicate("s"),
     ));
     // `direct` needs a mention; the rest pass through the author gate.
     b.clause(
@@ -325,14 +377,18 @@ fn home_clauses(b: &mut Builder) {
              WHERE l.account_id = $1 AND l.exclusive))",
     );
     // Replies land in home when addressed to the viewer, to the
-    // author itself, or to someone the viewer follows.
-    b.clause(
+    // author itself, or to someone the viewer follows — or when the
+    // viewer subscribed to their thread with `in_timeline`. Audience
+    // and visibility are still decided by the clause above; this OR
+    // only exempts the reply from the follow-centric threading rule.
+    b.clause(format!(
         "(s.in_reply_to_account_id IS NULL \
          OR s.in_reply_to_account_id = $1 \
          OR s.in_reply_to_account_id = s.account_id \
          OR s.in_reply_to_account_id = ANY(SELECT target_account_id FROM follows \
-                                         WHERE account_id = $1))",
-    );
+                                         WHERE account_id = $1) \
+         OR {thread_match})"
+    ));
 }
 
 fn list_clauses(b: &mut Builder, list_id: i64, replies_policy: RepliesPolicy) {
@@ -378,8 +434,17 @@ mod tests {
                 public_only: false,
                 exclude_local: false,
                 hide: None,
+                thread_path_max: crate::config::DEFAULT_PATH_MAX,
             },
         )
+    }
+
+    #[test]
+    fn default_thread_path_max_matches_remote_context_default() {
+        assert_eq!(
+            Filters::default().thread_path_max,
+            crate::config::DEFAULT_PATH_MAX
+        );
     }
 
     #[test]
@@ -401,7 +466,7 @@ mod tests {
     fn viewer_is_bind_one() {
         let w = where_for(&TimelineScope::Home, Some(7));
         assert!(matches!(w.binds.first(), Some(Bind::I64(7))));
-        assert_eq!(w.binds.len(), 1);
+        assert_eq!(w.binds.len(), 2);
         // The epic-14 fragments expect alias `a` and the `$1` viewer.
         assert!(w.sql.contains("target_account_id FROM blocks"));
         assert!(w.sql.contains(visibility::MUTES_EXCLUSION_ANY));
@@ -510,6 +575,7 @@ mod tests {
                 public_only: false,
                 exclude_local: false,
                 hide: None,
+                thread_path_max: crate::config::DEFAULT_PATH_MAX,
             },
         );
         assert!(w.sql.contains("s.language = ANY($1)"));

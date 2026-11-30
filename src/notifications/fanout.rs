@@ -191,17 +191,8 @@ async fn suppressed(db: &PgPool, ev: &Target) -> Result<bool> {
         return Ok(true);
     }
     // `hide_notifications` mutes suppress notification rows; expired
-    // mutes are dead. (`visibility::muted` covers all mutes — the
-    // flag-aware variant needs the extra column.)
-    let muted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM mutes \
-         WHERE account_id = $1 AND target_account_id = $2 AND hide_notifications \
-           AND (expires_at IS NULL OR expires_at > now()))",
-    )
-    .bind(ev.to)
-    .bind(ev.from)
-    .fetch_one(db)
-    .await?;
+    // mutes are dead. Timeline-only mutes deliberately do not.
+    let muted = visibility::notification_muted(db, ev.to, ev.from).await?;
     if muted {
         return Ok(true);
     }

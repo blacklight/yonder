@@ -598,3 +598,6 @@ retention_days = 30
 prune_batch = 500
 # Path-fetch jobs one remote author may trigger per hour.
 path_jobs_per_author_hour = 20
+# Optional cron refreshing subscribed remote thread roots. Unset
+# disables; delivery/Announce-driven fan-out still applies.
+# thread_refresh_schedule = "7 * * * *"

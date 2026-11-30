@@ -190,6 +190,9 @@ pub enum JobKind {
     /// the replies subtree stays lazy. On success the reply is
     /// relinked and fanned out.
     ThreadPath,
+    /// Sweep subscribed remote thread roots and enqueue their refresh
+    /// (`{}` — the `remote_context.thread_refresh_schedule` fan-out).
+    ThreadRefresh,
     /// Send an email.
     EmailSend,
     /// Import an account archive.
@@ -320,6 +323,7 @@ impl JobKind {
         JobKind::WebmentionOutgoing,
         JobKind::ThreadExpand,
         JobKind::ThreadPath,
+        JobKind::ThreadRefresh,
         JobKind::PublishMove,
         JobKind::ImportPublish,
         JobKind::ImportSweep,
@@ -366,6 +370,7 @@ impl JobKind {
             JobKind::WebmentionOutgoing => "webmention_outgoing",
             JobKind::ThreadExpand => "thread_expand",
             JobKind::ThreadPath => "thread_path",
+            JobKind::ThreadRefresh => "thread_refresh",
             JobKind::PublishMove => "publish_move",
             JobKind::ImportPublish => "import_publish",
             JobKind::ImportSweep => "import_sweep",
@@ -403,6 +408,7 @@ impl JobKind {
             | JobKind::ImportPublish
             | JobKind::FetchLinkPreview
             | JobKind::ThreadExpand
+            | JobKind::ThreadRefresh
             | JobKind::SearchIndexSync
             | JobKind::SearchIndexBackfill
             | JobKind::EventsBackfill

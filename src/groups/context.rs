@@ -187,9 +187,13 @@ pub async fn ensure_group_account(core: &ApCore, actor_url: &str) -> Result<Opti
             .unwrap_or(actor_url);
         let same_origin = crate::search::resolve::same_origin(claimed_id, &fetched.url)
             || crate::search::resolve::same_origin(claimed_id, actor_url);
-        if same_origin
-            && crate::activitypub::storage::actor_type_from_document(&fetched.doc) == Some("Group")
-        {
+        let actor_type = crate::activitypub::storage::actor_type_from_document(&fetched.doc);
+        if same_origin && actor_type.is_some() {
+            // The probe already paid for an authoritative actor document.
+            // Store it even when it proves the candidate is a Person:
+            // otherwise every ordinary post by that author repeats the
+            // same group-probe fetch until the asynchronous enrichment
+            // job happens to run.
             if let Some(id) = crate::activitypub::storage::upsert_remote_actor_row(
                 &core.db,
                 &core.config,
@@ -199,21 +203,25 @@ pub async fn ensure_group_account(core: &ApCore, actor_url: &str) -> Result<Opti
             )
             .await?
             {
-                if let Some(row) =
-                    sqlx::query("SELECT id, actor_id, domain, actor_data FROM accounts WHERE id=$1")
-                        .bind(id)
-                        .fetch_optional(&core.db)
-                        .await?
-                {
-                    return Ok(Some(group_context_from_row(&row, "", true)));
+                if actor_type == Some("Group") {
+                    if let Some(row) = sqlx::query(
+                        "SELECT id, actor_id, domain, actor_data FROM accounts WHERE id=$1",
+                    )
+                    .bind(id)
+                    .fetch_optional(&core.db)
+                    .await?
+                    {
+                        return Ok(Some(group_context_from_row(&row, "", true)));
+                    }
                 }
             }
         }
     }
 
-    // Preserve the normal enrichment path even when the synchronous
-    // probe fails or proves the URL is not a group. The bare stub is
-    // explicitly *not* returned as a group — actor type is unknown.
+    // Preserve the normal enrichment path when the synchronous probe
+    // fails or the document is not a recognized actor document. A bare
+    // stub is explicitly *not* returned as a group — actor type is
+    // unknown until enrichment lands.
     let _ = lookup::upsert_remote_stub(&core.db, &core.dispatcher, &core.config, actor_url).await;
     Ok(None)
 }

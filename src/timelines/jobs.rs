@@ -39,7 +39,26 @@ impl JobHandler for TimelineFanOutJob {
             if status.tombstone || status.visibility == "direct" {
                 return Ok(());
             }
-            fanout::add(&ctx.db, &ctx.redis, config, status.id, status.account_id).await
+            fanout::add(&ctx.db, &ctx.redis, config, status.id, status.account_id).await?;
+            // Thread subscriptions are independent of author/group
+            // fan-out. Payloads written before the provenance flag
+            // existed fall back to the freshness half of the Section
+            // 12 guard; new fetched/backfill payloads carry an
+            // explicit `false` and never notify regardless of age.
+            let notify_allowed = match payload.get("thread_notify").and_then(Value::as_bool) {
+                Some(value) => value,
+                None => chrono::Utc::now() - status.created_at <= chrono::Duration::hours(24),
+            };
+            crate::groups::threads::fanout(
+                &ctx.db,
+                &ctx.redis,
+                config,
+                &crate::jobs::Dispatcher::new(&ctx.redis, &ctx.config.jobs),
+                &status,
+                notify_allowed,
+                ctx.config.remote_context.path_max,
+            )
+            .await
         } else if let (Some(follower), Some(followee)) = (
             payload.get("backfill_for").and_then(Value::as_i64),
             payload.get("of").and_then(Value::as_i64),

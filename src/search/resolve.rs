@@ -437,21 +437,26 @@ async fn lookup_local(state: &AppState, parsed: &url::Url) -> Result<Option<Reso
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let (username, status_id) = match segments.as_slice() {
+    // `(username, status_id, group_only)` — a `/c/` URL only binds
+    // group accounts, so the lookup below adds an `actor_type`
+    // restriction for it.
+    let (username, status_id, group_only) = match segments.as_slice() {
         // `/@user`, `/@user/{id}` — the public URL shapes
         // (`PostContext::status_urls`, `actor url`).
-        [user] if user.starts_with('@') => (Some(&user[1..]), None),
+        [user] if user.starts_with('@') => (Some(&user[1..]), None, false),
+        // `/c/{group}` — the group profile permalink shape.
+        ["c", user] => (Some(*user), None, true),
         [user, id] if user.starts_with('@') => match id.parse::<i64>() {
-            Ok(n) => (Some(&user[1..]), Some(n)),
+            Ok(n) => (Some(&user[1..]), Some(n), false),
             // `/@user/{non-numeric}` is a status-shaped path that can't
             // exist — a definite miss, not an actor lookup.
-            Err(_) => (None, None),
+            Err(_) => (None, None, false),
         },
         // `/ap/users/{user}`, `/ap/users/{user}/statuses/{id}` — the
         // AP actor/status document paths.
-        ["ap", "users", user] => (Some(*user), None),
-        ["ap", "users", user, "statuses", id] => (Some(*user), id.parse::<i64>().ok()),
-        _ => (None, None),
+        ["ap", "users", user] => (Some(*user), None, false),
+        ["ap", "users", user, "statuses", id] => (Some(*user), id.parse::<i64>().ok(), false),
+        _ => (None, None, false),
     };
     if let Some(id) = status_id {
         // The numeric id is authoritative — the username part of a
@@ -464,14 +469,19 @@ async fn lookup_local(state: &AppState, parsed: &url::Url) -> Result<Option<Reso
         return Ok(found.map(ResolvedHit::Status));
     }
     if let Some(user) = username {
-        let found: Option<i64> = sqlx::query_scalar(
+        let sql = if group_only {
             "SELECT id FROM accounts \
              WHERE lower(username) = lower($1) AND domain IS NULL \
-               AND suspended_at IS NULL AND deleted_at IS NULL",
-        )
-        .bind(user)
-        .fetch_optional(&state.db)
-        .await?;
+               AND suspended_at IS NULL AND deleted_at IS NULL AND actor_type = 'Group'"
+        } else {
+            "SELECT id FROM accounts \
+             WHERE lower(username) = lower($1) AND domain IS NULL \
+               AND suspended_at IS NULL AND deleted_at IS NULL"
+        };
+        let found: Option<i64> = sqlx::query_scalar(sql)
+            .bind(user)
+            .fetch_optional(&state.db)
+            .await?;
         return Ok(found.map(ResolvedHit::Account));
     }
     Ok(None)

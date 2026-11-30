@@ -20,6 +20,7 @@ mod db;
 mod feeds;
 mod filters_tags_emoji;
 mod frontends;
+mod groups;
 mod http;
 mod interactions;
 mod lookup;

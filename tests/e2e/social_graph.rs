@@ -1010,6 +1010,7 @@ async fn inbound_follow_and_block_arms() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let disp = hook(&act, &raw).unwrap();
     assert!(matches!(disp, pubby_sdk::ActivityDisposition::PassThrough));
@@ -1062,6 +1063,7 @@ async fn inbound_follow_and_block_arms() {
             cc: vec![],
             published: None,
             signature: None,
+            audience: Vec::new(),
         },
         json!({"type": "Block", "actor": remote_actor, "object": alice_actor}),
     );
@@ -1710,6 +1712,7 @@ async fn remote_actor_profile_fields_materialize() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({"type": "Update", "actor": carol, "object": updated_doc});
     let disp = hook(&act, &raw).unwrap();
@@ -1740,6 +1743,7 @@ async fn remote_actor_profile_fields_materialize() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw =
         json!({"type": "Update", "actor": "https://evil.test/users/mallory", "object": evil_doc});

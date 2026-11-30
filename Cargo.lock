@@ -3989,9 +3989,9 @@ dependencies = [
 
 [[package]]
 name = "pubby-sdk"
-version = "0.6.19"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdd08be7a1ad5a1ced5df67a4f20f24c1a3864d96bb2813c45f01f6279d8c130"
+checksum = "d9784edf4000e2b28d15db1c1efc19a2d746061412f4528356d96c32fba45f19"
 dependencies = [
  "axum",
  "base64 0.22.1",

@@ -162,6 +162,7 @@ fn activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activity, Value
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({
         "@context": PUBLIC,

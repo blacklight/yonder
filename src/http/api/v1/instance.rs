@@ -116,6 +116,9 @@ pub(crate) fn pleroma_metadata(config: &crate::config::Config) -> Value {
     if config.events.enabled {
         features.push("events");
     }
+    if config.groups.enabled {
+        features.push("groups");
+    }
     json!({
         "metadata": {
             "features": features,
@@ -172,6 +175,9 @@ pub(crate) fn yonder_metadata(config: &crate::config::Config) -> Value {
         // `events.enabled` — the SPA hides the composer event type,
         // the Events nav entry and `/events` when false.
         "events_enabled": config.events.enabled,
+        // `groups_enabled` — the SPA exposes group creation/discovery
+        // surfaces only while local groups are enabled.
+        "groups_enabled": config.groups.enabled,
         // `events_geocoding` — the configured provider name
         // (`nominatim`/`google`) or null; the composer shows address
         // autocomplete only when set (and can attribute Nominatim).

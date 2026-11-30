@@ -180,7 +180,24 @@ pub async fn apply(
             .execute(&mut *tx)
             .await?;
         }
-        "suspend" => set_flag(&mut tx, target_id, "suspended_at").await?,
+        "suspend" => {
+            // Owned groups must outlive the owner's suspension: pass
+            // ownership down the moderator list first. Groups with no
+            // successor stay live and keep the suspended owner's row —
+            // suspension is reversible and a tombstone plus federated
+            // `Delete` is not, so no group is destroyed here (the
+            // purge path is the one that tombstones orphans), and
+            // `unsuspend` restores control automatically because the
+            // row was never deleted. A completed handoff is not
+            // restored by `unsuspend` — reassigning back would
+            // surprise the successor — and the suspended account's
+            // non-owner moderator rows are deliberately kept (an
+            // unsuspend restores them); every moderator view and the
+            // cap count filter on live accounts, so suspended rows are
+            // inert while the suspension lasts.
+            crate::groups::api::reassign_owned_groups_conn(&mut tx, target_id, false).await?;
+            set_flag(&mut tx, target_id, "suspended_at").await?;
+        }
         "disable" => set_flag(&mut tx, target_id, "disabled_at").await?,
         "sensitive" => {
             sqlx::query(

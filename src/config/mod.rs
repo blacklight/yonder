@@ -57,6 +57,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub polls: PollsConfig,
     pub events: EventsConfig,
+    pub groups: GroupsConfig,
     pub content: ContentConfig,
     /// LaTeX formula rendering (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`).
     pub math: MathConfig,
@@ -135,6 +136,7 @@ impl Config {
             "remote_context",
             "webmention",
             "events_rsvp",
+            "groups_create",
         ] {
             let limit = self.rate_limit.bucket(name).expect("static bucket name");
             if limit.limit == 0 || limit.period_seconds == 0 {
@@ -228,6 +230,21 @@ impl Config {
         if !(1..=32).contains(&self.events.max_categories) {
             return Err(crate::Error::Validation(
                 "events.max_categories must be in 1..=32".to_string(),
+            ));
+        }
+        if !matches!(
+            self.groups.default_posting_policy.as_str(),
+            "anyone" | "members" | "moderators"
+        ) {
+            return Err(crate::Error::Validation(
+                "groups.default_posting_policy must be anyone, members or moderators".to_string(),
+            ));
+        }
+        // The owner always occupies one slot, so 0 would reject every
+        // addition — including the owner's own count.
+        if self.groups.max_moderators < 1 {
+            return Err(crate::Error::Validation(
+                "groups.max_moderators must be at least 1".to_string(),
             ));
         }
         if self.math.enabled {
@@ -960,6 +977,10 @@ pub struct RateLimitConfig {
     /// join/leave, participation decisions) — each can fan out
     /// federation deliveries, so it gets its own bucket.
     pub events_rsvp: RateLimit,
+    /// Local group creation (`POST /api/v1/yonder/groups`) —
+    /// intentionally much tighter than ordinary writes because each
+    /// group provisions a federation actor and key material.
+    pub groups_create: RateLimit,
 }
 
 impl RateLimitConfig {
@@ -983,6 +1004,7 @@ impl RateLimitConfig {
             "remote_context" => Some(&self.remote_context),
             "webmention" => Some(&self.webmention),
             "events_rsvp" => Some(&self.events_rsvp),
+            "groups_create" => Some(&self.groups_create),
             _ => None,
         }
     }
@@ -1070,6 +1092,11 @@ impl Default for RateLimitConfig {
                 period_seconds: 60,
                 authenticated_limit: Some(120),
             },
+            groups_create: RateLimit {
+                limit: 5,
+                period_seconds: 3600,
+                authenticated_limit: None,
+            },
         }
     }
 }
@@ -1091,6 +1118,61 @@ impl Default for PollsConfig {
             max_option_chars: 200,
             min_duration_seconds: 5 * 60,
             max_duration_seconds: 30 * 24 * 60 * 60,
+        }
+    }
+}
+
+/// Local Threadiverse-style groups (`[groups]`). `enabled = false`
+/// stops new local group creation and hides the instance feature flag
+/// while leaving existing group actors readable; `creation` selects who
+/// may create groups.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupsConfig {
+    /// Master switch for local group support.
+    pub enabled: bool,
+    /// Who may create groups: `open` (any approved local user), `admin`
+    /// (instance admins only) or `disabled` (nobody).
+    pub creation: GroupCreationPolicy,
+    /// Maximum live local groups per owner; 0 disables the cap.
+    pub max_local_groups: u32,
+    /// Default posting policy assigned when create omits one.
+    pub default_posting_policy: String,
+    /// Maximum moderators per group, including the owner.
+    pub max_moderators: u32,
+}
+
+impl Default for GroupsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            creation: GroupCreationPolicy::Open,
+            max_local_groups: 5,
+            default_posting_policy: "anyone".to_string(),
+            max_moderators: 10,
+        }
+    }
+}
+
+/// `groups.creation` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupCreationPolicy {
+    /// Any approved local account may create a group.
+    #[default]
+    Open,
+    /// Only users with the `admin` role may create groups.
+    Admin,
+    /// Nobody may create new groups; existing groups remain usable.
+    Disabled,
+}
+
+impl GroupCreationPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Admin => "admin",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -1707,5 +1789,25 @@ mod signature_scheme_tests {
             serde_json::from_value::<FederationConfig>(json!({"signature_scheme": "rfc9999"}))
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod groups_validation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_max_moderators() {
+        let mut config = Config::default();
+        config.groups.max_moderators = 0;
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("max_moderators"), "{err}");
+    }
+
+    #[test]
+    fn accepts_positive_max_moderators() {
+        let mut config = Config::default();
+        config.groups.max_moderators = 1;
+        config.validate().unwrap();
     }
 }

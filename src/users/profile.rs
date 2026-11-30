@@ -720,7 +720,7 @@ pub(crate) fn render_fields(
 /// `immutable` for a year and remote servers re-fetch them only after
 /// the actor `Update` lands, so an immediate delete would 404 the old
 /// URL for late consumers; a day comfortably covers delivery retries.
-const STALE_PROFILE_IMAGE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const STALE_PROFILE_IMAGE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Apply a normalized PATCH to the account row under a row lock, then
 /// fire the post-commit effects: the actor `Update` fan-out and a

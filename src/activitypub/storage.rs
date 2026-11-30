@@ -85,6 +85,24 @@ async fn local_account_id_for(pool: &PgPool, actor_id: &str) -> Result<Option<i6
         .map_err(db_err)
 }
 
+/// Extract the authoritative actor type from an actor document.
+///
+/// `type` may be a string or an array (`["Person","Group"]`). Array
+/// claims use the same priority as migration 0065's SQL backfill —
+/// Group > Organization > Service > Application > Person — so ingest
+/// and migration can never disagree. Unknown/missing claims return
+/// `None`, letting an update preserve the row's existing value.
+pub(crate) fn actor_type_from_document(actor_data: &Value) -> Option<&'static str> {
+    const PRIORITY: [&str; 5] = ["Group", "Organization", "Service", "Application", "Person"];
+    match actor_data.get("type") {
+        Some(Value::String(t)) => PRIORITY.into_iter().find(|known| t == known),
+        Some(Value::Array(types)) => PRIORITY
+            .into_iter()
+            .find(|known| types.iter().any(|t| t.as_str() == Some(known))),
+        _ => None,
+    }
+}
+
 /// Extract a flat string field out of a remote actor document.
 pub(crate) fn doc_str(doc: &Value, key: &str) -> Option<String> {
     match doc.get(key) {
@@ -351,9 +369,9 @@ async fn upsert_remote_account(
         .map(String::from);
     let display_name = doc_str(actor_data, "name");
     let summary = doc_str(actor_data, "summary");
-    let bot = actor_data
-        .get("type")
-        .and_then(|v| v.as_str())
+    let actor_type = actor_type_from_document(actor_data).map(str::to_string);
+    let bot = actor_type
+        .as_deref()
         .map(|t| matches!(t, "Service" | "Application"))
         .unwrap_or(false);
     let avatar = actor_data
@@ -417,10 +435,11 @@ async fn upsert_remote_account(
             outbox_url, public_key, actor_data, display_name, bio, bot,
             avatar_remote_url, banner_remote_url,
             followers_count, following_count, statuses_count,
-            profile_fields, created_at
+            profile_fields, created_at, actor_type
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
                   COALESCE($15, 0), COALESCE($16, 0), COALESCE($17, 0),
-                  COALESCE($18, '[]'::jsonb), COALESCE($19, now()))
+                  COALESCE($18, '[]'::jsonb), COALESCE($19, now()),
+                  COALESCE($20, 'Person'))
         ON CONFLICT (actor_id) DO UPDATE SET
             url = EXCLUDED.url,
             inbox = EXCLUDED.inbox,
@@ -438,6 +457,7 @@ async fn upsert_remote_account(
             banner_remote_url = COALESCE(EXCLUDED.banner_remote_url, accounts.banner_remote_url),
             profile_fields = COALESCE($18, accounts.profile_fields),
             created_at = COALESCE($19, accounts.created_at),
+            actor_type = COALESCE($20, accounts.actor_type),
             updated_at = now()
         RETURNING id
         "#,
@@ -461,6 +481,7 @@ async fn upsert_remote_account(
     .bind(statuses_count)
     .bind(&profile_fields)
     .bind(published)
+    .bind(actor_type)
     .fetch_one(pool)
     .await
     .map(Some)
@@ -1461,5 +1482,42 @@ mod tests {
         let clause = established_remote_clause("a");
         assert!(clause.contains("COALESCE(a.inbox, '') <> ''"));
         assert!(!clause.contains("a.actor_data->>'inbox'"));
+    }
+
+    #[test]
+    fn actor_type_extraction_matches_the_migration_priority() {
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Group"})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Person", "Group"]})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Person", "Application", "Service"]})),
+            Some("Service")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Organization", "Group"]})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Organization"})),
+            Some("Organization")
+        );
+    }
+
+    #[test]
+    fn actor_type_extraction_ignores_missing_or_unknown_claims() {
+        assert_eq!(actor_type_from_document(&json!({})), None);
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Tombstone"})),
+            None
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Tombstone"]})),
+            None
+        );
     }
 }

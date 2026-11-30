@@ -73,6 +73,11 @@ pub async fn resolve(
         [acct] if acct.starts_with('@') => {
             Some(actor(state, uri, headers, remote_addr, acct).await)
         }
+        // `/c/{username}` — local group permalinks. They dereference to
+        // the same actor document while browsers keep the SPA route.
+        // Only groups live at `/c/`: a person's username under `/c/`
+        // must not resolve, or a remote could mistake it for a group.
+        ["c", username] => Some(group_actor(state, uri, headers, remote_addr, username).await),
         _ => None,
     }
 }
@@ -114,6 +119,39 @@ async fn status(state: &Arc<AppState>, uri: &Uri, headers: &HeaderMap, id: &str)
         }
         None => not_found(),
     }
+}
+
+/// `/c/{username}` → the group actor document, but only for accounts
+/// that actually are local live groups; anything else is a 404 so the
+/// `/c/` namespace stays group-only.
+async fn group_actor(
+    state: &Arc<AppState>,
+    uri: &Uri,
+    headers: &HeaderMap,
+    remote_addr: Option<SocketAddr>,
+    username: &str,
+) -> Response {
+    if state.ap.is_none() {
+        return not_found();
+    }
+    let is_group: Option<bool> = match sqlx::query_scalar(
+        "SELECT actor_type = 'Group' FROM accounts \
+         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL",
+    )
+    .bind(username)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(error = %e, username, "group permalink lookup failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if is_group != Some(true) {
+        return not_found();
+    }
+    actor(state, uri, headers, remote_addr, &format!("@{username}")).await
 }
 
 /// `/@{acct}` → the actor document via `dispatch_multi` on the

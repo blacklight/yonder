@@ -915,6 +915,7 @@ async fn remote_note_materializes() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let handled = remote::handle(&core, &activity, &activity.to_json()).await;
     assert!(handled);
@@ -944,6 +945,7 @@ async fn remote_note_materializes() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     remote::handle(&core, &spoofed, &spoofed.to_json()).await;
     let html: String = sqlx::query_scalar(
@@ -981,6 +983,7 @@ async fn remote_event_ownership_gate() {
                 cc: vec![],
                 published: None,
                 signature: None,
+                audience: Vec::new(),
             };
             remote::handle(&core, &activity, &activity.to_json()).await
         }
@@ -1130,6 +1133,7 @@ async fn remote_event_summary_never_becomes_cw() {
                 cc: vec![],
                 published: None,
                 signature: None,
+                audience: Vec::new(),
             };
             remote::handle(&core, &activity, &activity.to_json()).await
         }
@@ -1217,6 +1221,7 @@ async fn remote_event_invites() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &create, &create.to_json()).await);
 
@@ -1229,6 +1234,7 @@ async fn remote_event_invites() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let participation = || {
         let db = env.state.db.clone();
@@ -1371,6 +1377,7 @@ async fn remote_event_bare_uri_invite_parks_and_drains() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let event = |id: &str, uri: &str| {
         json!({
@@ -1391,6 +1398,7 @@ async fn remote_event_bare_uri_invite_parks_and_drains() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let participation = |uri: &str| {
         let db = env.state.db.clone();
@@ -1507,6 +1515,7 @@ async fn remote_event_update_moves_start() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let c = activity(1, "Create", event_obj("2026-05-01T10:00:00Z"));
     assert!(remote::handle(&core, &c, &c.to_json()).await);
@@ -1580,6 +1589,7 @@ async fn remote_event_update_ownership() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let title = || {
         let db = env.state.db.clone();
@@ -1711,6 +1721,7 @@ async fn remote_event_pending_invite_cap_and_prune() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(
         !yonder::events::remote::handle_invite(&core, &inv, &inv.to_json())
@@ -1791,6 +1802,7 @@ async fn remote_event_entity_output() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &create, &create.to_json()).await);
 
@@ -1909,6 +1921,7 @@ async fn enriched_remote_actor_does_not_refetch() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
 
     let create = note(1);
@@ -1992,6 +2005,7 @@ async fn remote_article_converted_text() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let handled = remote::handle(&core, &activity, &activity.to_json()).await;
     assert!(handled);
@@ -2052,6 +2066,7 @@ async fn remote_article_converted_text() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     remote::handle(&core, &note, &note.to_json()).await;
     let cw: String = sqlx::query_scalar(
@@ -2304,6 +2319,7 @@ async fn remote_audio_materializes() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let handled = remote::handle(&core, &activity, &activity.to_json()).await;
     assert!(handled, "Create{{Audio}} must be handled");
@@ -2409,6 +2425,7 @@ async fn remote_video_synthesizes_attachment() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let handled = remote::handle(&core, &activity, &activity.to_json()).await;
     assert!(handled, "Create{{Video}} must be handled");
@@ -2547,6 +2564,7 @@ fn preview_create(n: i64, object_extra: Value) -> pubby_sdk::Activity {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     }
 }
 
@@ -2610,6 +2628,7 @@ async fn remote_note_link_preview_enqueue() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &update, &update.to_json()).await);
     let jobs = drain_default_queue(&env).await;
@@ -3822,6 +3841,7 @@ fn remote_reply_create(n: i64, parent_uri: &str) -> pubby_sdk::Activity {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     }
 }
 
@@ -3906,6 +3926,7 @@ async fn remote_reply_counts_and_surfaces_in_context() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &delete, &delete.to_json()).await);
     let count: i32 = sqlx::query_scalar("SELECT replies_count FROM statuses WHERE id = $1::bigint")
@@ -4761,6 +4782,7 @@ fn join_activity(actor: &str, event_uri: &str) -> (pubby_sdk::Activity, Value) {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({
         "id": a.id, "type": "Join", "actor": actor, "object": object,
@@ -4778,6 +4800,7 @@ fn response_activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activi
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({
         "id": a.id, "type": ty, "actor": actor, "object": object,
@@ -4862,6 +4885,7 @@ async fn local_event_remote_join_accept() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({"id": a.id, "type": "Leave", "actor": bob, "object": object});
     assert!(yonder::events::inbound::handle_activity(&core, &a, &raw)
@@ -4934,6 +4958,7 @@ async fn remote_event_join_responses() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &create, &create.to_json()).await);
 
@@ -4997,6 +5022,7 @@ async fn remote_event_join_responses() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let _ = yonder::events::inbound::handle_response(
         &core,
@@ -5090,6 +5116,7 @@ async fn local_event_undo_join_uses_verified_signer() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(
         yonder::events::inbound::handle_undo_join(&core, &outer, &inner)
@@ -5122,6 +5149,7 @@ async fn local_event_undo_join_uses_verified_signer() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(
         yonder::events::inbound::handle_undo_join(&core, &outer, &inner)
@@ -5770,6 +5798,7 @@ async fn remote_event_rsvp_api() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     remote::handle(&core, &activity, &activity.to_json()).await;
     let status_id: i64 = sqlx::query_scalar(
@@ -6134,6 +6163,7 @@ async fn events_list_discovery_scopes() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     remote::handle(&core, &activity, &activity.to_json()).await;
     let remote_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri = $1")

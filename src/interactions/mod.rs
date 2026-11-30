@@ -156,9 +156,51 @@ pub async fn emit_notification_event_ext(
     if from_account_id == to_account_id {
         return Ok(());
     }
-    if !is_local_account(db, to_account_id).await?
-        || is_blocked(db, to_account_id, from_account_id).await?
-    {
+    // A missing recipient row (a concurrently deleted account, or an
+    // event replayed after the purge) is a silent no-op, not a
+    // failure — only a real database error propagates.
+    let Some(target) = sqlx::query_as::<_, (bool, String)>(
+        "SELECT domain IS NULL, actor_type FROM accounts WHERE id = $1",
+    )
+    .bind(to_account_id)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    if !target.0 || is_blocked(db, to_account_id, from_account_id).await? {
+        return Ok(());
+    }
+    // A group has no `users` row, so it cannot receive notifications.
+    // Relationship events mean "the people running the group": fan them
+    // out to the owner/moderators instead. Mention/status-type events
+    // addressed to the group itself are dropped here; group-content
+    // routing is a later section's concern.
+    if target.1 == "Group" {
+        if !matches!(kind, "follow" | "follow_request") {
+            return Ok(());
+        }
+        let moderators = sqlx::query_scalar::<_, i64>(
+            "SELECT gm.account_id FROM group_moderators gm \
+             JOIN accounts a ON a.id = gm.account_id \
+             WHERE gm.group_account_id = $1 \
+               AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+        )
+        .bind(to_account_id)
+        .fetch_all(db)
+        .await?;
+        for moderator in moderators {
+            Box::pin(emit_notification_event_ext(
+                db,
+                dispatcher,
+                kind,
+                from_account_id,
+                status_id,
+                report_id,
+                moderator,
+            ))
+            .await?;
+        }
         return Ok(());
     }
     dispatcher

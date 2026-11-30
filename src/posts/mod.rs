@@ -284,6 +284,8 @@ pub struct StatusRow {
     pub reblogs_count: i32,
     pub favourites_count: i32,
     pub quotes_count: i32,
+    /// Local downvote total, maintained like `favourites_count`.
+    pub downvotes_count: i32,
     pub edited_at: Option<DateTime<Utc>>,
     /// Origin-collected like/boost/quote totals — rendered as
     /// `GREATEST(local, remote)`, never merged into the local
@@ -291,7 +293,12 @@ pub struct StatusRow {
     pub remote_likes_count: Option<i32>,
     pub remote_shares_count: Option<i32>,
     pub remote_quotes_count: Option<i32>,
+    /// Origin-collected downvote total — lazily fetched, display-only.
+    pub remote_downvotes_count: Option<i32>,
     pub remote_counts_fetched_at: Option<DateTime<Utc>>,
+    /// Whether the cached origin totals may omit votes announced after
+    /// the snapshot; the lazy refresh treats the row as due.
+    pub remote_counts_stale: bool,
     /// Last `/context` read — the pruning recency predicate (written
     /// at most hourly per status).
     pub last_selected_at: Option<DateTime<Utc>>,
@@ -310,9 +317,10 @@ pub(crate) const STATUS_COLS: &str =
      in_reply_to_account_id, in_reply_to_uri, reblog_of_id, quote_of_id, quote_uri, \
      quote_authorization_uri, original_id, original_created_at, object_type, title, summary, \
      cover_media_id, poll_id, replies_count, \
-     reblogs_count, favourites_count, quotes_count, edited_at, \
+     reblogs_count, favourites_count, quotes_count, downvotes_count, edited_at, \
      remote_likes_count, remote_shares_count, remote_quotes_count, \
-     remote_counts_fetched_at, last_selected_at, fetched_at, tombstone, \
+     remote_downvotes_count, remote_counts_fetched_at, remote_counts_stale, \
+     last_selected_at, fetched_at, tombstone, \
      created_at, updated_at";
 
 pub(crate) fn row_to_status(r: &sqlx::postgres::PgRow) -> StatusRow {
@@ -348,11 +356,14 @@ pub(crate) fn row_to_status(r: &sqlx::postgres::PgRow) -> StatusRow {
         reblogs_count: r.get("reblogs_count"),
         favourites_count: r.get("favourites_count"),
         quotes_count: r.get("quotes_count"),
+        downvotes_count: r.get("downvotes_count"),
         edited_at: r.get("edited_at"),
         remote_likes_count: r.get("remote_likes_count"),
         remote_shares_count: r.get("remote_shares_count"),
         remote_quotes_count: r.get("remote_quotes_count"),
+        remote_downvotes_count: r.get("remote_downvotes_count"),
         remote_counts_fetched_at: r.get("remote_counts_fetched_at"),
+        remote_counts_stale: r.get("remote_counts_stale"),
         last_selected_at: r.get("last_selected_at"),
         fetched_at: r.get("fetched_at"),
         tombstone: r.get("tombstone"),

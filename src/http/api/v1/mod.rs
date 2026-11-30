@@ -24,6 +24,7 @@ pub mod events;
 pub mod featured_tags;
 pub mod filters;
 pub mod follow_requests;
+pub mod groups;
 pub mod instance;
 pub mod interactions;
 pub mod invites;
@@ -426,6 +427,70 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/yonder/statuses/{id}/history",
             get(transfer::status_history),
+        )
+        // Threadiverse groups (Section 8). Creation carries its own
+        // tight bucket; only the follow-request decisions use the
+        // ordinary relation bucket below — the remaining group mutations
+        // (patch/delete, imagery, moderator add/remove) are unbucketed,
+        // matching the `update_credentials` precedent for owner-driven
+        // federation writes. Two declarations for one path:
+        // `route_layer` covers every method on the route, and the
+        // creation bucket must not throttle directory reads.
+        .route(
+            "/api/v1/yonder/groups",
+            post(groups::create_group).route_layer(ratelimit::layer(state, "groups_create")),
+        )
+        .route("/api/v1/yonder/groups", get(groups::list_groups))
+        .route(
+            "/api/v1/yonder/groups/{id}",
+            get(groups::show_group).delete(groups::delete_group),
+        )
+        // Group profile editing accepts avatar+header multipart uploads;
+        // mirror update_credentials: disable Multipart's own 2 MiB
+        // default and enforce the two-upload cap at the route boundary.
+        .route(
+            "/api/v1/yonder/groups/{id}",
+            axum::routing::patch(groups::update_group)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize * 2 + 64 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/avatar",
+            post(groups::upload_avatar)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize + 32 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/header",
+            post(groups::upload_header)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize + 32 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/moderators",
+            get(groups::list_moderators).post(groups::add_moderator),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/moderators/{account_id}",
+            axum::routing::delete(groups::remove_moderator),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests",
+            get(groups::follow_requests),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/authorize",
+            post(groups::authorize_follow_request).route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/reject",
+            post(groups::reject_follow_request).route_layer(ratelimit::layer(state, "relation")),
         )
         .route("/api/v1/yonder/events/{id}/ics", get(events::event_ics))
         // Section 11 RSVP + organizer management — dedicated
@@ -1241,6 +1306,19 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     admin_domain_blocks::delete_block,
     admin_domain_blocks::export_csv,
     admin_domain_blocks::import_csv,
+    groups::list_groups,
+    groups::create_group,
+    groups::show_group,
+    groups::update_group,
+    groups::delete_group,
+    groups::upload_avatar,
+    groups::upload_header,
+    groups::list_moderators,
+    groups::add_moderator,
+    groups::remove_moderator,
+    groups::follow_requests,
+    groups::authorize_follow_request,
+    groups::reject_follow_request,
     events::event_ics,
     events::event_rsvp,
     events::event_invitees,

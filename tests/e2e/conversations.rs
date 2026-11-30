@@ -503,6 +503,7 @@ async fn remote_dm_ingest_keys_and_groups_with_reply() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(remote::handle(&core, &activity, &activity.to_json()).await);
     let key: Option<String> = sqlx::query_scalar(

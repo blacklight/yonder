@@ -68,29 +68,43 @@ pub(crate) async fn self_actor_account(
         return Ok(None);
     }
     let path = parsed.path().trim_end_matches('/');
-    let username = match path {
-        "/ap/actor" => Some(super::actors::INSTANCE_USERNAME),
+    // `(username, group_only)` — a `/c/` URL only binds group accounts,
+    // so the lookup below adds an `actor_type` restriction for it.
+    let extracted = match path {
+        "/ap/actor" => Some((super::actors::INSTANCE_USERNAME, false)),
         _ => path
             .strip_prefix("/ap/users/")
             .filter(|u| !u.is_empty() && !u.contains('/'))
+            .map(|u| (u, false))
             .or_else(|| {
                 path.strip_prefix("/@")
                     .and_then(|u| u.split('@').next())
                     .filter(|u| !u.is_empty() && !u.contains('/'))
+                    .map(|u| (u, false))
+            })
+            .or_else(|| {
+                path.strip_prefix("/c/")
+                    .filter(|u| !u.is_empty() && !u.contains('/'))
+                    .map(|u| (u, true))
             }),
     };
-    let Some(username) = username else {
+    let Some((username, group_only)) = extracted else {
         return Err(Error::Validation(format!(
             "self-domain URL is not an actor: {actor_url}"
         )));
     };
-    match sqlx::query_scalar::<_, i64>(
+    let sql = if group_only {
         "SELECT id FROM accounts \
-         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL",
-    )
-    .bind(username)
-    .fetch_optional(db)
-    .await?
+         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL \
+           AND actor_type = 'Group'"
+    } else {
+        "SELECT id FROM accounts \
+         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL"
+    };
+    match sqlx::query_scalar::<_, i64>(sql)
+        .bind(username)
+        .fetch_optional(db)
+        .await?
     {
         Some(id) => Ok(Some(id)),
         None => Err(Error::NotFound(format!("local actor {actor_url}"))),

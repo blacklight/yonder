@@ -66,6 +66,7 @@ async fn test_env_with_config(configure: impl FnOnce(&mut Config)) -> Option<Env
     config.federation.base_url = Some(BASE.to_string());
     config.federation.allow_private_targets = true;
     config.auth.require_email_verification = false;
+    config.remote_context.quick_budget_ms = 30_000;
     configure(&mut config);
     config.media.local_path = std::env::temp_dir()
         .join(format!("yonder-rs-{}", uuid::Uuid::new_v4()))

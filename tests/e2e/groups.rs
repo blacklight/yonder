@@ -298,6 +298,26 @@ async fn create_group_provisions_group_actor_document_and_entity() {
     );
     assert_eq!(doc["manuallyApprovesFollowers"], false);
     assert_eq!(doc["discoverable"], true);
+    // Lemmy/PieFed VoteSettings — upvotes are always enabled here,
+    // and the group's downvote policy uses the wire enum spellings.
+    assert_eq!(doc["postUpvotes"], "all");
+    assert_eq!(doc["commentUpvotes"], "all");
+    assert_eq!(doc["postDownvotes"], "all");
+    assert_eq!(doc["commentDownvotes"], "all");
+    sqlx::query("UPDATE groups SET downvote_policy='disabled' WHERE account_id=$1")
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, doc) = raw_get(
+        &env.app,
+        "/ap/users/rustaceans",
+        "application/activity+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["postDownvotes"], "disable");
+    assert_eq!(doc["commentDownvotes"], "disable");
 
     let (status, collection) = raw_get(
         &env.app,

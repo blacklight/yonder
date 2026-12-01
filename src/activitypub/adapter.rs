@@ -111,7 +111,7 @@ pub async fn serve(state: Arc<AppState>, req: Request) -> Response {
     }
     let resp = dispatch(&state, &dreq).await;
     let resp = if is_actor_path {
-        inject_actor_extensions(&dreq.path, resp).await
+        inject_actor_extensions(&dreq.path, resp, Some(&state.db)).await
     } else {
         resp
     };
@@ -131,7 +131,11 @@ fn is_actor_doc_path(path: &str) -> bool {
 /// keeps storing the un-extended document), and only on the exact
 /// actor path. Best-effort: any parse hiccup returns the original
 /// response.
-async fn inject_actor_extensions(path: &str, resp: Response) -> Response {
+async fn inject_actor_extensions(
+    path: &str,
+    resp: Response,
+    db: Option<&sqlx::PgPool>,
+) -> Response {
     if !is_actor_doc_path(path) {
         return resp;
     }
@@ -163,7 +167,7 @@ async fn inject_actor_extensions(path: &str, resp: Response) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     };
     let mut injected = false;
-    if let Some(actor_id) = doc.get("id").and_then(|v| v.as_str()) {
+    if let Some(actor_id) = doc.get("id").and_then(|v| v.as_str()).map(str::to_string) {
         doc["upcomingEvents"] =
             serde_json::json!(format!("{actor_id}/collections/upcoming_events"));
         // Pubby's AP context doesn't carry the FEP-8a8e terms — swap
@@ -171,6 +175,36 @@ async fn inject_actor_extensions(path: &str, resp: Response) -> Response {
         // JSON-LD consumers. AS2 terms stay untouched.
         doc["@context"] = super::context::event_context();
         injected = true;
+
+        // Lemmy/PieFed vote settings on Group actors. Yonder upvotes
+        // are always enabled; downvotes follow the group policy. The
+        // wire enum uses Lemmy's serde spellings (`disable`, close to
+        // but not identical to Yonder's internal `disabled`).
+        if doc.get("type").and_then(|v| v.as_str()) == Some("Group") {
+            if let Some(db) = db {
+                let policy: Option<String> = match sqlx::query_scalar(
+                    "SELECT g.downvote_policy FROM groups g \
+                     JOIN accounts a ON a.id=g.account_id WHERE a.actor_id=$1",
+                )
+                .bind(&actor_id)
+                .fetch_optional(db)
+                .await
+                {
+                    Ok(policy) => policy,
+                    Err(e) => {
+                        tracing::warn!(error = %e, actor_id, "group vote policy lookup failed");
+                        None
+                    }
+                };
+                if let Some(policy) = policy {
+                    let down = lemmy_downvote_wire(&policy);
+                    doc["postUpvotes"] = serde_json::json!("all");
+                    doc["commentUpvotes"] = serde_json::json!("all");
+                    doc["postDownvotes"] = serde_json::json!(down);
+                    doc["commentDownvotes"] = serde_json::json!(down);
+                }
+            }
+        }
     }
     if !injected {
         return Response::from_parts(parts, Body::from(bytes));
@@ -185,6 +219,17 @@ async fn inject_actor_extensions(path: &str, resp: Response) -> Response {
         parts.headers.insert(header::ETAG, v);
     }
     Response::from_parts(parts, Body::from(json_bytes))
+}
+
+/// Lemmy's federated vote-setting spelling for Yonder's internal
+/// downvote policy values.
+fn lemmy_downvote_wire(policy: &str) -> &'static str {
+    match policy {
+        "local" => "local",
+        "subscribed" => "subscribed",
+        "disabled" => "disable",
+        _ => "all",
+    }
 }
 
 /// Fan a [`DispatchRequest`] into `dispatch_multi` with the standard
@@ -236,7 +281,7 @@ mod tests {
         let doc = r#"{"id":"https://x.test/ap/users/alice","type":"Person"}"#;
         // Pubby's ETag describes the un-extended body.
         let resp = actor_response(doc, Some("\"deadbeef\""));
-        let resp = inject_actor_extensions("/ap/users/alice", resp).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let etag = resp
             .headers()
@@ -261,11 +306,21 @@ mod tests {
         assert_ne!(etag, "\"deadbeef\"");
     }
 
+    #[test]
+    fn lemmy_vote_policy_wire_spelling() {
+        assert_eq!(lemmy_downvote_wire("all"), "all");
+        assert_eq!(lemmy_downvote_wire("local"), "local");
+        assert_eq!(lemmy_downvote_wire("subscribed"), "subscribed");
+        assert_eq!(lemmy_downvote_wire("disabled"), "disable");
+        assert_eq!(lemmy_downvote_wire("unknown"), "all");
+    }
+
     #[tokio::test]
     async fn non_actor_paths_and_non_json_pass_through() {
         let doc = r#"{"id":"https://x.test/ap/users/alice"}"#;
         let resp = actor_response(doc, None);
-        let resp = inject_actor_extensions("/ap/users/alice/collections/featured", resp).await;
+        let resp =
+            inject_actor_extensions("/ap/users/alice/collections/featured", resp, None).await;
         let bytes = body_bytes(resp).await;
         assert_eq!(bytes, doc.as_bytes());
 
@@ -275,7 +330,7 @@ mod tests {
             Body::from("<html/>"),
         )
             .into_response();
-        let resp = inject_actor_extensions("/ap/users/alice", resp).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
         let bytes = body_bytes(resp).await;
         assert_eq!(bytes, b"<html/>");
     }
@@ -283,7 +338,7 @@ mod tests {
     #[tokio::test]
     async fn non_ok_status_passes_through() {
         let resp = StatusCode::NOT_FOUND.into_response();
-        let resp = inject_actor_extensions("/ap/users/alice", resp).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

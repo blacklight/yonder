@@ -1,5 +1,5 @@
 //! Social interactions — favourites, boosts, bookmarks, quotes, emoji
-//! reactions and pins (epic 13).
+//! reactions, pins and Threadiverse downvotes (epic 13/§14).
 //!
 //! Local services live in the per-interaction modules; [`inbound`]
 //! handles the matching inbound ActivityPub activities through the
@@ -10,7 +10,7 @@
 //! - **Visibility**: every interaction resolves the target through
 //!   [`load_visible`] — invisible targets are 404, never leak.
 //! - **Idempotency**: writes rely on the UNIQUE constraints
-//!   (`favourites`, `bookmarks`, `emoji_reactions`, the partial reblog
+//!   (`favourites`, `downvotes`, `bookmarks`, `emoji_reactions`, the partial reblog
 //!   index from migration 0015) with `ON CONFLICT DO NOTHING` — a
 //!   repeat is a replay, not an error.
 //! - **Counter consistency**: `favourites_count`/`reblogs_count`/
@@ -25,6 +25,7 @@
 
 pub mod bookmark;
 pub mod boost;
+pub mod downvote;
 pub mod entity;
 pub mod favourite;
 pub mod inbound;
@@ -32,6 +33,7 @@ pub mod mutes;
 pub mod pins;
 pub mod quote;
 pub mod reactions;
+pub mod vote;
 
 use serde_json::{json, Value};
 use sqlx::PgPool;

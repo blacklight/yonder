@@ -427,6 +427,23 @@ async fn upsert_remote_account(
     // document actually claims (`preferredUsername`), only when free.
     let preferred_username =
         doc_str(actor_data, "preferredUsername").map(|u| u.chars().take(200).collect::<String>());
+    let group_vote_policy = if actor_type.as_deref() == Some("Group") {
+        let post = crate::interactions::vote::actor_downvote_policy(actor_data, false);
+        let comment = crate::interactions::vote::actor_downvote_policy(actor_data, true);
+        // `remote_group_settings` has one policy column while Lemmy
+        // distinguishes posts and comments. For remote voters `local`
+        // and `disabled` are both hard denials; otherwise the more
+        // restrictive dimension is the safe effective policy. Missing
+        // keys are Lemmy's default (`all`).
+        Some(match (post.unwrap_or("all"), comment.unwrap_or("all")) {
+            ("disabled", _) | (_, "disabled") => "disabled",
+            ("local", _) | (_, "local") => "local",
+            ("subscribed", _) | (_, "subscribed") => "subscribed",
+            _ => "all",
+        })
+    } else {
+        None
+    };
 
     let result = sqlx::query_scalar::<_, i64>(
         r#"
@@ -512,6 +529,22 @@ async fn upsert_remote_account(
             tracing::warn!(actor = %actor_id, error = %e, "remote username sync failed");
         }
     }
+    if let (Ok(Some(account_id)), Some(policy)) = (&result, group_vote_policy) {
+        if let Err(e) = sqlx::query(
+            "INSERT INTO remote_group_settings (account_id, downvote_policy, fetched_at) \
+             VALUES ($1,$2,now()) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+               downvote_policy=EXCLUDED.downvote_policy, fetched_at=now()",
+        )
+        .bind(account_id)
+        .bind(policy)
+        .execute(pool)
+        .await
+        {
+            tracing::warn!(actor = %actor_id, error = %e, "remote group policy cache write failed");
+        }
+    }
+
     // Epic 20 — actor-level `Emoji` tags (bio/display-name emoji)
     // recorded best-effort, same as status-level tags in
     // `posts::remote`. Never fails the upsert.

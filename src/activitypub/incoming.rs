@@ -234,14 +234,14 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
                 }
             }
         }
-        // Interactions (epic 13): Like/Announce/EmojiReact normalize
+        // Interactions (epic 13/§14): Like/Dislike/Announce/EmojiReact normalize
         // into favourites/boost/reaction rows + counters; EmojiReact
         // answers Handled (pubby's dispatch ignores unknown types).
         // Accept/Reject pass through after follow-response settlement
         // — event RSVP branches run first and claim their objects.
         if matches!(
             activity.activity_type.as_str(),
-            "Like" | "Announce" | "EmojiReact" | "Undo" | "Accept" | "Reject"
+            "Like" | "Dislike" | "Announce" | "EmojiReact" | "Undo" | "Accept" | "Reject"
         ) {
             if matches!(activity.activity_type.as_str(), "Accept" | "Reject") {
                 let kind = if activity.activity_type == "Accept" {

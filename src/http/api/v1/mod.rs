@@ -641,6 +641,12 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
                 .route_layer(ratelimit::layer(state, "status")),
         )
         .route(
+            "/api/v1/yonder/statuses/{id}/downvote",
+            axum::routing::post(interactions::downvote)
+                .delete(interactions::undownvote)
+                .route_layer(ratelimit::layer(state, "status")),
+        )
+        .route(
             "/api/v1/statuses/{id}/unfavourite",
             axum::routing::post(interactions::unfavourite)
                 .route_layer(ratelimit::layer(state, "status")),
@@ -1160,6 +1166,8 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     statuses::unmute_conversation,
     interactions::favourite,
     interactions::unfavourite,
+    interactions::downvote,
+    interactions::undownvote,
     interactions::favourites_list,
     interactions::favourited_by,
     interactions::reblog,

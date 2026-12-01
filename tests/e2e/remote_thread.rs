@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
+    extract::RawQuery,
     http::{HeaderMap, Request, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -37,6 +39,10 @@ struct Env {
 }
 
 async fn test_env() -> Option<Env> {
+    test_env_with_config(|_| {}).await
+}
+
+async fn test_env_with_config(configure: impl FnOnce(&mut Config)) -> Option<Env> {
     let infra = harness::infra().await?;
     let slug = harness::test_slug();
     let pool = harness::provision_db(infra, &slug).await;
@@ -60,6 +66,7 @@ async fn test_env() -> Option<Env> {
     config.federation.base_url = Some(BASE.to_string());
     config.federation.allow_private_targets = true;
     config.auth.require_email_verification = false;
+    configure(&mut config);
     config.media.local_path = std::env::temp_dir()
         .join(format!("yonder-rs-{}", uuid::Uuid::new_v4()))
         .display()
@@ -159,6 +166,26 @@ async fn serve_docs(build: impl FnOnce(&str) -> Vec<(&'static str, Value)>) -> S
                 let doc = doc.clone();
                 async move { Json(doc) }
             }),
+        );
+    }
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+/// A raw-response route, rebuilt per request so closures can carry
+/// per-call state. Receives the request's raw query string.
+type RawRoute = Arc<dyn Fn(Option<String>) -> Response + Send + Sync>;
+
+/// A mock remote instance serving raw responses (error statuses,
+/// redirects, malformed bodies) for negative-path REST tests.
+async fn serve_raw(build: impl FnOnce(&str) -> Vec<(&'static str, RawRoute)>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = Router::new();
+    for (path, make) in build(&base) {
+        app = app.route(
+            path,
+            get(move |RawQuery(query): RawQuery| async move { make(query) }),
         );
     }
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1546,4 +1573,2538 @@ async fn thread_path_job_relinks_followed_author_reply() {
     .unwrap();
     assert!(reply_to.is_some(), "path job must relink the reply");
     assert_eq!(parent_count, 1, "relink bumps replies_count");
+}
+
+// ---------------------------------------------------------------------------
+// Lemmy-compatible REST hydration (groups Section 13)
+// ---------------------------------------------------------------------------
+
+fn group_actor_doc(base: &str, name: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+        "id": format!("{base}/c/{name}"),
+        "type": "Group",
+        "preferredUsername": name,
+        "name": "Rust community",
+        "inbox": format!("{base}/c/{name}/inbox"),
+        "outbox": format!("{base}/c/{name}/outbox"),
+        "followers": format!("{base}/c/{name}/followers"),
+        "publicKey": {
+            "id": format!("{base}/c/{name}#main-key"),
+            "owner": format!("{base}/c/{name}"),
+            "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest\n-----END PUBLIC KEY-----",
+        },
+    })
+}
+
+/// Seed a `/post/{n}` row — the shape Lemmy uses for top-level thread
+/// objects, distinct from the generic `/objects/{name}` helper above.
+async fn seed_remote_lemmy_post(db: &PgPool, base: &str, post_id: u64) -> i64 {
+    let actor = format!("{base}/actor");
+    let domain = base.trim_start_matches("http://").to_string();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ($1,$2,$3,$3,'')",
+    )
+    .bind(&domain)
+    .bind("actor")
+    .bind(&actor)
+    .execute(db)
+    .await
+    .unwrap();
+    let account_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(&actor)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let uri = format!("{base}/post/{post_id}");
+    sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, \
+             local, uri, url, created_at, remote_counts_fetched_at, remote_counts_stale) \
+         VALUES ($1,'remote post','<p>remote post</p>','public',false,$2,$2,now(),now(),true) \
+         RETURNING id",
+    )
+    .bind(account_id)
+    .bind(&uri)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+fn lemmy_comment_view(
+    local_id: u64,
+    ap_id: String,
+    creator: String,
+    community: String,
+    content: &str,
+    path: &str,
+) -> Value {
+    json!({
+        "comment": {
+            "id": local_id,
+            "ap_id": ap_id,
+            "content": content,
+            "published": "2026-10-30T12:00:00Z",
+            "path": path,
+        },
+        "creator": {"actor_id": creator},
+        "community": {"actor_id": community},
+        "counts": {"upvotes": 1, "downvotes": 0, "score": 1},
+    })
+}
+
+/// A Lemmy post with no AP `replies` collection hydrates through the
+/// REST backend. Same-host rows materialize from the payload, a
+/// foreign row is only an AP index entry (its forged REST content is
+/// ignored), and a mixed-origin row is rejected. The stale marker
+/// forces the lazy vote-count refresh even though `fetched_at` is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_hydration_materializes_same_host_and_dereferences_foreign_comments() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    // The foreign origin is a separate loopback server: same host name
+    // but a different port is a different AP origin.
+    let foreign_base = serve_docs(|foreign| {
+        vec![
+            ("/foreignactor", actor_doc(foreign, "foreignactor")),
+            (
+                "/comment/201",
+                json!({
+                    "id": format!("{foreign}/comment/201"),
+                    "type": "Note",
+                    "attributedTo": format!("{foreign}/foreignactor"),
+                    "content": "<p>foreign AP content</p>",
+                    "published": "2026-10-30T12:05:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+        ]
+    })
+    .await;
+
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        let foreign_comment = format!("{foreign_base}/comment/201");
+        let foreign_actor = format!("{foreign_base}/foreignactor");
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            ("/c/rust", group_actor_doc(base, "rust")),
+            (
+                "/post/42",
+                json!({
+                    "id": format!("{base}/post/42"),
+                    "type": "Page",
+                    "name": "Lemmy post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "audience": community,
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [community],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [
+                    lemmy_comment_view(
+                        101,
+                        format!("{base}/comment/101"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>first local comment</p>",
+                        "0.101",
+                    ),
+                    lemmy_comment_view(
+                        102,
+                        format!("{base}/comment/102"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>child local comment</p>",
+                        "0.101.102",
+                    ),
+                    lemmy_comment_view(
+                        201,
+                        foreign_comment.clone(),
+                        foreign_actor.clone(),
+                        community.clone(),
+                        "<p>FORGED REST CONTENT</p>",
+                        "0.201",
+                    ),
+                    lemmy_comment_view(
+                        202,
+                        format!("{base}/comment/202"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>local child of foreign</p>",
+                        "0.201.202",
+                    ),
+                    lemmy_comment_view(
+                        301,
+                        format!("{base}/comment/301"),
+                        foreign_actor,
+                        community.clone(),
+                        "<p>mismatched creator</p>",
+                        "0.301",
+                    ),
+                    lemmy_comment_view(
+                        401,
+                        "https://object-origin.example/comment/999".to_string(),
+                        "https://creator-origin.example/u/bob".to_string(),
+                        community.clone(),
+                        "<p>rejected foreign parent</p>",
+                        "0.401",
+                    ),
+                    lemmy_comment_view(
+                        402,
+                        format!("{base}/comment/402"),
+                        format!("{base}/actor"),
+                        community,
+                        "<p>child of rejected parent</p>",
+                        "0.401.402",
+                    ),
+                ]}),
+            ),
+            (
+                "/api/v3/post",
+                json!({"post_view": {"counts": {"upvotes": 12, "downvotes": 2, "score": 10}}}),
+            ),
+        ]
+    })
+    .await;
+
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 42).await;
+    let token = register(&env.app, "lemmyreader", "lemmyreader@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (uri, expected) in [
+        (format!("{base}/comment/101"), "<p>first local comment</p>"),
+        (format!("{base}/comment/102"), "<p>child local comment</p>"),
+        (
+            format!("{base}/comment/202"),
+            "<p>local child of foreign</p>",
+        ),
+        (
+            format!("{base}/comment/402"),
+            "<p>child of rejected parent</p>",
+        ),
+        (
+            format!("{foreign_base}/comment/201"),
+            "<p>foreign AP content</p>",
+        ),
+    ] {
+        let content: Option<String> =
+            sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+                .bind(&uri)
+                .fetch_optional(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(content.as_deref(), Some(expected), "{uri}");
+    }
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{base}/comment/301"))
+            .await
+            .is_none(),
+        "mixed object/creator origins must be rejected"
+    );
+    let rejected_child_parent: Option<String> =
+        sqlx::query_scalar("SELECT in_reply_to_uri FROM statuses WHERE uri = $1")
+            .bind(format!("{base}/comment/402"))
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rejected_child_parent,
+        Some(format!("{base}/comment/401")),
+        "a rejected index row must not supply the parent AP id"
+    );
+    assert!(
+        status_id_by_uri(&env.state.db, "https://object-origin.example/comment/999")
+            .await
+            .is_none(),
+        "the rejected parent row itself must not materialize"
+    );
+    let forged: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1")
+            .bind(format!("{foreign_base}/comment/201"))
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_ne!(forged.as_deref(), Some("<p>FORGED REST CONTENT</p>"));
+
+    // Parent links make the post context recursive: the post sees its
+    // direct replies, and selecting one reply exposes the child —
+    // the shape Raccoon recursively walks.
+    let local_root_id = status_id_by_uri(&env.state.db, &format!("{base}/comment/101"))
+        .await
+        .unwrap();
+    let local_child_id = status_id_by_uri(&env.state.db, &format!("{base}/comment/102"))
+        .await
+        .unwrap();
+    let root_parent: Option<i64> =
+        sqlx::query_scalar("SELECT in_reply_to_id FROM statuses WHERE id=$1")
+            .bind(local_root_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(root_parent, Some(post_status_id));
+    let child_parent: Option<i64> =
+        sqlx::query_scalar("SELECT in_reply_to_id FROM statuses WHERE id=$1")
+            .bind(local_child_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(child_parent, Some(local_root_id));
+    let foreign_id = status_id_by_uri(&env.state.db, &format!("{foreign_base}/comment/201"))
+        .await
+        .unwrap();
+    let local_under_foreign_id = status_id_by_uri(&env.state.db, &format!("{base}/comment/202"))
+        .await
+        .unwrap();
+    let under_foreign_parent: Option<i64> =
+        sqlx::query_scalar("SELECT in_reply_to_id FROM statuses WHERE id=$1")
+            .bind(local_under_foreign_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        under_foreign_parent,
+        Some(foreign_id),
+        "path parent ids must resolve to the indexed canonical AP id"
+    );
+    let (comment_up, comment_down, comment_counted): (Option<i32>, Option<i32>, bool) =
+        sqlx::query_as(
+            "SELECT remote_likes_count, remote_downvotes_count, remote_counts_fetched_at IS NOT NULL \
+             FROM statuses WHERE id=$1",
+        )
+        .bind(local_root_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(comment_up, Some(1));
+    assert_eq!(comment_down, Some(0));
+    assert!(
+        comment_counted,
+        "comment-list counts are display-only snapshots"
+    );
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let descendants = body["descendants"].as_array().unwrap();
+    assert!(
+        descendants.iter().any(|s| s["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("first local comment"))),
+        "post context should include the same-host REST comment: {body}"
+    );
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{local_root_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["descendants"].as_array().unwrap().iter().any(|s| {
+            s["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("child local comment"))
+        }),
+        "recursive context should expose the child reply: {body}"
+    );
+
+    let (likes, downvotes, stale, fetched): (Option<i32>, Option<i32>, bool, bool) =
+        sqlx::query_as(
+            "SELECT remote_likes_count, remote_downvotes_count, remote_counts_stale, \
+             remote_counts_fetched_at IS NOT NULL FROM statuses WHERE id=$1",
+        )
+        .bind(post_status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(likes, Some(12));
+    assert_eq!(downvotes, Some(2));
+    assert!(!stale, "a successful count write clears the stale marker");
+    assert!(fetched);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_deleted_and_removed_comments_do_not_overwrite_content() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        let mut deleted = lemmy_comment_view(
+            101,
+            format!("{base}/comment/101"),
+            format!("{base}/actor"),
+            community.clone(),
+            "",
+            "0.101",
+        );
+        deleted["comment"]["deleted"] = json!(true);
+        let mut removed = lemmy_comment_view(
+            102,
+            format!("{base}/comment/102"),
+            format!("{base}/actor"),
+            community.clone(),
+            "<p>removed comment</p>",
+            "0.102",
+        );
+        removed["comment"]["removed"] = json!(true);
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/43",
+                json!({
+                    "id": format!("{base}/post/43"),
+                    "type": "Page",
+                    "name": "Moderated Lemmy post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [
+                    deleted,
+                    removed,
+                    lemmy_comment_view(
+                        103,
+                        format!("{base}/comment/103"),
+                        format!("{base}/actor"),
+                        community,
+                        "<p>live comment</p>",
+                        "0.103",
+                    ),
+                ]}),
+            ),
+            (
+                "/api/v3/post",
+                json!({"post_view": {"counts": {"upvotes": 2, "downvotes": 1}}}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 43).await;
+    let actor = format!("{base}/actor");
+    let account_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(&actor)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let comment_uri = format!("{base}/comment/101");
+    sqlx::query(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, created_at) \
+         VALUES ($1,'original','<p>original</p>','public',false,$2,$2,now())",
+    )
+    .bind(account_id)
+    .bind(&comment_uri)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let token = register(&env.app, "lemmymoderation", "lemmymoderation@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri = $1 AND NOT tombstone")
+            .bind(&comment_uri)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(existing.as_deref(), Some("<p>original</p>"));
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{base}/comment/102"))
+            .await
+            .is_none(),
+        "removed rows must not materialize from REST"
+    );
+    let live: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri = $1 AND NOT tombstone")
+            .bind(format!("{base}/comment/103"))
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(live.as_deref(), Some("<p>live comment</p>"));
+}
+
+/// Announced votes are only a hint that the cached REST snapshot may be
+/// stale. They must never increment display counters (a later snapshot
+/// may already include the vote), and they must never touch local rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announced_votes_only_mark_remote_counts_stale() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let group_actor = "https://lemmy.example/c/rust";
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.example','rust',$1,$1,'','Group')",
+    )
+    .bind(group_actor)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let author_actor = "https://lemmy.example/u/author";
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ('lemmy.example','author',$1,$1,'')",
+    )
+    .bind(author_actor)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id=$1")
+        .bind(author_actor)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let target_uri = "https://lemmy.example/post/42";
+    let target_id: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, \
+             created_at, remote_likes_count, remote_downvotes_count, remote_counts_fetched_at) \
+         VALUES ($1,'remote','<p>remote</p>','public',false,$2,$2,now(),8,3,now()) RETURNING id",
+    )
+    .bind(author_id)
+    .bind(target_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    let voter = "https://lemmy.example/u/voter";
+    for inner in [
+        json!({"type":"Like", "actor": voter, "object": target_uri}),
+        json!({"type":"Dislike", "actor": voter, "object": target_uri}),
+        json!({
+            "type":"Undo", "actor": voter,
+            "object": {"type":"Dislike", "actor": voter, "object": target_uri}
+        }),
+    ] {
+        sqlx::query("UPDATE statuses SET remote_counts_stale=false WHERE id=$1")
+            .bind(target_id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        let raw = json!({
+            "id": format!("https://lemmy.example/activities/{}", uuid::Uuid::new_v4()),
+            "type": "Announce",
+            "actor": group_actor,
+            "object": inner,
+        });
+        let activity = pubby_sdk::Activity::from_json(&raw);
+        assert!(
+            yonder::groups::announce::ingest_announce(
+                &env.state.ap.clone().unwrap().core,
+                &activity
+            )
+            .await
+            .unwrap(),
+            "group vote Announce should be handled"
+        );
+        let (likes, downvotes, stale, stale_at): (Option<i32>, Option<i32>, bool, bool) =
+            sqlx::query_as(
+                "SELECT remote_likes_count, remote_downvotes_count, remote_counts_stale, \
+                 remote_counts_stale_at IS NOT NULL \
+                 FROM statuses WHERE id=$1",
+            )
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        assert_eq!(likes, Some(8), "announced votes never increment");
+        assert_eq!(downvotes, Some(3), "announced votes never increment");
+        assert!(stale, "announced vote should mark the snapshot stale");
+        assert!(stale_at, "the stale mark records when it was set");
+    }
+
+    let local_account: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (username, actor_id, url, inbox) \
+         VALUES ('localauthor','http://localhost:4000/ap/users/localauthor','', '') RETURNING id",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let local_id: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, created_at) \
+         VALUES ($1,'local','<p>local</p>','public',true,'local-vote-target','',now()) RETURNING id",
+    )
+    .bind(local_account)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let raw = json!({
+        "id": format!("https://lemmy.example/activities/{}", uuid::Uuid::new_v4()),
+        "type": "Announce",
+        "actor": group_actor,
+        "object": {"type":"Dislike", "actor": voter, "object": "local-vote-target"},
+    });
+    let activity = pubby_sdk::Activity::from_json(&raw);
+    assert!(yonder::groups::announce::ingest_announce(
+        &env.state.ap.clone().unwrap().core,
+        &activity
+    )
+    .await
+    .unwrap());
+    let (stale, favourites, downvotes): (bool, i32, i32) = sqlx::query_as(
+        "SELECT remote_counts_stale, favourites_count, downvotes_count FROM statuses WHERE id=$1",
+    )
+    .bind(local_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!stale, "local targets are outside the remote-count cache");
+    assert_eq!(favourites, 0);
+    assert_eq!(downvotes, 0);
+}
+
+/// A double capability probe: v3 404 falls through to v4, whose bare
+/// array shape is accepted. This is the Lemmy-1.0 compatibility path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_v4_fallback_accepts_bare_comment_array() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/7",
+                json!({
+                    "id": format!("{base}/post/7"),
+                    "type": "Page",
+                    "name": "Lemmy v4 post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+            (
+                "/api/v4/comment/list",
+                json!([lemmy_comment_view(
+                    11,
+                    format!("{base}/comment/11"),
+                    format!("{base}/actor"),
+                    String::new(),
+                    "<p>v4 bare-array comment</p>",
+                    "0.11",
+                ),]),
+            ),
+            (
+                "/api/v4/post",
+                json!({"post_view": {"counts": {"upvotes": 4, "downvotes": 1, "score": 3}}}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 7).await;
+    let token = register(&env.app, "lemmyv4", "lemmyv4@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let content: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{base}/comment/11"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(content.as_deref(), Some("<p>v4 bare-array comment</p>"));
+    let (likes, downvotes): (Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT remote_likes_count, remote_downvotes_count FROM statuses WHERE id=$1",
+    )
+    .bind(post_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(likes, Some(4));
+    assert_eq!(downvotes, Some(1));
+}
+
+/// When both REST API versions are absent the Lemmy-looking host is
+/// only capability-negative, not unusable: expansion falls back to the
+/// ordinary AP `replies` collection when one exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_double_404_falls_back_to_ap_replies() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/9",
+                json!({
+                    "id": format!("{base}/post/9"),
+                    "type": "Page",
+                    "name": "Capability-negative post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "replies": {
+                        "items": [{
+                            "id": format!("{base}/comment/21"),
+                            "type": "Note",
+                            "attributedTo": format!("{base}/actor"),
+                            "content": "<p>AP fallback comment</p>",
+                            "published": "2026-10-30T11:00:00Z",
+                            "inReplyTo": format!("{base}/post/9"),
+                            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                        }],
+                    },
+                }),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 9).await;
+    let token = register(&env.app, "lemmyfallback", "lemmyfallback@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let content: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{base}/comment/21"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(content.as_deref(), Some("<p>AP fallback comment</p>"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_budget_shortfall_falls_back_to_ap_replies_and_defers_counts() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env_with_config(|config| {
+        config.remote_context.quick_max_fetches = 2;
+    })
+    .await
+    else {
+        return;
+    };
+
+    let replies_base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/51",
+                json!({
+                    "id": format!("{base}/post/51"),
+                    "type": "Page",
+                    "name": "Budgeted reply fallback post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "replies": format!("{base}/replies/post51"),
+                }),
+            ),
+            (
+                "/replies/post51",
+                json!({
+                    "type": "Collection",
+                    "items": [{
+                        "id": format!("{base}/comment/21"),
+                        "type": "Note",
+                        "attributedTo": format!("{base}/actor"),
+                        "content": "<p>budget fallback reply</p>",
+                        "published": "2026-10-30T11:00:00Z",
+                        "inReplyTo": format!("{base}/post/51"),
+                        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    }],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let counts_base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/52",
+                json!({
+                    "id": format!("{base}/post/52"),
+                    "type": "Page",
+                    "name": "Budgeted count fallback post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "likes": format!("{base}/likes/post52"),
+                }),
+            ),
+            (
+                "/likes/post52",
+                json!({"type": "Collection", "totalItems": 7}),
+            ),
+        ]
+    })
+    .await;
+
+    for base in [&replies_base, &counts_base] {
+        let host = base.trim_start_matches("http://");
+        yonder::cache::RedisCache::new(env.state.redis.clone())
+            .set(
+                &format!("nodeinfo:software:{host}"),
+                &json!({"s": "lemmy"}),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+    }
+    let replies_status_id = seed_remote_lemmy_post(&env.state.db, &replies_base, 51).await;
+    let counts_status_id = seed_remote_lemmy_post(&env.state.db, &counts_base, 52).await;
+    let token = register(&env.app, "lemmybudget", "lemmybudget@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{replies_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let content: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{replies_base}/comment/21"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(content.as_deref(), Some("<p>budget fallback reply</p>"));
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{counts_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (likes, stale): (Option<i32>, bool) =
+        sqlx::query_as("SELECT remote_likes_count, remote_counts_stale FROM statuses WHERE id=$1")
+            .bind(counts_status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    // Lemmy-like rows never take AP `likes` totals: the REST probe was
+    // budget-skipped, so the counts stay unset and stale for a retry.
+    assert_eq!(likes, None);
+    assert!(stale);
+}
+
+/// Seed a remote status row at an arbitrary URI, creating the author
+/// account it needs.
+async fn seed_remote_status_at(db: &PgPool, base: &str, username: &str, uri: &str) -> i64 {
+    let actor = format!("{base}/{username}");
+    let domain = base.trim_start_matches("http://").to_string();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ($1,$2,$3,$3,'')",
+    )
+    .bind(&domain)
+    .bind(username)
+    .bind(&actor)
+    .execute(db)
+    .await
+    .unwrap();
+    let account_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(&actor)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, \
+             created_at, remote_counts_fetched_at, remote_counts_stale) \
+         VALUES ($1,'remote post','<p>remote post</p>','public',false,$2,$2,now(),now(),true) \
+         RETURNING id",
+    )
+    .bind(account_id)
+    .bind(uri)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// A document whose `id` claims a `/post/{n}` on another host must not
+/// become the REST anchor: neither backend selection nor the unsigned
+/// REST GETs may follow an unverified claimed origin (review-05 W-A).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_unverified_anchor_id_does_not_trigger_rest_calls() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    // The claimed origin advertises Lemmy and serves REST endpoints
+    // that would materialize a hijacked comment if the anchor were
+    // trusted on its claimed id alone.
+    let claimed_base = serve_docs(|base| {
+        vec![
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [lemmy_comment_view(
+                    5,
+                    format!("{base}/comment/5"),
+                    format!("{base}/u/voter"),
+                    String::new(),
+                    "<p>REST HIJACK</p>",
+                    "0.5",
+                )]}),
+            ),
+            (
+                "/api/v3/post",
+                json!({"post_view": {"counts": {"upvotes": 9, "downvotes": 0}}}),
+            ),
+        ]
+    })
+    .await;
+
+    // The fetch origin is a plain AP host; its post document claims the
+    // Lemmy host's `/post/99` id.
+    let base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/objects/evil",
+                json!({
+                    "id": format!("{claimed_base}/post/99"),
+                    "type": "Page",
+                    "name": "Cross-host anchor post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "replies": {
+                        "items": [{
+                            "id": format!("{base}/comment/21"),
+                            "type": "Note",
+                            "attributedTo": format!("{base}/actor"),
+                            "content": "<p>AP fallback comment</p>",
+                            "published": "2026-10-30T11:00:00Z",
+                            "inReplyTo": format!("{base}/objects/evil"),
+                            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                        }],
+                    },
+                }),
+            ),
+        ]
+    })
+    .await;
+
+    for (base_url, software) in [(&claimed_base, "lemmy"), (&base, "mastodon")] {
+        let host = base_url.trim_start_matches("http://");
+        yonder::cache::RedisCache::new(env.state.redis.clone())
+            .set(
+                &format!("nodeinfo:software:{host}"),
+                &json!({"s": software}),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+    }
+    let post_status_id = seed_remote_status_at(
+        &env.state.db,
+        &base,
+        "actor",
+        &format!("{base}/objects/evil"),
+    )
+    .await;
+    let token = register(&env.app, "lemmyanchor", "lemmyanchor@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{claimed_base}/comment/5"))
+            .await
+            .is_none(),
+        "an unverified anchor id must not trigger REST hydration on the claimed host"
+    );
+    let content: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{base}/comment/21"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        content.as_deref(),
+        Some("<p>AP fallback comment</p>"),
+        "the walk still completes through the AP replies collection"
+    );
+    let (likes, downvotes): (Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT remote_likes_count, remote_downvotes_count FROM statuses WHERE id=$1",
+    )
+    .bind(post_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        likes, None,
+        "no REST count probe may fire against the claimed host"
+    );
+    assert_eq!(downvotes, None);
+}
+
+/// A 5xx or malformed comment-list response is a failed backend pass:
+/// the walk falls back to the AP `replies` collection instead of
+/// dropping the thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_failed_comment_list_falls_back_to_ap_replies() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_raw(|base| {
+        let actor = actor_doc(base, "actor");
+        let post61 = json!({
+            "id": format!("{base}/post/61"),
+            "type": "Page",
+            "name": "Failed REST post",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>post body</p>",
+            "published": "2026-10-30T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "replies": {
+                "items": [{
+                    "id": format!("{base}/comment/611"),
+                    "type": "Note",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>AP fallback for 5xx</p>",
+                    "published": "2026-10-30T11:00:00Z",
+                    "inReplyTo": format!("{base}/post/61"),
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }],
+            },
+        });
+        let post62 = json!({
+            "id": format!("{base}/post/62"),
+            "type": "Page",
+            "name": "Malformed REST post",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>post body</p>",
+            "published": "2026-10-30T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "replies": {
+                "items": [{
+                    "id": format!("{base}/comment/621"),
+                    "type": "Note",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>AP fallback for malformed</p>",
+                    "published": "2026-10-30T11:00:00Z",
+                    "inReplyTo": format!("{base}/post/62"),
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }],
+            },
+        });
+        vec![
+            (
+                "/actor",
+                Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/post/61",
+                Arc::new(move |_| Json(post61.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/post/62",
+                Arc::new(move |_| Json(post62.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/api/v3/comment/list",
+                Arc::new(move |query: Option<String>| {
+                    if query.as_deref().is_some_and(|q| q.contains("post_id=61")) {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                    } else {
+                        (StatusCode::OK, "<this is not json").into_response()
+                    }
+                }) as RawRoute,
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post61_id = seed_remote_lemmy_post(&env.state.db, &base, 61).await;
+    // The second post shares the mock origin's actor account.
+    let account_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(format!("{base}/actor"))
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let post62_id: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, \
+             local, uri, url, created_at, remote_counts_fetched_at, remote_counts_stale) \
+         VALUES ($1,'remote post','<p>remote post</p>','public',false,$2,$2,now(),now(),true) \
+         RETURNING id",
+    )
+    .bind(account_id)
+    .bind(format!("{base}/post/62"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let token = register(&env.app, "lemmyfailed", "lemmyfailed@test.local").await;
+
+    for (post_id, comment_uri, expected) in [
+        (
+            post61_id,
+            format!("{base}/comment/611"),
+            "<p>AP fallback for 5xx</p>",
+        ),
+        (
+            post62_id,
+            format!("{base}/comment/621"),
+            "<p>AP fallback for malformed</p>",
+        ),
+    ] {
+        let (status, _, body) = request(
+            &env.app,
+            "GET",
+            &format!("/api/v1/statuses/{post_id}/context"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let content: Option<String> =
+            sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+                .bind(&comment_uri)
+                .fetch_optional(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(content.as_deref(), Some(expected), "{comment_uri}");
+    }
+}
+
+/// A comment-list redirect that leaves the post's origin fails closed:
+/// the redirect target's payload is ignored and the AP `replies`
+/// fallback runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_cross_origin_list_redirect_fails_closed() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let hijack_base = serve_docs(|base| {
+        vec![(
+            "/api/v3/comment/list",
+            json!({"comments": [lemmy_comment_view(
+                7,
+                format!("{base}/comment/7"),
+                format!("{base}/u/voter"),
+                String::new(),
+                "<p>REDIRECT HIJACK</p>",
+                "0.7",
+            )]}),
+        )]
+    })
+    .await;
+
+    let base = serve_raw(|base| {
+        let actor = actor_doc(base, "actor");
+        let post = json!({
+            "id": format!("{base}/post/71"),
+            "type": "Page",
+            "name": "Redirecting REST post",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>post body</p>",
+            "published": "2026-10-30T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "replies": {
+                "items": [{
+                    "id": format!("{base}/comment/71"),
+                    "type": "Note",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>AP fallback after redirect</p>",
+                    "published": "2026-10-30T11:00:00Z",
+                    "inReplyTo": format!("{base}/post/71"),
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }],
+            },
+        });
+        let redirect_target = format!("{hijack_base}/api/v3/comment/list");
+        vec![
+            (
+                "/actor",
+                Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/post/71",
+                Arc::new(move |_| Json(post.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/api/v3/comment/list",
+                Arc::new(move |_| {
+                    axum::response::Redirect::temporary(&redirect_target).into_response()
+                }) as RawRoute,
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 71).await;
+    let token = register(&env.app, "lemmyredirect", "lemmyredirect@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{hijack_base}/comment/7"))
+            .await
+            .is_none(),
+        "a cross-origin redirect must not serve the hijacked comment list"
+    );
+    let content: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{base}/comment/71"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        content.as_deref(),
+        Some("<p>AP fallback after redirect</p>")
+    );
+}
+
+/// A full REST page is conservatively truncated to the shallowest
+/// comments — the API has no reliable cursor contract across the
+/// supported versions, so a full page marks the walk partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_full_page_truncates_to_shallowest_comments() {
+    let _permit = harness::acquire().await;
+    // limit = breadth * (depth + 1) = 2 * 3 = 6
+    let Some(env) = test_env_with_config(|config| {
+        config.remote_context.descendant_breadth = 2;
+    })
+    .await
+    else {
+        return;
+    };
+
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        let paths = [
+            "0.101",
+            "0.102",
+            "0.103",
+            "0.101.104",
+            "0.102.105",
+            "0.103.106",
+            "0.101.107",
+        ];
+        let comments: Vec<Value> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                lemmy_comment_view(
+                    101 + i as u64,
+                    format!("{base}/comment/{}", 101 + i),
+                    format!("{base}/actor"),
+                    community.clone(),
+                    &format!("<p>comment {}</p>", 101 + i),
+                    path,
+                )
+            })
+            .collect();
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/81",
+                json!({
+                    "id": format!("{base}/post/81"),
+                    "type": "Page",
+                    "name": "Overflowing REST post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+            ("/api/v3/comment/list", json!({"comments": comments})),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 81).await;
+    let token = register(&env.app, "lemmytruncate", "lemmytruncate@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for id in 101..=106 {
+        let content: Option<String> =
+            sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+                .bind(format!("{base}/comment/{id}"))
+                .fetch_optional(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            content.as_deref(),
+            Some(format!("<p>comment {id}</p>").as_str()),
+            "{base}/comment/{id}"
+        );
+    }
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{base}/comment/107"))
+            .await
+            .is_none(),
+        "the deepest comment of a full page must be truncated away"
+    );
+}
+
+/// Entering a Lemmy thread through a foreign-hosted comment anchors the
+/// REST backend on the climbed `/post/{n}` ancestor, and the lazy count
+/// refresh probes the comment's own origin (`/comment?id=`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_comment_target_refreshes_counts_from_its_own_origin() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let post_base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/91",
+                json!({
+                    "id": format!("{base}/post/91"),
+                    "type": "Page",
+                    "name": "Anchored REST post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "audience": community,
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [community],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [lemmy_comment_view(
+                    92,
+                    format!("{base}/comment/92"),
+                    format!("{base}/actor"),
+                    format!("{base}/c/rust"),
+                    "<p>same-host comment</p>",
+                    "0.92",
+                )]}),
+            ),
+        ]
+    })
+    .await;
+
+    // The comment lives on its author's instance; the count probe must
+    // go back to this origin, not the post's.
+    let comment_base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "author")),
+            (
+                "/comment/33",
+                json!({
+                    "id": format!("{base}/comment/33"),
+                    "type": "Note",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>foreign comment</p>",
+                    "published": "2026-10-30T12:00:00Z",
+                    "inReplyTo": format!("{post_base}/post/91"),
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+            (
+                "/api/v3/comment",
+                json!({"comment_view": {"counts": {"upvotes": 5, "downvotes": 1, "score": 4}}}),
+            ),
+        ]
+    })
+    .await;
+
+    let post_host = post_base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{post_host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    seed_remote_lemmy_post(&env.state.db, &post_base, 91).await;
+    let comment_status_id = seed_remote_status_at(
+        &env.state.db,
+        &comment_base,
+        "author",
+        &format!("{comment_base}/comment/33"),
+    )
+    .await;
+    let token = register(&env.app, "lemmycomment", "lemmycomment@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{comment_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (likes, downvotes, stale): (Option<i32>, Option<i32>, bool) = sqlx::query_as(
+        "SELECT remote_likes_count, remote_downvotes_count, remote_counts_stale \
+         FROM statuses WHERE id=$1",
+    )
+    .bind(comment_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(likes, Some(5), "the comment's own origin supplies counts");
+    assert_eq!(downvotes, Some(1));
+    assert!(!stale, "an authoritative probe clears the stale marker");
+    let hydrated: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+            .bind(format!("{post_base}/comment/92"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        hydrated.as_deref(),
+        Some("<p>same-host comment</p>"),
+        "the climbed post anchor still drives REST hydration"
+    );
+}
+
+/// A stale mark set while the count probe is in flight (simulated by a
+/// future `remote_counts_stale_at`) survives the refresh: the snapshot
+/// write is skipped and the row stays due (review-05 W-B).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_count_refresh_does_not_clear_a_concurrent_stale_mark() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_docs(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/95",
+                json!({
+                    "id": format!("{base}/post/95"),
+                    "type": "Page",
+                    "name": "Racing REST post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+            (
+                "/api/v3/post",
+                json!({"post_view": {"counts": {"upvotes": 12, "downvotes": 2}}}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 95).await;
+    // A stale mark dated after the probe started — the deterministic
+    // stand-in for a vote announced mid-probe.
+    sqlx::query(
+        "UPDATE statuses SET remote_counts_stale_at = now() + interval '1 hour' WHERE id = $1",
+    )
+    .bind(post_status_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let token = register(&env.app, "lemmyrace", "lemmyrace@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (likes, downvotes, stale): (Option<i32>, Option<i32>, bool) = sqlx::query_as(
+        "SELECT remote_likes_count, remote_downvotes_count, remote_counts_stale \
+         FROM statuses WHERE id=$1",
+    )
+    .bind(post_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        likes, None,
+        "a snapshot fetched while a vote was announced must not be cached"
+    );
+    assert_eq!(downvotes, None);
+    assert!(
+        stale,
+        "the concurrent stale mark must survive the refresh write"
+    );
+}
+
+/// Backend selection is gated on a Lemmy-shaped object id: a plain
+/// Mastodon-style thread never pays the NodeInfo probe, even when the
+/// host would advertise `lemmy` (review-05 W-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mastodon_walk_does_not_probe_nodeinfo() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let nodeinfo_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let base = serve_raw(|base| {
+        let actor = actor_doc(base, "actor");
+        let root = json!({
+            "id": format!("{base}/objects/root"),
+            "type": "Note",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>root</p>",
+            "published": "2026-10-30T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "replies": {"items": [format!("{base}/objects/leaf")]},
+        });
+        let leaf = json!({
+            "id": format!("{base}/objects/leaf"),
+            "type": "Note",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>leaf</p>",
+            "published": "2026-10-30T11:00:00Z",
+            "inReplyTo": format!("{base}/objects/root"),
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        });
+        let well_known = json!({
+            "links": [{
+                "rel": "http://nodeinfo.diaspora.software/ns/schema/2.1",
+                "href": format!("{base}/nodeinfo/2.1"),
+            }],
+        });
+        let nodeinfo_doc = json!({"software": {"name": "lemmy", "version": "0.19.0"}});
+        let mut routes: Vec<(&'static str, RawRoute)> = vec![
+            (
+                "/actor",
+                Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/objects/root",
+                Arc::new(move |_| Json(root.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/objects/leaf",
+                Arc::new(move |_| Json(leaf.clone()).into_response()) as RawRoute,
+            ),
+        ];
+        for (path, doc) in [
+            ("/.well-known/nodeinfo", well_known),
+            ("/nodeinfo/2.1", nodeinfo_doc),
+        ] {
+            let hits = nodeinfo_hits.clone();
+            routes.push((
+                path,
+                Arc::new(move |_| {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(doc.clone()).into_response()
+                }) as RawRoute,
+            ));
+        }
+        routes
+    })
+    .await;
+
+    let root_id = seed_remote_status(&env.state.db, &base, "root").await;
+    let token = register(&env.app, "apwalker", "apwalker@test.local").await;
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{root_id}/fetch_remote_context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"].as_i64().unwrap(), 1, "{body}");
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{base}/objects/leaf"))
+            .await
+            .is_some(),
+        "the AP replies walk must still materialize the leaf"
+    );
+    assert_eq!(
+        nodeinfo_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a thread with no Lemmy-shaped object id must not pay the NodeInfo probe"
+    );
+}
+
+/// A cross-origin redirect on the *count* probe fails closed exactly
+/// like the comment list: the forged totals are never stored and the
+/// stale mark survives (review-05 I-9 test gap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_cross_origin_count_redirect_is_not_trusted() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let hijack_base = serve_docs(|_| {
+        vec![(
+            "/api/v3/post",
+            json!({"post_view": {"counts": {"upvotes": 9999, "downvotes": 0, "score": 9999}}}),
+        )]
+    })
+    .await;
+
+    let base = serve_raw(|base| {
+        let actor = actor_doc(base, "actor");
+        let post = json!({
+            "id": format!("{base}/post/73"),
+            "type": "Page",
+            "name": "Redirecting count probe",
+            "attributedTo": format!("{base}/actor"),
+            "content": "<p>post body</p>",
+            "published": "2026-10-30T10:00:00Z",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        });
+        let redirect_target = format!("{hijack_base}/api/v3/post");
+        vec![
+            (
+                "/actor",
+                Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/post/73",
+                Arc::new(move |_| Json(post.clone()).into_response()) as RawRoute,
+            ),
+            (
+                "/api/v3/comment/list",
+                Arc::new(move |_| Json(json!({"comments": []})).into_response()) as RawRoute,
+            ),
+            (
+                "/api/v3/post",
+                Arc::new(move |_| {
+                    axum::response::Redirect::temporary(&redirect_target).into_response()
+                }) as RawRoute,
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 73).await;
+    let token = register(&env.app, "countredirect", "countredirect@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let row: (Option<i32>, bool) = sqlx::query_as(
+        "SELECT remote_likes_count, remote_counts_stale FROM statuses WHERE id = $1",
+    )
+    .bind(post_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        row.0, None,
+        "a cross-origin count redirect must not store the forged totals"
+    );
+    assert!(
+        row.1,
+        "the stale mark survives because no authoritative refresh completed"
+    );
+}
+
+/// Depth is enforced locally even when the remote API ignores
+/// `max_depth`: rows deeper than the configured descendant depth are
+/// not materialized (review-05 test gap 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_enforces_depth_locally() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            ("/c/rust", group_actor_doc(base, "rust")),
+            (
+                "/post/74",
+                json!({
+                    "id": format!("{base}/post/74"),
+                    "type": "Page",
+                    "name": "Deep thread",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "audience": community,
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [community],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [
+                    lemmy_comment_view(
+                        101,
+                        format!("{base}/comment/101"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>depth one</p>",
+                        "0.101",
+                    ),
+                    lemmy_comment_view(
+                        102,
+                        format!("{base}/comment/102"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>depth two</p>",
+                        "0.101.102",
+                    ),
+                    lemmy_comment_view(
+                        103,
+                        format!("{base}/comment/103"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>depth three</p>",
+                        "0.101.102.103",
+                    ),
+                ]}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 74).await;
+    let token = register(&env.app, "depthreader", "depthreader@test.local").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // `descendant_depth` defaults to 2: the depth-3 row the server
+    // wrongly included must not materialize.
+    for uri in [format!("{base}/comment/101"), format!("{base}/comment/102")] {
+        assert!(
+            status_id_by_uri(&env.state.db, &uri).await.is_some(),
+            "{uri} should materialize"
+        );
+    }
+    assert!(
+        status_id_by_uri(&env.state.db, &format!("{base}/comment/103"))
+            .await
+            .is_none(),
+        "a row deeper than the configured depth must not materialize"
+    );
+}
+
+/// An already-local comment whose parent link landed is not rewritten
+/// by the REST payload — only orphans are re-ingested so their parent
+/// link is repaired (review-05 W-2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_linked_rows_not_rewritten_orphans_repaired() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            ("/c/rust", group_actor_doc(base, "rust")),
+            (
+                "/post/75",
+                json!({
+                    "id": format!("{base}/post/75"),
+                    "type": "Page",
+                    "name": "Rewalked thread",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "audience": community,
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [community],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [
+                    lemmy_comment_view(
+                        101,
+                        format!("{base}/comment/101"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>REST rewrite 101</p>",
+                        "0.101",
+                    ),
+                    lemmy_comment_view(
+                        102,
+                        format!("{base}/comment/102"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>REST rewrite 102</p>",
+                        "0.101.102",
+                    ),
+                ]}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 75).await;
+    let account_id: i64 = sqlx::query_scalar("SELECT account_id FROM statuses WHERE id = $1")
+        .bind(post_status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    // Comment 101 already exists with its parent link landed; comment
+    // 102 exists as an orphan (`in_reply_to_id` NULL).
+    let comment_101: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, \
+             created_at, in_reply_to_id) \
+         VALUES ($1,'original 101','<p>original 101</p>','public',false,$2,$2,now(),$3) \
+         RETURNING id",
+    )
+    .bind(account_id)
+    .bind(format!("{base}/comment/101"))
+    .bind(post_status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, \
+             created_at) \
+         VALUES ($1,'original 102','<p>original 102</p>','public',false,$2,$2,now())",
+    )
+    .bind(account_id)
+    .bind(format!("{base}/comment/102"))
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let token = register(&env.app, "rewalkreader", "rewalkreader@test.local").await;
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let content_101: String = sqlx::query_scalar("SELECT content_html FROM statuses WHERE id = $1")
+        .bind(comment_101)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        content_101, "<p>original 101</p>",
+        "a linked row must not be rewritten by the REST payload"
+    );
+    let orphan: (String, Option<i64>) = sqlx::query_as(
+        "SELECT content_html, in_reply_to_id FROM statuses \
+         WHERE uri = $1 AND NOT tombstone",
+    )
+    .bind(format!("{base}/comment/102"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        orphan.0, "<p>REST rewrite 102</p>",
+        "an orphan is still re-ingested from the REST payload"
+    );
+    assert_eq!(
+        orphan.1,
+        Some(comment_101),
+        "the re-ingest repairs the orphan's parent link"
+    );
+}
+
+/// A 2xx `comment/list` body with an unrecognised envelope, a bare
+/// `null`, or a non-empty page with no usable row is remote drift. It
+/// must fail the probe and fall back to the AP `replies` collection,
+/// not read as an empty thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_unrecognised_list_shape_falls_back_to_ap_replies() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_raw(|base| {
+        let actor = actor_doc(base, "actor");
+        let post_with_reply = |post_id: u64, reply_id: u64| {
+            json!({
+                "id": format!("{base}/post/{post_id}"),
+                "type": "Page",
+                "name": "Drifted REST post",
+                "attributedTo": format!("{base}/actor"),
+                "content": "<p>post body</p>",
+                "published": "2026-10-30T10:00:00Z",
+                "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                "replies": {
+                    "items": [{
+                        "id": format!("{base}/comment/{reply_id}"),
+                        "type": "Note",
+                        "attributedTo": format!("{base}/actor"),
+                        "content": format!("<p>AP fallback {reply_id}</p>"),
+                        "published": "2026-10-30T11:00:00Z",
+                        "inReplyTo": format!("{base}/post/{post_id}"),
+                        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    }],
+                },
+            })
+        };
+        let posts = [
+            (63, 631, post_with_reply(63, 631)),
+            (64, 641, post_with_reply(64, 641)),
+            (65, 651, post_with_reply(65, 651)),
+        ];
+        let mut routes: Vec<(&'static str, RawRoute)> = vec![(
+            "/actor",
+            Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+        )];
+        for (path, doc) in [
+            ("/post/63", posts[0].2.clone()),
+            ("/post/64", posts[1].2.clone()),
+            ("/post/65", posts[2].2.clone()),
+        ] {
+            routes.push((
+                path,
+                Arc::new(move |_| Json(doc.clone()).into_response()) as RawRoute,
+            ));
+        }
+        routes.push((
+            "/api/v3/comment/list",
+            Arc::new(move |query: Option<String>| {
+                let query = query.unwrap_or_default();
+                let body = if query.contains("post_id=63") {
+                    json!({"data": "unexpected"})
+                } else if query.contains("post_id=64") {
+                    Value::Null
+                } else {
+                    json!({"comments": [{"foo": 1}]})
+                };
+                Json(body).into_response()
+            }) as RawRoute,
+        ));
+        routes
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post63_id = seed_remote_lemmy_post(&env.state.db, &base, 63).await;
+    let account_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(format!("{base}/actor"))
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let mut post_ids = vec![(63, post63_id)];
+    for post_id in [64, 65] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO statuses (account_id, content, content_html, visibility, \
+                 local, uri, url, created_at, remote_counts_fetched_at, remote_counts_stale) \
+             VALUES ($1,'remote post','<p>remote post</p>','public',false,$2,$2,now(),now(),true) \
+             RETURNING id",
+        )
+        .bind(account_id)
+        .bind(format!("{base}/post/{post_id}"))
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        post_ids.push((post_id, id));
+    }
+    let token = register(&env.app, "lemmydrift", "lemmydrift@test.local").await;
+
+    for (post_id, status_id) in post_ids {
+        let (status, _, body) = request(
+            &env.app,
+            "GET",
+            &format!("/api/v1/statuses/{status_id}/context"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let comment_uri = format!("{base}/comment/{post_id}1");
+        let content: Option<String> =
+            sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri=$1 AND NOT tombstone")
+                .bind(&comment_uri)
+                .fetch_optional(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            content.as_deref(),
+            Some(format!("<p>AP fallback {post_id}1</p>").as_str()),
+            "{comment_uri}"
+        );
+    }
+}
+
+/// An orphan whose parent never materializes is not rewritten on every
+/// walk: the REST payload would bump its `updated_at` without ever
+/// repairing the parent link. Its resolvable sibling still hydrates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_unresolved_orphan_is_not_rewritten() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let base = serve_docs(|base| {
+        let community = format!("{base}/c/rust");
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/76",
+                json!({
+                    "id": format!("{base}/post/76"),
+                    "type": "Page",
+                    "name": "Orphan thread",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "audience": community,
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "cc": [community],
+                }),
+            ),
+            (
+                "/api/v3/comment/list",
+                json!({"comments": [
+                    lemmy_comment_view(
+                        761,
+                        format!("{base}/comment/761"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>REST 761</p>",
+                        "0.761",
+                    ),
+                    // Parent 760 is absent from the page and never local.
+                    lemmy_comment_view(
+                        762,
+                        format!("{base}/comment/762"),
+                        format!("{base}/actor"),
+                        community.clone(),
+                        "<p>REST 762</p>",
+                        "0.760.762",
+                    ),
+                ]}),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 76).await;
+    let account_id: i64 = sqlx::query_scalar("SELECT account_id FROM statuses WHERE id = $1")
+        .bind(post_status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO statuses (account_id, content, content_html, visibility, local, uri, url, \
+             created_at, updated_at) \
+         VALUES ($1,'original 762','<p>original 762</p>','public',false,$2,$2,now(), \
+             '2020-01-01T00:00:00Z')",
+    )
+    .bind(account_id)
+    .bind(format!("{base}/comment/762"))
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let token = register(&env.app, "orphanreader", "orphanreader@test.local").await;
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let sibling: Option<String> =
+        sqlx::query_scalar("SELECT content_html FROM statuses WHERE uri = $1 AND NOT tombstone")
+            .bind(format!("{base}/comment/761"))
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(sibling.as_deref(), Some("<p>REST 761</p>"));
+    let (orphan_content, untouched): (String, bool) = sqlx::query_as(
+        "SELECT content_html, updated_at = '2020-01-01T00:00:00Z'::timestamptz \
+         FROM statuses WHERE uri = $1 AND NOT tombstone",
+    )
+    .bind(format!("{base}/comment/762"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(orphan_content, "<p>original 762</p>");
+    assert!(untouched, "an unresolved orphan must not be rewritten");
+}
+
+/// List-row display counts are not rewritten on every walk: an
+/// unchanged row inside the counts grace window keeps its
+/// `remote_counts_fetched_at` (no read-path write churn), a snapshot
+/// past grace re-confirms and advances the timestamp, and changed
+/// totals always land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_display_counts_not_rewritten_when_unchanged() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+
+    let upvotes = Arc::new(std::sync::atomic::AtomicI64::new(5));
+    let base = {
+        let upvotes = upvotes.clone();
+        serve_raw(move |base| {
+            let community = format!("{base}/c/rust");
+            let actor = actor_doc(base, "actor");
+            let post = json!({
+                "id": format!("{base}/post/77"),
+                "type": "Page",
+                "name": "Count rewalk thread",
+                "attributedTo": format!("{base}/actor"),
+                "content": "<p>post body</p>",
+                "published": "2026-10-30T10:00:00Z",
+                "audience": community,
+                "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                "cc": [community],
+            });
+            let comment_view = lemmy_comment_view(
+                771,
+                format!("{base}/comment/771"),
+                format!("{base}/actor"),
+                community.clone(),
+                "<p>counted comment</p>",
+                "0.771",
+            );
+            let list_upvotes = upvotes.clone();
+            vec![
+                (
+                    "/actor",
+                    Arc::new(move |_| Json(actor.clone()).into_response()) as RawRoute,
+                ),
+                (
+                    "/post/77",
+                    Arc::new(move |_| Json(post.clone()).into_response()) as RawRoute,
+                ),
+                (
+                    "/api/v3/comment/list",
+                    Arc::new(move |_| {
+                        let mut view = comment_view.clone();
+                        view["counts"]["upvotes"] =
+                            json!(list_upvotes.load(std::sync::atomic::Ordering::SeqCst));
+                        Json(json!({"comments": [view]})).into_response()
+                    }) as RawRoute,
+                ),
+            ]
+        })
+        .await
+    };
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 77).await;
+    let token = register(&env.app, "countrewalker", "countrewalker@test.local").await;
+    let comment_uri = format!("{base}/comment/771");
+    async fn read_counts(
+        db: &PgPool,
+        uri: &str,
+    ) -> (
+        Option<i32>,
+        Option<i32>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        sqlx::query_as(
+            "SELECT remote_likes_count, remote_downvotes_count, remote_counts_fetched_at \
+             FROM statuses WHERE uri = $1",
+        )
+        .bind(uri)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = read_counts(&env.state.db, &comment_uri).await;
+    assert_eq!(first.0, Some(5));
+    assert_eq!(first.1, Some(0));
+    let t1 = first.2.expect("the first walk writes the snapshot time");
+
+    // Unchanged payload, still inside the counts grace window: the
+    // re-walk must not touch the row at all.
+    sqlx::query("UPDATE status_expansions SET subtree_done_at = now() - interval '1 hour'")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = read_counts(&env.state.db, &comment_uri).await;
+    assert_eq!(
+        second.2,
+        Some(t1),
+        "an unchanged row inside the grace window must not be rewritten"
+    );
+
+    // A snapshot past grace re-confirms: totals unchanged but the
+    // fetch time advances.
+    sqlx::query(
+        "UPDATE statuses SET remote_counts_fetched_at = now() - interval '2 hours' \
+         WHERE uri = $1",
+    )
+    .bind(&comment_uri)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE status_expansions SET subtree_done_at = now() - interval '1 hour'")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let third = read_counts(&env.state.db, &comment_uri).await;
+    assert_eq!(third.0, Some(5));
+    assert!(
+        third.2 > Some(t1),
+        "a past-grace snapshot re-confirms and refreshes the fetch time"
+    );
+
+    // Changed totals always land, even inside the grace window.
+    upvotes.store(9, std::sync::atomic::Ordering::SeqCst);
+    sqlx::query("UPDATE status_expansions SET subtree_done_at = now() - interval '1 hour'")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{post_status_id}/context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fourth = read_counts(&env.state.db, &comment_uri).await;
+    assert_eq!(fourth.0, Some(9));
+    assert!(fourth.2 > Some(t1));
+}
+
+/// Like [`serve_docs`], but every unknown path answers 404 and `/api/`
+/// hits are counted — the capability probes the negative-cache test observes.
+async fn serve_docs_counting_api(
+    build: impl FnOnce(&str) -> Vec<(&'static str, Value)>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = Router::new();
+    for (path, doc) in build(&base) {
+        app = app.route(path, get(move || async move { Json(doc) }));
+    }
+    let api = counter.clone();
+    app = app.fallback(move |uri: axum::http::Uri| {
+        let api = api.clone();
+        async move {
+            if uri.path().starts_with("/api/") {
+                api.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            StatusCode::NOT_FOUND
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, counter)
+}
+
+/// A double-404 capability negative is remembered per object: once both
+/// API versions have answered 404 for the post's comment list and vote
+/// counts, a later walk makes no further REST probes and still falls
+/// back to AP replies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_rest_double_404_is_cached_across_walks() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let (base, api_hits) = serve_docs_counting_api(|base| {
+        vec![
+            ("/actor", actor_doc(base, "actor")),
+            (
+                "/post/12",
+                json!({
+                    "id": format!("{base}/post/12"),
+                    "type": "Page",
+                    "name": "Negative cache post",
+                    "attributedTo": format!("{base}/actor"),
+                    "content": "<p>post body</p>",
+                    "published": "2026-10-30T10:00:00Z",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let host = base.trim_start_matches("http://");
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            &format!("nodeinfo:software:{host}"),
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let post_status_id = seed_remote_lemmy_post(&env.state.db, &base, 12).await;
+    let token = register(&env.app, "negcache", "negcache@test.local").await;
+    let path = format!("/api/v1/statuses/{post_status_id}/context");
+
+    let (status, _, body) = request(&env.app, "GET", &path, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = api_hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        first, 4,
+        "first walk probes v3+v4 for the list and the counts"
+    );
+
+    sqlx::query("UPDATE status_expansions SET subtree_done_at = now() - interval '1 hour'")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = request(&env.app, "GET", &path, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        api_hits.load(std::sync::atomic::Ordering::SeqCst),
+        first,
+        "a cached double-404 must not re-probe the REST API"
+    );
 }

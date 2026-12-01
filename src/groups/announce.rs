@@ -305,7 +305,8 @@ pub(crate) async fn insert_boost(
 
 async fn mark_counts_stale(core: &ApCore, uri: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE statuses SET remote_counts_stale=true WHERE uri=$1 AND NOT local AND NOT tombstone",
+        "UPDATE statuses SET remote_counts_stale=true, remote_counts_stale_at=now() \
+         WHERE uri=$1 AND NOT local AND NOT tombstone",
     )
     .bind(uri)
     .execute(&core.db)

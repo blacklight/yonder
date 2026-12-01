@@ -1164,6 +1164,86 @@ async fn thread_subscription_accepts_any_status_and_preserves_omitted_flags() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_entity_renders_thread_root_and_subscription_state() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "entitythreadauthor").await;
+    let subscriber = register(&env.app, "entitythreadsub").await;
+    let root = post(
+        &env.app,
+        &author,
+        json!({"status": "entity thread root", "visibility": "public"}),
+    )
+    .await;
+    let standalone = post(
+        &env.app,
+        &author,
+        json!({"status": "entity standalone", "visibility": "public"}),
+    )
+    .await;
+    let reply = post(
+        &env.app,
+        &author,
+        json!({"status": "entity thread reply", "in_reply_to_id": root}),
+    )
+    .await;
+
+    let subscribe_path = format!("/api/v1/yonder/statuses/{reply}/thread_subscription");
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &subscribe_path,
+        Some(&subscriber),
+        Some(json!({"in_timeline": false, "notify": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for id in [root, reply] {
+        let (status, entity) = request(
+            &env.app,
+            "GET",
+            &format!("/api/v1/statuses/{id}"),
+            Some(&subscriber),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{entity}");
+        assert_eq!(entity["yonder"]["thread"]["root_id"], root.to_string());
+        assert_eq!(entity["yonder"]["thread"]["following"], true);
+        assert_eq!(entity["yonder"]["thread"]["notifying"], false);
+    }
+
+    let (status, entity) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{root}"),
+        Some(&author),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entity}");
+    assert_eq!(entity["yonder"]["thread"]["root_id"], root.to_string());
+    assert_eq!(entity["yonder"]["thread"]["following"], false);
+    assert_eq!(entity["yonder"]["thread"]["notifying"], false);
+
+    let (status, entity) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{standalone}"),
+        Some(&subscriber),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entity}");
+    assert!(entity["yonder"]["group"].is_null(), "{entity}");
+    assert!(entity["yonder"]["thread"].is_null(), "{entity}");
+    assert!(entity["yonder"].get("votes").is_none(), "{entity}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rekey_collision_merges_flags_with_existing_canonical_row() {
     let _permit = harness::acquire().await;
     let Some(env) = test_env(Config::default()).await else {

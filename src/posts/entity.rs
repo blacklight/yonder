@@ -164,6 +164,32 @@ pub fn media_entity(config: &crate::config::Config, base_url: &str, row: &MediaR
     })
 }
 
+/// The small group reference embedded in a status entity. This is a
+/// navigation aid, not the full Account entity returned by the groups
+/// API.
+#[derive(Debug, Clone)]
+struct GroupRef {
+    id: i64,
+    acct: String,
+    display_name: String,
+    url: String,
+    is_local: bool,
+}
+
+impl GroupRef {
+    fn entity(&self) -> Value {
+        json!({
+            "id": self.id.to_string(),
+            "acct": self.acct,
+            "display_name": self.display_name,
+            // Remote rows carry remote-controlled profile URLs; apply
+            // the same stored-XSS guard as the full Account entity.
+            "url": crate::urls::safe_url_json(&self.url),
+            "is_local": self.is_local,
+        })
+    }
+}
+
 /// Everything [`StatusBatch::render`] needs, fetched once per page in
 /// a few `try_join!` waves instead of ~8 sequential queries per row —
 /// on a high-RTT database link the per-row lookups dominate request
@@ -202,6 +228,12 @@ struct StatusBatch {
     pinned: HashSet<(i64, i64)>,
     /// status id → `(favourited, bookmarked, reblogged)` for the viewer.
     flags: HashMap<i64, (bool, bool, bool)>,
+    /// Group reference per status (`yonder.group`). This includes
+    /// author-claimed `audience` rows; vote eligibility below is
+    /// restricted separately to verified rows.
+    groups: HashMap<i64, GroupRef>,
+    /// Thread root/subscription state per status (`yonder.thread`).
+    threads: HashMap<i64, crate::groups::threads::EntityThreadState>,
     /// Threadiverse vote block per eligible status (`yonder.votes`).
     votes: HashMap<i64, Value>,
     /// status ids inside a conversation the viewer muted.
@@ -378,122 +410,6 @@ impl StatusBatch {
                 (s.id, s)
             })
             .collect();
-        let downvoted: HashSet<i64> = match viewer {
-            Some(v) => sqlx::query_scalar::<_, i64>(
-                "SELECT status_id FROM downvotes WHERE account_id=$1 AND status_id=ANY($2)",
-            )
-            .bind(v)
-            .bind(&all_ids)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect(),
-            None => HashSet::new(),
-        };
-        // One deterministic group association per status. The raw actor
-        // document supplies Lemmy's policy extension when the cache has
-        // not been populated yet; rendering never writes that cache.
-        let group_rows = sqlx::query(
-            "SELECT sg.status_id, sg.group_id, a.domain, a.actor_data, \
-                     g.downvote_policy AS local_policy, \
-                     rgs.downvote_policy AS cached_policy \
-              FROM status_groups sg \
-              JOIN accounts a ON a.id=sg.group_id \
-              LEFT JOIN groups g ON g.account_id=a.id \
-              LEFT JOIN remote_group_settings rgs ON rgs.account_id=a.id \
-              WHERE sg.status_id=ANY($1) \
-                AND sg.source IN ('local', 'announce') \
-              ORDER BY sg.status_id, sg.group_id",
-        )
-        .bind(&all_ids)
-        .fetch_all(db)
-        .await?;
-        let mut group_ids: Vec<i64> = group_rows
-            .iter()
-            .map(|r| r.get::<i64, _>("group_id"))
-            .collect();
-        group_ids.sort_unstable();
-        group_ids.dedup();
-        let subscribed_groups: HashSet<i64> = match (viewer, group_ids.is_empty()) {
-            (Some(v), false) => sqlx::query_scalar::<_, i64>(
-                "SELECT target_account_id FROM follows \
-                 WHERE account_id=$1 AND target_account_id=ANY($2)",
-            )
-            .bind(v)
-            .bind(&group_ids)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect(),
-            _ => HashSet::new(),
-        };
-        let favourited: HashSet<i64> = faved.iter().copied().collect();
-        let mut votes = HashMap::new();
-        let mut seen_vote_statuses = HashSet::new();
-        let status_lookup = |id: i64| -> Option<&StatusRow> {
-            rows.iter()
-                .find(|s| s.id == id)
-                .or_else(|| originals.get(&id))
-        };
-        for row in &group_rows {
-            let status_id: i64 = row.get("status_id");
-            if !seen_vote_statuses.insert(status_id) {
-                continue;
-            }
-            let Some(status) = status_lookup(status_id) else {
-                continue;
-            };
-            let group_id: i64 = row.get("group_id");
-            let local = row.get::<Option<String>, _>("domain").is_none();
-            let comment = status.in_reply_to_id.is_some();
-            let policy = if local {
-                row.get::<Option<String>, _>("local_policy")
-                    .as_deref()
-                    .and_then(crate::interactions::vote::normalize_policy)
-                    .unwrap_or("all")
-                    .to_string()
-            } else {
-                crate::interactions::vote::remote_downvote_policy(
-                    &row.get::<Value, _>("actor_data"),
-                    comment,
-                    row.get::<Option<String>, _>("cached_policy").as_deref(),
-                )
-            };
-            if !crate::interactions::vote::downvote_allowed(
-                &policy,
-                local,
-                subscribed_groups.contains(&group_id),
-            ) {
-                continue;
-            }
-            let remote_up = status
-                .remote_counts_fetched_at
-                .and(status.remote_likes_count)
-                .unwrap_or(0);
-            let remote_down = status
-                .remote_counts_fetched_at
-                .and(status.remote_downvotes_count)
-                .unwrap_or(0);
-            let up = i64::from(status.favourites_count.max(remote_up));
-            let down = i64::from(status.downvotes_count.max(remote_down));
-            let my_vote = if downvoted.contains(&status_id) {
-                -1
-            } else if favourited.contains(&status_id) {
-                1
-            } else {
-                0
-            };
-            votes.insert(
-                status_id,
-                json!({
-                    "up": up,
-                    "down": down,
-                    "score": up - down,
-                    "my_vote": my_vote,
-                }),
-            );
-        }
-
         // A boost's inner status may itself carry a quote — its target
         // renders inside the reblog card (the one place a second-hop
         // original is reachable), so those rows and their per-status
@@ -669,6 +585,163 @@ impl StatusBatch {
             boosted.extend(g_boosted);
             all_ids.extend(grand_ids);
         }
+        all_ids.sort_unstable();
+        all_ids.dedup();
+
+        let downvoted: HashSet<i64> = match viewer {
+            Some(v) => sqlx::query_scalar::<_, i64>(
+                "SELECT status_id FROM downvotes WHERE account_id=$1 AND status_id=ANY($2)",
+            )
+            .bind(v)
+            .bind(&all_ids)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+            None => HashSet::new(),
+        };
+        // One deterministic group association per status. The raw actor
+        // document supplies Lemmy's policy extension when the cache has
+        // not been populated yet; rendering never writes that cache.
+        let group_rows = sqlx::query(
+            "SELECT sg.status_id, sg.group_id, sg.source, a.username, a.domain, a.actor_id, a.url, \
+                     a.display_name, a.actor_data, \
+                     g.downvote_policy AS local_policy, \
+                     rgs.downvote_policy AS cached_policy \
+              FROM status_groups sg \
+              JOIN accounts a ON a.id=sg.group_id \
+              LEFT JOIN groups g ON g.account_id=a.id \
+              LEFT JOIN remote_group_settings rgs ON rgs.account_id=a.id \
+              WHERE sg.status_id=ANY($1) \
+                AND a.actor_type='Group' AND a.deleted_at IS NULL AND a.suspended_at IS NULL \
+              ORDER BY sg.status_id, sg.group_id",
+        )
+        .bind(&all_ids)
+        .fetch_all(db)
+        .await?;
+        let mut group_ids: Vec<i64> = group_rows
+            .iter()
+            .map(|r| r.get::<i64, _>("group_id"))
+            .collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let subscribed_groups: HashSet<i64> = match (viewer, group_ids.is_empty()) {
+            (Some(v), false) => sqlx::query_scalar::<_, i64>(
+                "SELECT target_account_id FROM follows \
+                 WHERE account_id=$1 AND target_account_id=ANY($2)",
+            )
+            .bind(v)
+            .bind(&group_ids)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+            _ => HashSet::new(),
+        };
+        let favourited: HashSet<i64> = faved.iter().copied().collect();
+        let mut groups = HashMap::new();
+        let mut votes = HashMap::new();
+        let mut seen_vote_statuses = HashSet::new();
+        let status_lookup = |id: i64| -> Option<&StatusRow> {
+            rows.iter()
+                .find(|s| s.id == id)
+                .or_else(|| originals.get(&id))
+        };
+        for row in &group_rows {
+            let status_id: i64 = row.get("status_id");
+            let username: String = row.get("username");
+            let domain: Option<String> = row.get("domain");
+            let actor_id: String = row.get("actor_id");
+            let is_local = domain.is_none();
+            groups.insert(
+                status_id,
+                GroupRef {
+                    id: row.get("group_id"),
+                    acct: domain
+                        .as_ref()
+                        .map(|domain| format!("{username}@{domain}"))
+                        .unwrap_or_else(|| username.clone()),
+                    display_name: row
+                        .get::<Option<String>, _>("display_name")
+                        .unwrap_or_else(|| username.clone()),
+                    url: row.get::<Option<String>, _>("url").unwrap_or(actor_id),
+                    is_local,
+                },
+            );
+            if !matches!(
+                row.get::<String, _>("source").as_str(),
+                "local" | "announce"
+            ) {
+                continue;
+            }
+            if !seen_vote_statuses.insert(status_id) {
+                continue;
+            }
+            let Some(status) = status_lookup(status_id) else {
+                continue;
+            };
+            let group_id: i64 = row.get("group_id");
+            let local = is_local;
+            let comment = status.in_reply_to_id.is_some();
+            let policy = if local {
+                row.get::<Option<String>, _>("local_policy")
+                    .as_deref()
+                    .and_then(crate::interactions::vote::normalize_policy)
+                    .unwrap_or("all")
+                    .to_string()
+            } else {
+                crate::interactions::vote::remote_downvote_policy(
+                    &row.get::<Value, _>("actor_data"),
+                    comment,
+                    row.get::<Option<String>, _>("cached_policy").as_deref(),
+                )
+            };
+            if !crate::interactions::vote::downvote_allowed(
+                &policy,
+                local,
+                subscribed_groups.contains(&group_id),
+            ) {
+                continue;
+            }
+            let remote_up = status
+                .remote_counts_fetched_at
+                .and(status.remote_likes_count)
+                .unwrap_or(0);
+            let remote_down = status
+                .remote_counts_fetched_at
+                .and(status.remote_downvotes_count)
+                .unwrap_or(0);
+            let up = i64::from(status.favourites_count.max(remote_up));
+            let down = i64::from(status.downvotes_count.max(remote_down));
+            let my_vote = if downvoted.contains(&status_id) {
+                -1
+            } else if favourited.contains(&status_id) {
+                1
+            } else {
+                0
+            };
+            votes.insert(
+                status_id,
+                json!({
+                    "up": up,
+                    "down": down,
+                    "score": up - down,
+                    "my_vote": my_vote,
+                }),
+            );
+        }
+
+        // Thread roots are resolved once for the whole render set. The
+        // helper then uses the same walk's ancestor keys for the single
+        // subscription lookup, so orphan subscription keys keep working
+        // without a per-status chain query.
+        let threads = crate::groups::threads::entity_states_for(
+            db,
+            viewer,
+            &all_ids,
+            ctx.config.remote_context.path_max,
+        )
+        .await?;
 
         // ── Wave 2: inputs that depend on the originals ──
         let mut author_ids: Vec<i64> = rows
@@ -1250,6 +1323,8 @@ impl StatusBatch {
             reactions,
             pinned,
             flags,
+            groups,
+            threads,
             votes,
             muted,
             events,
@@ -1491,6 +1566,28 @@ impl StatusBatch {
                 "source_quotes_count": status.remote_quotes_count.unwrap_or(0),
             })
         });
+        let group_block = self
+            .groups
+            .get(&status.id)
+            .map(GroupRef::entity)
+            .unwrap_or(Value::Null);
+        let threadlike = status.in_reply_to_id.is_some()
+            || status.replies_count > 0
+            || self.groups.contains_key(&status.id);
+        let thread_block = if threadlike {
+            self.threads
+                .get(&status.id)
+                .map(|state| {
+                    json!({
+                        "root_id": state.root_status_id.to_string(),
+                        "following": state.following,
+                        "notifying": state.notifying,
+                    })
+                })
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
         let mut entity = json!({
             "id": status.id.to_string(),
             "uri": crate::urls::safe_opt_url_json(status.uri.as_deref()),
@@ -1572,6 +1669,12 @@ impl StatusBatch {
                 "imported": imported_block,
             },
         });
+        // These two keys stay outside the large literal: adding them
+        // inline pushes serde_json's macro recursion over the default
+        // expansion limit. They are always present, `null` when the
+        // status is not group/thread content.
+        entity["yonder"]["group"] = group_block;
+        entity["yonder"]["thread"] = thread_block;
         if let Some(votes) = self.votes.get(&status.id) {
             entity["yonder"]["votes"] = votes.clone();
         }

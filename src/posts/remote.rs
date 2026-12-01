@@ -817,6 +817,7 @@ async fn upsert(
     let account_id = ensure_account(core, &author).await?;
     let visibility = infer_visibility(activity, object, &author, group_context.as_ref());
     let is_event_obj = object_type == "Event";
+    let article_meta = matches!(object_type, "Article" | "Page");
     // Parsed once here — pure — and reused for media resolution and
     // the post-upsert `events` sync inside the transaction.
     let parsed_event =
@@ -970,8 +971,8 @@ async fn upsert(
     // when/where/description preamble (Yonder emits it for
     // Mastodon-style clients, Gancio repeats the description there),
     // which the event card already renders structured.
-    let spoiler =
-        (!converted && !is_event_obj && !summary_text.is_empty()).then_some(summary_text.clone());
+    let spoiler = (!converted && !article_meta && !is_event_obj && !summary_text.is_empty())
+        .then_some(summary_text.clone());
     let sensitive = object
         .get("sensitive")
         .and_then(|v| v.as_bool())
@@ -1049,7 +1050,6 @@ async fn upsert(
     // text, already bounded by the column CHECKs. Events share the
     // `title` column (the event name); `summary` keeps the remote AS2
     // summary for search but is never rendered.
-    let article_meta = matches!(object_type, "Article" | "Page");
     let has_meta = article_meta || is_event_obj;
     let title_col = if is_event_obj {
         // The parser already resolved `name`/`nameMap` (event

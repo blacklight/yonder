@@ -95,6 +95,90 @@ pub async fn root_of(db: &PgPool, status_id: i64, cap: u32) -> Result<Option<i64
     .map_err(Into::into)
 }
 
+/// The thread state rendered in a status entity. `following` means a
+/// subscription exists, matching the thread-subscription endpoint;
+/// `notifying` is its notification flag. Both are false for an
+/// anonymous or unsubscribed viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityThreadState {
+    pub root_status_id: i64,
+    pub following: bool,
+    pub notifying: bool,
+}
+
+/// Resolve entity thread state for a batch of statuses in two queries:
+/// one recursive ancestor walk over `ids`, then one subscription lookup
+/// over every materialized ancestor key. The recursive walk is capped
+/// like [`chain_of`]; subscriptions still keyed to an orphan ancestor
+/// merge into the state with boolean OR until the asynchronous re-key
+/// pass catches up.
+pub async fn entity_states_for(
+    db: &PgPool,
+    viewer: Option<i64>,
+    ids: &[i64],
+    cap: u32,
+) -> Result<HashMap<i64, EntityThreadState>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let chain_rows = sqlx::query_as::<_, (i64, Vec<i64>)>(
+        "WITH RECURSIVE walk(orig, cur, parent, depth) AS ( \
+             SELECT id, id, in_reply_to_id, 0 FROM statuses WHERE id = ANY($1) \
+             UNION ALL \
+             SELECT w.orig, s.id, s.in_reply_to_id, w.depth + 1 \
+             FROM walk w JOIN statuses s ON s.id = w.parent \
+             WHERE w.depth < $2 \
+         ) \
+         SELECT orig, array_agg(cur ORDER BY depth ASC) AS chain \
+         FROM walk GROUP BY orig",
+    )
+    .bind(ids)
+    .bind(cap.max(1) as i64)
+    .fetch_all(db)
+    .await?;
+    let chains: HashMap<i64, Vec<i64>> = chain_rows.into_iter().collect();
+    let mut subscription_keys: Vec<i64> = chains.values().flatten().copied().collect();
+    subscription_keys.sort_unstable();
+    subscription_keys.dedup();
+    let subscription_rows: Vec<(i64, bool)> = match (viewer, subscription_keys.is_empty()) {
+        (Some(viewer), false) => {
+            sqlx::query_as(
+                "SELECT root_status_id, notify FROM thread_subscriptions \
+             WHERE account_id = $1 AND root_status_id = ANY($2)",
+            )
+            .bind(viewer)
+            .bind(&subscription_keys)
+            .fetch_all(db)
+            .await?
+        }
+        _ => Vec::new(),
+    };
+    let subscriptions: HashMap<i64, bool> = subscription_rows.into_iter().collect();
+    let mut out = HashMap::with_capacity(chains.len());
+    for (status_id, chain) in chains {
+        let Some(&root_status_id) = chain.last() else {
+            continue;
+        };
+        let mut following = false;
+        let mut notifying = false;
+        for key in &chain {
+            if let Some(notify) = subscriptions.get(key) {
+                following = true;
+                notifying |= *notify;
+            }
+        }
+        out.insert(
+            status_id,
+            EntityThreadState {
+                root_status_id,
+                following,
+                notifying,
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// The subscription state keyed exactly to `root_status_id`.
 pub async fn state(
     db: &PgPool,

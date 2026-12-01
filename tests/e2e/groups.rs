@@ -2397,6 +2397,16 @@ async fn local_group_post_serializes_page_and_announces() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(body["yonder"]["group"]["id"], group_id.to_string());
+    assert_eq!(body["yonder"]["group"]["acct"], "rust");
+    assert_eq!(body["yonder"]["group"]["display_name"], "Test Group");
+    assert_eq!(body["yonder"]["group"]["url"], group["url"]);
+    assert_eq!(body["yonder"]["group"]["is_local"], true);
+    assert_eq!(body["yonder"]["thread"]["root_id"], status_id.to_string());
+    assert_eq!(body["yonder"]["thread"]["following"], false);
+    assert_eq!(body["yonder"]["thread"]["notifying"], false);
+    assert_eq!(body["yonder"]["article"]["title"], "First line");
+    assert!(body["yonder"]["article"]["summary"].is_null());
     let (object_type, title, uri): (Option<String>, Option<String>, Option<String>) =
         sqlx::query_as("SELECT object_type, title, uri FROM statuses WHERE id=$1")
             .bind(status_id)
@@ -2425,6 +2435,26 @@ async fn local_group_post_serializes_page_and_announces() {
     .await
     .unwrap();
     assert!(boost_id.is_some(), "the local group boost row is missing");
+    let boost_id = boost_id.unwrap();
+    let (boost_status, boost_entity) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{boost_id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(boost_status, StatusCode::OK, "{boost_entity}");
+    assert_eq!(
+        boost_entity["yonder"]["group"]["id"],
+        group_id.to_string(),
+        "the group-owned boost row lost its group reference"
+    );
+    assert_eq!(
+        boost_entity["reblog"]["yonder"]["group"]["id"],
+        group_id.to_string(),
+        "the boosted group post lost its group reference"
+    );
     let announce_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
          WHERE a.type='Announce' AND g.id=$1",
@@ -3002,6 +3032,7 @@ async fn group_announce_materializes_content_and_reannounce_survives_replay() {
         "id": object_uri,
         "type": "Page",
         "name": "Real title",
+        "summary": "<p>A teaser that belongs only to the article block</p>",
         "content": "<p>Real group post</p>",
         "attributedTo": author,
         "audience": group_actor,
@@ -3042,6 +3073,40 @@ async fn group_announce_materializes_content_and_reannounce_survives_replay() {
     };
     assert!(!local);
     assert!(html.contains("Real group post"), "{html}");
+    assert!(
+        !html.contains("<strong>Real title</strong>") && !html.contains("A teaser"),
+        "a group Page still received the converted-article folded prefix: {html}"
+    );
+    let (spoiler, summary): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT spoiler_text, summary FROM statuses WHERE id=$1")
+            .bind(target_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(spoiler, None, "the article summary was duplicated as a CW");
+    assert_eq!(
+        summary.as_deref(),
+        Some("A teaser that belongs only to the article block")
+    );
+    let viewer = register(&env.app, "groupentityviewer").await;
+    let (entity_status, entity) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{target_id}"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(entity_status, StatusCode::OK, "{entity}");
+    assert_eq!(entity["yonder"]["article"]["title"], "Real title");
+    assert_eq!(
+        entity["yonder"]["article"]["summary"],
+        "A teaser that belongs only to the article block"
+    );
+    assert_eq!(entity["spoiler_text"], "");
+    assert_eq!(entity["yonder"]["group"]["acct"], "rust@lemmy.example");
+    assert_eq!(entity["yonder"]["group"]["is_local"], false);
+    assert_eq!(entity["yonder"]["thread"]["root_id"], target_id.to_string());
     let (source, followers_addressed): (String, bool) = sqlx::query_as(
         "SELECT source, followers_addressed FROM status_groups WHERE status_id=$1 AND group_id=$2",
     )
@@ -3075,6 +3140,23 @@ async fn group_announce_materializes_content_and_reannounce_survives_replay() {
             .await
             .unwrap();
     assert_eq!(boost_source, "announce");
+    let (boost_status, boost_entity) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{first_boost_id}"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(boost_status, StatusCode::OK, "{boost_entity}");
+    assert_eq!(
+        boost_entity["yonder"]["group"]["acct"], "rust@lemmy.example",
+        "the remote group-owned boost row lost its group reference"
+    );
+    assert_eq!(
+        boost_entity["reblog"]["yonder"]["group"]["acct"],
+        "rust@lemmy.example"
+    );
 
     // Undo tombstones the boost. Replaying that same Announce id must
     // not resurrect it; a genuinely new Announce id may.
@@ -6416,5 +6498,52 @@ async fn group_fanout_crosses_batch_boundaries() {
             .await
             .unwrap();
         assert!(score.is_some(), "follower {follower} missed fan-out");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inactive_group_drops_entity_group_and_thread_chip() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "inactivechipowner").await;
+    let group = create_group(&env.app, &owner, "inactivechip", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "chip on a group post", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id = body["id"].as_str().unwrap().to_string();
+    let path = format!("/api/v1/statuses/{status_id}");
+
+    let (code, entity) = request(&env.app, "GET", &path, Some(&owner), None).await;
+    assert_eq!(code, StatusCode::OK, "{entity}");
+    assert_eq!(entity["yonder"]["group"]["id"], group_id.to_string());
+
+    for (column, label) in [("suspended_at", "suspended"), ("deleted_at", "deleted")] {
+        sqlx::query(&format!("UPDATE accounts SET {column}=now() WHERE id=$1"))
+            .bind(group_id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        let (code, entity) = request(&env.app, "GET", &path, Some(&owner), None).await;
+        assert_eq!(code, StatusCode::OK, "{entity}");
+        assert!(
+            entity["yonder"]["group"].is_null(),
+            "a {label} group still renders its chip: {entity}"
+        );
+        assert!(
+            entity["yonder"]["thread"].is_null(),
+            "a {label} group still renders thread state: {entity}"
+        );
+        sqlx::query(&format!("UPDATE accounts SET {column}=NULL WHERE id=$1"))
+            .bind(group_id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
     }
 }

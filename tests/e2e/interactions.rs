@@ -2982,6 +2982,8 @@ async fn unverified_audience_group_claim_does_not_enable_votes_or_delivery() {
     .await;
     assert_eq!(code, StatusCode::OK);
     assert!(body["yonder"].get("votes").is_none(), "{body}");
+    assert_eq!(body["yonder"]["group"]["acct"], "claimed@lemmy.example");
+    assert_eq!(body["yonder"]["group"]["is_local"], false);
 
     // Ordinary favourites still work on the remote object, but the
     // unverified claim neither addresses the activity to the group nor
@@ -3293,6 +3295,7 @@ async fn remote_vote_switch_selectively_federates_undo() {
         body["yonder"]["votes"],
         json!({"up":6,"down":2,"score":4,"my_vote":1})
     );
+    assert_eq!(body["yonder"]["votes"]["up"], body["favourites_count"]);
     let like_uri: String = sqlx::query_scalar(
         "SELECT activity_uri FROM favourites WHERE account_id=$1 AND status_id=$2",
     )

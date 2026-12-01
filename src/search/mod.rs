@@ -15,6 +15,7 @@ pub mod hashtags;
 pub mod index;
 pub mod jobs;
 pub mod params;
+pub mod permalink;
 pub mod resolve;
 pub mod statuses;
 
@@ -121,7 +122,7 @@ pub async fn search(
                 // wins and no WebFinger is issued for known actors.
                 if out.account_ids.is_empty() && can_resolve && first_page {
                     if let Some(id) = resolve::lookup_fqn(state, username, domain).await? {
-                        if accounts::visible(&state.db, viewer, id).await? {
+                        if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
                             out.account_ids.push(id);
                         }
                     }
@@ -138,7 +139,7 @@ pub async fn search(
             };
             match hit {
                 Some(ResolvedHit::Account(id)) if wants(SearchType::Accounts) => {
-                    if accounts::visible(&state.db, viewer, id).await? {
+                    if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
                         out.account_ids.push(id);
                     }
                 }

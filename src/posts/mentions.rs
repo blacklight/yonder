@@ -92,14 +92,18 @@ pub(crate) fn plausible_domain(domain: &str) -> bool {
     }
 }
 
-/// Scan `text` for `@user` / `@user@domain` mention tokens. Boundary
-/// rules match pubby's (`mention_start_ok`), so `a@b.com` (email) does
-/// not match.
+/// Scan `text` for `@user` / `@user@domain` mention tokens and the
+/// Threadiverse `!group@domain` community form. Boundary rules match
+/// pubby's (`mention_start_ok`), so `a@b.com` (email) does not match.
+/// A `!` token is only a mention with a plausible domain attached —
+/// bare `!name` stays plain text (it is common punctuation), and the
+/// token keeps the `!` so the render pass linkifies it as typed.
 pub fn extract(text: &str) -> Vec<MentionToken> {
     let mut out: Vec<MentionToken> = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = text[pos..].find('@') {
+    while let Some(rel) = text[pos..].find(['@', '!']) {
         let at = pos + rel;
+        let bang = text[at..].starts_with('!');
         if !boundary_ok(text, at) {
             pos = at + 1;
             continue;
@@ -133,6 +137,12 @@ pub fn extract(text: &str) -> Vec<MentionToken> {
                 domain = Some(d.to_string());
                 end = d_end;
             }
+        }
+        // The community sigil is strictly remote-shaped: `!name`
+        // without a domain is ordinary punctuation, not a mention.
+        if bang && domain.is_none() {
+            pos = end.max(at + 1);
+            continue;
         }
         let token = &text[at..end];
         if !out.iter().any(|t: &MentionToken| t.token == token) {
@@ -421,5 +431,37 @@ mod tests {
     #[test]
     fn dedupes_tokens() {
         assert_eq!(tokens("@alice @alice @alice"), vec!["@alice"]);
+    }
+
+    #[test]
+    fn bang_community_tokens() {
+        let found = extract("posting to !selfhost@lemmy.ml today");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].token, "!selfhost@lemmy.ml");
+        assert_eq!(found[0].username, "selfhost");
+        assert_eq!(found[0].domain.as_deref(), Some("lemmy.ml"));
+    }
+
+    #[test]
+    fn bang_requires_domain() {
+        // `!name` without a domain is ordinary punctuation.
+        assert_eq!(tokens("wow !amazing indeed"), Vec::<String>::new());
+        assert_eq!(tokens("wow! amazing"), Vec::<String>::new());
+        // An implausible domain does not rescue it either.
+        assert_eq!(tokens("!name@localhost"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bang_needs_boundary() {
+        assert_eq!(tokens("hello!name@lemmy.ml"), Vec::<String>::new());
+        assert_eq!(tokens("(!name@lemmy.ml)"), vec!["!name@lemmy.ml"]);
+    }
+
+    #[test]
+    fn bang_and_at_mentions_coexist() {
+        assert_eq!(
+            tokens("cc @alice and !selfhost@lemmy.ml"),
+            vec!["@alice", "!selfhost@lemmy.ml"]
+        );
     }
 }

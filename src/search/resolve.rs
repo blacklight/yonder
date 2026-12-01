@@ -5,10 +5,12 @@
 //! caller: `resolve=true` + authenticated + `search.remote_fetch` +
 //! federation up (the orchestrator computes `fetch_remote`).
 //!
-//! Failed lookups are negatively cached in Redis for [`NEG_TTL`] to
-//! stop repeat WebFinger/GET hammering.
+//! Completed failed lookups are negatively cached in Redis for
+//! [`NEG_TTL`] to stop repeat WebFinger/GET hammering. A URL lookup cut
+//! short by its shared wall-clock deadline is not cached as a negative:
+//! the incomplete chain may still resolve on a retry.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -22,13 +24,20 @@ use crate::Result;
 /// Negative-lookup cache TTL (10 minutes).
 const NEG_TTL: Duration = Duration::from_secs(600);
 
-/// Per-request timeout for the remote I/O an interactive lookup does
-/// inline (WebFinger, object GET). Far below
-/// `federation.request_timeout_seconds`: a healthy remote answers in
-/// well under a second, and anything slower is better served by the
-/// `RemoteActorResolve` background job + a client retry than by
-/// holding the page.
-const INTERACTIVE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+/// Wall-clock budget for the remote I/O an interactive lookup does
+/// inline. WebFinger is a single request under this cap; a URL lookup
+/// shares one deadline across the rewritten/original AP fetches, the
+/// HTML fallback and the alternate-object fetch, so the fallback chain
+/// cannot multiply the time an unresolvable URL holds the page. Far
+/// below `federation.request_timeout_seconds`: a healthy remote answers
+/// in well under a second, and anything slower is better served by the
+/// `RemoteActorResolve` background job + a client retry than by holding
+/// the page.
+const INTERACTIVE_LOOKUP_BUDGET: Duration = Duration::from_secs(4);
+
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
 
 /// AP actor types an object fetch can materialize.
 pub(crate) const ACTOR_TYPES: &[&str] =
@@ -107,7 +116,7 @@ pub(crate) async fn lookup_fqn(
     };
     // `resolve_actor_url` already filters pubby's fabricated
     // `https://{d}/@{u}` fallback, so `None` here is a genuine miss.
-    match lookup::resolve_actor_url(Some(ap), username, domain, INTERACTIVE_LOOKUP_TIMEOUT).await? {
+    match lookup::resolve_actor_url(Some(ap), username, domain, INTERACTIVE_LOOKUP_BUDGET).await? {
         Some(actor_url) => {
             // An open remote circuit means the domain can't be fetched
             // — don't mint a stub row for it.
@@ -224,39 +233,176 @@ pub(crate) async fn lookup_url(
         return Ok(None);
     }
 
-    let fetched =
-        match lookup::fetch_remote_object_detailed_bounded(ap, url, INTERACTIVE_LOOKUP_TIMEOUT)
-            .await?
-        {
-            lookup::RemoteFetch::Doc(fetched) => Some(fetched),
-            _ => None,
-        };
-    let hit = match fetched {
-        // Trust the URL the document was *served from* — domain-split
-        // servers redirect web permalinks to their AP domain, and the
-        // object's `id` matches the post-redirect origin.
-        Some(fetched) => {
-            // A redirect back to this instance resolves locally — a
-            // remote URL must never materialize our own objects as
-            // "remote" rows.
-            if let Ok(final_url) = url::Url::parse(&fetched.url) {
-                if is_local_host(state, &final_url) {
-                    lookup_local(state, &final_url).await?
+    // Fetch candidates in contract order: the rewritten AP URL first
+    // (Lemmy/PieFed comment permalinks serve no AP document), then
+    // the original. The first materializable document wins. The whole
+    // candidate chain shares one wall-clock deadline — four independent
+    // per-request timeouts would let a dead host hold an interactive
+    // search for several times the intended budget.
+    let deadline = Instant::now() + INTERACTIVE_LOOKUP_BUDGET;
+    let rewritten = crate::search::permalink::rewrite_activity_url(url);
+    let mut hit = None;
+    let mut chain_incomplete = false;
+    for candidate in rewritten.as_deref().into_iter().chain(std::iter::once(url)) {
+        let remaining = remaining_until(deadline);
+        if remaining.is_zero() {
+            chain_incomplete = true;
+            break;
+        }
+        if let Some(h) = fetch_and_materialize(state, ap, candidate, remaining).await? {
+            hit = Some(h);
+            break;
+        }
+    }
+    // HTML fallback, last: the page itself declares its AP object in
+    // `<link rel="alternate" type="application/activity+json">` (one
+    // gated GET). Covers permalink shapes no rewrite rule knows.
+    if hit.is_none() {
+        let remaining = remaining_until(deadline);
+        if remaining.is_zero() {
+            chain_incomplete = true;
+        } else {
+            let alternate = fetch_html_alternate(state, ap, url, remaining).await?;
+            if remaining_until(deadline).is_zero() {
+                // The HTML fetch is terminal when it yields no alternate.
+                // Ending exactly at the deadline means it may have been
+                // cut off rather than answered, so this is not a complete
+                // negative result.
+                chain_incomplete = true;
+            } else if let Some(alternate) = alternate {
+                let remaining = remaining_until(deadline);
+                if remaining.is_zero() {
+                    chain_incomplete = true;
                 } else {
-                    materialize_remote(&state.db, ap, &fetched.url, &fetched.doc).await?
+                    hit = fetch_and_materialize(state, ap, &alternate, remaining).await?;
+                    if hit.is_none() && remaining_until(deadline).is_zero() {
+                        chain_incomplete = true;
+                    }
                 }
-            } else {
-                None
             }
         }
-        None => None,
-    };
+    }
     // Fetch failures and fetched-but-unusable documents are both
     // misses; cache them so the same URL isn't re-fetched in the window.
-    if hit.is_none() {
+    // A miss is not definitive when the deadline cut the chain short:
+    // either later candidates were never tried, or a terminal fetch may
+    // itself have been truncated. Caching that outcome would suppress a
+    // retry that can succeed for the whole negative TTL.
+    if hit.is_none() && !chain_incomplete {
         remember_miss(state, &key).await?;
     }
     Ok(hit)
+}
+
+/// Signed-fetch `candidate` and materialize what comes back.
+/// Trust the URL the document was *served from* — domain-split
+/// servers redirect web permalinks to their AP domain, and the
+/// object's `id` matches the post-redirect origin. A redirect back to
+/// this instance resolves locally — a remote URL must never
+/// materialize our own objects as "remote" rows.
+async fn fetch_and_materialize(
+    state: &AppState,
+    ap: &crate::activitypub::ApContext,
+    candidate: &str,
+    timeout: Duration,
+) -> Result<Option<ResolvedHit>> {
+    let fetched = match lookup::fetch_remote_object_detailed_bounded(ap, candidate, timeout).await?
+    {
+        lookup::RemoteFetch::Doc(fetched) => fetched,
+        _ => return Ok(None),
+    };
+    let Ok(final_url) = url::Url::parse(&fetched.url) else {
+        return Ok(None);
+    };
+    if is_local_host(state, &final_url) {
+        lookup_local(state, &final_url).await
+    } else {
+        materialize_remote(&state.db, ap, &fetched.url, &fetched.doc).await
+    }
+}
+
+/// The longest prefix of `s` no longer than `max_bytes`, ending on a
+/// UTF-8 character boundary. `str::get(..max)` would return `None` —
+/// and therefore accidentally parse the whole string — when the byte
+/// cap splits a multi-byte character.
+fn truncate_char_boundary(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Fetch `url` as HTML and extract its declared
+/// `<link rel="alternate" type="application/activity+json">` target.
+/// The alternate is only accepted when it shares the fetched page's
+/// origin (an HTML page must not redirect resolution across hosts),
+/// does not point back at this instance, and its domain is not
+/// instance-suspended; the unsigned GET goes through the SSRF-guarded
+/// client, and pubby's body cap bounds the parse. Returns `None` on
+/// validation or transport failure — this is a best-effort fallback
+/// behind two AP fetches, never a hard error. Database failures while
+/// checking the domain block still propagate.
+async fn fetch_html_alternate(
+    state: &AppState,
+    ap: &crate::activitypub::ApContext,
+    url: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let http = crate::activitypub::delivery::http_client_core_with_timeout(&ap.core, timeout);
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("Accept".to_string(), "text/html".to_string());
+    headers.insert(
+        "User-Agent".to_string(),
+        ap.core.config.federation.user_agent.clone(),
+    );
+    let page_url = url.to_string();
+    // A transport failure is a miss, never a hard error — the fallback
+    // runs behind two AP fetches that already absorbed the same cost.
+    let response =
+        match crate::activitypub::actors::sync_call(move || http.get(&page_url, &headers)).await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::debug!(error = %e, url = %url, "HTML alternate fetch failed");
+                return Ok(None);
+            }
+        };
+    if !response.is_success() {
+        return Ok(None);
+    }
+    let body = response.text();
+    // pubby's body cap already bounds the download; parsing stops at
+    // the first megabyte, far beyond any `<head>`. The parse is CPU
+    // work, so it runs off the async runtime.
+    const MAX_HTML_PARSE: usize = 1024 * 1024;
+    let Some(alternate) = crate::activitypub::actors::sync_call(move || {
+        let doc = truncate_char_boundary(&body, MAX_HTML_PARSE);
+        crate::search::permalink::html_activity_alternate(doc)
+    })
+    .await
+    else {
+        return Ok(None);
+    };
+    // HTML hrefs may be relative; resolve them against the final page
+    // URL before applying the origin boundary.
+    let Ok(page_url) = url::Url::parse(&response.final_url) else {
+        return Ok(None);
+    };
+    let Ok(alt_url) = page_url.join(&alternate) else {
+        return Ok(None);
+    };
+    if !matches!(alt_url.scheme(), "http" | "https")
+        || !same_origin(alt_url.as_str(), &response.final_url)
+        || is_local_host(state, &alt_url)
+    {
+        return Ok(None);
+    }
+    let alternate = alt_url.to_string();
+    let domain = moderation::actor_domain(&alternate).unwrap_or_default();
+    if domain.is_empty() || domain_suspended(&state.db, &domain).await? {
+        return Ok(None);
+    }
+    Ok(Some(alternate))
 }
 
 /// Materialize a document fetched from `url`, but only when it is
@@ -492,6 +638,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn html_cap_ends_on_a_char_boundary() {
+        assert_eq!(truncate_char_boundary("abcdéf", 5), "abcd");
+        assert_eq!(truncate_char_boundary("abcdéf", 6), "abcdé");
+        assert_eq!(truncate_char_boundary("abc", 10), "abc");
+    }
 
     #[test]
     fn same_origin_compares_scheme_host_port() {

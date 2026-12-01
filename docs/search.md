@@ -12,7 +12,8 @@ the social-graph/discoverability filters applied everywhere.
 | `GET /api/v1/search` | optional | v1 shapes (hashtags as strings) |
 
 Parameters: `q` (required), `type` (`accounts` / `statuses` /
-`hashtags`), `resolve`, `following`, `account_id`, `offset`, `limit`
+`hashtags`; `groups` is a Yonder extension), `resolve`, `following`,
+`account_id`, `group` (Yonder extension), `offset`, `limit`
 (default 20, max 40), `exclude_unreviewed` (accepted, no-op).
 Pagination is **offset-based** — no `Link` headers.
 
@@ -30,7 +31,7 @@ Pagination is **offset-based** — no `Link` headers.
 | Shape | Kind | Behavior |
 |---|---|---|
 | `https://…` | URL | Local/known-row lookup, then remote fetch per `resolve` |
-| `@user@domain` / `user@domain` | FQN | Exact account match, then WebFinger resolve per `resolve` |
+| `@user@domain` / `user@domain` / `!group@domain` | FQN | Exact account match, then WebFinger resolve per `resolve` |
 | `#tag` | Hashtag | Exact tag match (prefix in autocomplete mode) |
 | anything else | Text | Substring match across all three buckets |
 
@@ -41,10 +42,10 @@ caller + `resolve=true` + `search.remote_fetch` + federation up**
 (`state.ap`). Mastodon ignores `resolve` for anonymous callers, and so
 does Yonder.
 
-- **FQN** (`@user@domain`): the cached `accounts` row wins when
-  present; otherwise WebFinger via pubby's SSRF-guarded client, a bare
-  `accounts` stub upsert (shared with mention resolution in
-  `activitypub::lookup`), and a `RemoteActorFetch` job to enrich it.
+- **FQN** (`@user@domain` or `!group@domain`): the cached `accounts`
+  row wins when present; otherwise WebFinger via pubby's SSRF-guarded
+  client, a bare `accounts` stub upsert (shared with mention resolution
+  in `activitypub::lookup`), and a `RemoteActorFetch` job to enrich it.
   Pubby answers `https://{domain}/@{username}` when WebFinger fails —
   that fabricated guess is treated as a miss: no stub row, and the
   failure is negatively cached.
@@ -78,6 +79,21 @@ does Yonder.
   servers — Songhive/Funkwhale `/activities/…` URLs — serve a
   `Create`/`Listen` rather than the bare object), an inline `object`
   is descended one level under the same trust rules.
+- **Threadiverse permalinks**: Lemmy/PieFed comment permalinks of the
+  exact numeric shape `/post/{post}/{comment}` are rewritten to
+  `/comment/{comment}` and that AP spelling is fetched before the
+  original URL. `/c/{name}`, `/u/{name}`, `/post/{id}` and
+  `/comment/{id}` pass through unchanged. When neither the rewritten
+  nor original URL serves a materializable AP document, the original
+  is fetched once as HTML and
+  `<link rel="alternate" type="application/activity+json">` is parsed.
+  The alternate must use HTTP(S), share the fetched page's **origin**
+  (scheme, host and port), not point back at this instance, and pass
+  the same domain-block check; it is then fetched through the signed,
+  SSRF-guarded client under the response-size cap. All of these remote
+  attempts share one 4-second interactive wall-clock budget, so a dead
+  host cannot multiply the lookup latency by the length of the
+  fallback chain.
 - The signed fetch is triggered by an authenticated query, so the
   instance actor's signature is disclosed to any host a user names;
   targets are bounded by the federation client's SSRF guard
@@ -85,12 +101,18 @@ does Yonder.
   and the `search` rate-limit bucket.
 - **Negative lookups** (failed fetches, unresolvable FQNs, non-entity
   or untrusted documents) are cached in Redis
-  (`search:neglookup:*`) for 10 minutes.
+  (`search:neglookup:*`) for 10 minutes. A URL lookup whose fallback
+  chain is cut short by the shared 4-second deadline is not cached as a
+  negative: one or more attempts may not have completed, so an immediate
+  retry is allowed to resume the full chain.
 - Resolved hits bypass the discoverability filters (an exact FQN/URL
-  is an explicit ask) but never the social-graph exclusions — a
-  blocked/muted/domain-blocked or suspended actor is filtered even
-  from an exact URL lookup, and the resolved status still passes the
-  caller visibility check before it's returned. Lookups are
+  is an explicit ask) but never the social-graph exclusions or the
+  group-only filter: a blocked/muted/domain-blocked or suspended actor
+  is filtered even from an exact URL lookup, and a resolved Person is
+  not returned by `type=groups`/`group=true`. A first-time remote group
+  resolved only through WebFinger is a `Person` type; but it never returns
+  an account not yet known to be a `Group`. The resolved status still
+  passes the caller visibility check before it's returned. Lookups are
   single-hit: they answer page one only (`offset > 0` → empty).
 
 ## Filtering
@@ -114,6 +136,12 @@ Every query composes:
   from authors they follow and `direct` posts that mention them.
   Reblogs are excluded from text matching (the original is searchable
   itself).
+- **Group-only accounts**: `type=groups` or `group=true` restricts
+  account results to Group actors (`actor_type='Group'`). `type=groups`
+  is a Yonder extension that folds into the accounts bucket, so
+  Mastodon clients can keep using `type=accounts` unchanged. `group`
+  only applies when account results are requested; with
+  `type=statuses` or `type=hashtags` it has no effect.
 
 ## Matching details
 

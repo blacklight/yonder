@@ -499,7 +499,8 @@ async fn public_account_entity(state: &AppState, id: i64) -> Result<Value> {
 /// bucket at the router.
 ///
 /// Accepted `acct` shapes: `user`, `@user`, `user@domain`,
-/// `@user@domain`; a domain equal to `instance.domain` normalizes to
+/// `@user@domain` (the search-only `!group@domain` sigil is rejected);
+/// a domain equal to `instance.domain` normalizes to
 /// the bare local handle (local rows carry `domain IS NULL`).
 ///
 /// Error contract the SPA relies on: malformed or missing `acct` →
@@ -532,6 +533,11 @@ pub async fn lookup(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::Validation("acct is required".into()))?;
+    // The Threadiverse `!group@domain` sigil is a search extension;
+    // Mastodon's account lookup grammar does not accept it.
+    if acct.starts_with('!') {
+        return Err(Error::Validation("invalid acct".into()));
+    }
     // `user@<our-domain>` is the local account — normalize to the
     // bare handle *before* full parsing: local rows carry
     // `domain IS NULL`, and the instance domain may fail the

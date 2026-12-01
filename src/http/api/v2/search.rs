@@ -27,8 +27,9 @@ use crate::{
     path = "/api/v2/search",
     tag = "search",
     params(
-        ("q" = String, Query, description = "Search query: text, #tag, @user@domain or URL"),
-        ("type" = Option<String>, Query, description = "accounts|statuses|hashtags"),
+        ("q" = String, Query, description = "Search query: text, #tag, @user@domain, !group@domain or URL"),
+        ("type" = Option<String>, Query, description = "accounts|statuses|hashtags|groups (groups is a Yonder extension)"),
+        ("group" = Option<bool>, Query, description = "Yonder extension: restrict account results to Group actors"),
         ("resolve" = Option<bool>, Query, description = "Attempt WebFinger/AP remote lookup (auth required)"),
         ("following" = Option<bool>, Query, description = "Only accounts the caller follows"),
         ("account_id" = Option<i64>, Query, description = "Only statuses by this author"),

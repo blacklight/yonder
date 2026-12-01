@@ -6547,3 +6547,111 @@ async fn inactive_group_drops_entity_group_and_thread_chip() {
             .unwrap();
     }
 }
+
+/// Section 16: posting `!group@domain` resolves the mention exactly
+/// like the `@` form, renders the token as typed, and auto-targets the
+/// group when `group_id` is absent — the channel sigil is the
+/// Threadiverse spelling of the same mention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_group_mention_targets_group_and_renders_as_typed() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "bangposter").await;
+    let group_actor = "https://lemmy.ml/c/testgroup";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.ml",
+        "testgroup",
+        group_actor,
+        "Group",
+        Some("https://lemmy.ml/c/testgroup/followers"),
+    )
+    .await;
+    // Pin the per-target shape decision — no real network probe.
+    yonder::cache::RedisCache::new(env.state.redis.clone())
+        .set(
+            "nodeinfo:software:lemmy.ml",
+            &json!({"s": "lemmy"}),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = post_status(
+        &env.app,
+        &author,
+        json!({
+            "status": "hello !testgroup@lemmy.ml, first post",
+            "visibility": "public"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+
+    // The token linkifies as typed — the community sigil survives
+    // rendering — pointing at the group's profile URL.
+    let html: String = sqlx::query_scalar("SELECT content_html FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(
+        html.contains(">!testgroup@lemmy.ml</a>"),
+        "bang token not rendered as typed: {html}"
+    );
+    assert!(
+        html.contains("href=\"https://lemmy.ml/c/testgroup\""),
+        "bang anchor missing the group href: {html}"
+    );
+
+    // The mention resolves to the group account and lands in the
+    // entity's mention list.
+    let mentioned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_mentions WHERE status_id=$1 AND account_id=$2)",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(mentioned, "bang mention did not resolve to the group");
+    assert!(
+        body["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["username"] == "testgroup"),
+        "{body}"
+    );
+
+    // The mention auto-targets the group: author-claimed audience.
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(status_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(source, "audience");
+
+    // The AP object keeps the Mastodon `Mention.name` convention —
+    // `@name@domain`, never the bang form (Lemmy matches on `href`).
+    let uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let object_path = uri.replace(BASE, "");
+    let (status, object) = raw_get(&env.app, &object_path, "application/activity+json").await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    let tags = object["tag"].as_array().unwrap();
+    assert!(
+        tags.iter().any(|t| t["type"] == "Mention"
+            && t["name"] == "@testgroup@lemmy.ml"
+            && t["href"] == group_actor),
+        "AP Mention tag must keep the @ form: {object}"
+    );
+}

@@ -183,6 +183,43 @@ async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<Gr
     }))
 }
 
+/// The verified (`local`/`announce`-sourced) group of the thread
+/// `parent_id` belongs to, resolved at the thread root. `None` when
+/// the chain is incomplete — the deepest materialized ancestor still
+/// references a missing parent, or the walk hit the cap — because an
+/// orphan midpoint proves nothing about the true head's membership.
+/// (`root_of` returns the deepest reached node even when the depth cap
+/// truncates the walk, so the cap case is caught by the completeness
+/// check below: a truncated node still has a parent.)
+/// Unverified `audience` claims never satisfy this check: replying
+/// into a community requires evidence the community itself vouched
+/// for the thread.
+async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Option<i64>> {
+    let cap = ctx.config.remote_context.path_max;
+    let Some(root) = crate::groups::threads::root_of(&ctx.db, parent_id, cap).await? else {
+        return Ok(None);
+    };
+    let complete_head: bool = sqlx::query_scalar(
+        "SELECT in_reply_to_id IS NULL AND (in_reply_to_uri IS NULL OR in_reply_to_uri = '') \
+         FROM statuses WHERE id = $1",
+    )
+    .bind(root)
+    .fetch_optional(&ctx.db)
+    .await?
+    .unwrap_or(false);
+    if !complete_head {
+        return Ok(None);
+    }
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT group_id FROM status_groups WHERE status_id=$1 AND source IN ('local','announce')",
+    )
+    .bind(root)
+    .fetch_optional(&ctx.db)
+    .await
+    .map(|row| row.flatten())
+    .map_err(Into::into)
+}
+
 async fn explicit_or_parent_group(
     ctx: &PostContext,
     params: &StatusParams,
@@ -192,47 +229,81 @@ async fn explicit_or_parent_group(
         if load_group_target(ctx, group_id).await?.is_none() {
             return Err(Error::Validation("group_id is not a visible group".into()));
         }
+        // A reply maps into a group only when its parent thread
+        // actually belongs to that group (plan §5.4.5) — otherwise the
+        // wire shape would claim a community the thread head never
+        // joined, and group followers would receive foreign threads.
+        // An explicit target contradicting the thread's verified
+        // community is the author's error (422); so is one the thread
+        // can't verify at all, because silently dropping an explicit
+        // community choice could mis-scope a locked-community reply.
+        if let Some(parent_id) = parent_id {
+            return match thread_verified_group(ctx, parent_id).await? {
+                Some(root_group) if root_group == group_id => Ok(Some(group_id)),
+                Some(_) => Err(Error::Validation(
+                    "post belongs to another community's thread".to_string(),
+                )),
+                None => Err(Error::Validation(
+                    "the parent thread does not belong to this community".to_string(),
+                )),
+            };
+        }
         return Ok(Some(group_id));
     }
-    // First mention that already resolves to a Group account. Unknown
-    // remote mentions are deliberately not resolved here — validation
-    // stays free of WebFinger side effects; the explicit picker is the
-    // reliable path for a never-seen remote group.
-    for token in mentions::extract(&params.status) {
-        let row: Option<i64> = match &token.domain {
-            None => {
-                sqlx::query_scalar(
-                    "SELECT id FROM accounts WHERE lower(username)=lower($1) AND domain IS NULL \
-                     AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
-                )
-                .bind(&token.username)
-                .fetch_optional(&ctx.db)
-                .await?
+    // On a reply a Group mention never derives a target: when it
+    // matches the thread's community the parent inheritance below
+    // already covers it, and when it conflicts the mention stays a
+    // plain mention rather than rehoming the reply into another
+    // community's audience. Targeting input on replies is the
+    // explicit `group_id` above or nothing.
+    if parent_id.is_none() {
+        // First mention that already resolves to a Group account. Unknown
+        // remote mentions are deliberately not resolved here — validation
+        // stays free of WebFinger side effects; the explicit picker is the
+        // reliable path for a never-seen remote group.
+        for token in mentions::extract(&params.status) {
+            // `group@<this-instance>` names a local community — its row
+            // carries `domain IS NULL`, so the FQN folds into the bare
+            // `group` form exactly like mention resolution does.
+            let remote_domain = token
+                .domain
+                .as_deref()
+                .filter(|d| !crate::activitypub::own_domain(&ctx.config, d));
+            let row: Option<i64> = match remote_domain {
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT id FROM accounts WHERE lower(username)=lower($1) AND domain IS NULL \
+                         AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
+                    )
+                    .bind(&token.username)
+                    .fetch_optional(&ctx.db)
+                    .await?
+                }
+                Some(domain) => {
+                    sqlx::query_scalar(
+                        "SELECT id FROM accounts WHERE lower(username)=lower($1) AND lower(domain)=lower($2) \
+                         AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
+                    )
+                    .bind(&token.username)
+                    .bind(domain)
+                    .fetch_optional(&ctx.db)
+                    .await?
+                }
+            };
+            if row.is_some() {
+                return Ok(row);
             }
-            Some(domain) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM accounts WHERE lower(username)=lower($1) AND lower(domain)=lower($2) \
-                     AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
-                )
-                .bind(&token.username)
-                .bind(domain)
-                .fetch_optional(&ctx.db)
-                .await?
-            }
-        };
-        if row.is_some() {
-            return Ok(row);
         }
     }
     if let Some(parent_id) = parent_id {
-        return sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT group_id FROM status_groups WHERE status_id=$1",
-        )
-        .bind(parent_id)
-        .fetch_optional(&ctx.db)
-        .await
-        .map(|row| row.flatten())
-        .map_err(Into::into);
+        // Replies inherit only the thread's verified community. An
+        // author-claimed `audience` row is evidence of targeting intent
+        // on the parent itself, but not evidence that the community
+        // accepted the thread — and an incomplete ancestor chain proves
+        // nothing about the true head. Until the group's own Announce
+        // verifies the association, the reply stays ordinary here just
+        // as explicit targeting fails closed above.
+        return thread_verified_group(ctx, parent_id).await;
     }
     Ok(None)
 }
@@ -369,6 +440,14 @@ fn rendered_first_line_title(ctx: &PostContext, text: &str, content_type: &str) 
 /// Lemmy-like targets prefer `Page`; Friendica and other known
 /// software prefer a titled `Note`. A failed/unknown NodeInfo lookup
 /// falls back to `Page`, the more conservative Threadiverse shape.
+///
+/// Mastodon trade-off (plan §13 Q8, unconfirmed — the per-target
+/// policy stays until the owner decides): Mastodon renders a `Page`
+/// as a title plus a link rather than a conventional status body, so
+/// group threads targeting Lemmy/PieFed/Mbin or Yonder-hosted
+/// communities do not read as ordinary statuses there. The proposed
+/// Q8 revision (`Note` + `name` on every target) would fix Mastodon
+/// rendering at the cost of Lemmy's native `Page` type.
 async fn group_object_type(ctx: &PostContext, group: &GroupTarget) -> String {
     if group.domain.is_none() {
         return "Page".to_string();

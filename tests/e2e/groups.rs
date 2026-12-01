@@ -364,6 +364,65 @@ async fn create_group_provisions_group_actor_document_and_entity() {
     assert_eq!(instance["yonder"]["groups_enabled"], true);
 }
 
+/// Section 17 step 6: users and communities share one namespace, and
+/// conflict errors in both directions name the holder's kind rather
+/// than surfacing the bare unique-index violation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_conflicts_name_the_holder_kind() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    register(&env.app, "heldbyuser").await;
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/groups",
+        Some(&owner),
+        Some(json!({
+            "username": "heldbyuser",
+            "display_name": "Held Community",
+            "posting_policy": "members",
+            "downvote_policy": "all"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in use by an account"),
+        "{body}"
+    );
+
+    create_group(&env.app, &owner, "heldbycommunity", false).await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/accounts",
+        None,
+        Some(json!({
+            "username": "heldbycommunity",
+            "email": "heldbycommunity@example.test",
+            "password": "hunter2-password",
+            "agreement": true,
+            "locale": "en"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in use by a community"),
+        "{body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn patch_moderators_and_delete_publish_group_activities() {
     let _permit = harness::acquire().await;
@@ -4751,6 +4810,49 @@ async fn remote_group_post_records_audience_claim_without_local_amplification() 
     assert_eq!(object["type"], "Note");
     assert_eq!(object["name"], "Remote forum title");
     assert_eq!(object["audience"], json!(group_actor));
+
+    // Review-09 C-1/W-3: the author's `audience` claim does not verify
+    // thread membership. Until the remote community's own Announce
+    // upgrades the association, replies neither inherit the target nor
+    // accept it explicitly — the two paths fail closed in the same way.
+    let (status, reply) = post_status(
+        &env.app,
+        &author,
+        json!({"status": "pending community reply", "in_reply_to_id": status_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let inherited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(reply_id)
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !inherited,
+        "an audience-only parent must not verify reply inheritance"
+    );
+    let (status, err) = post_status(
+        &env.app,
+        &author,
+        json!({
+            "status": "explicit pending community reply",
+            "in_reply_to_id": status_id,
+            "group_id": group_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not belong"),
+        "{err}"
+    );
 }
 
 /// Sections 9–10 round trip: when a remote community announces a
@@ -6653,5 +6755,990 @@ async fn bang_group_mention_targets_group_and_renders_as_typed() {
             && t["name"] == "@testgroup@lemmy.ml"
             && t["href"] == group_actor),
         "AP Mention tag must keep the @ form: {object}"
+    );
+}
+
+/// Review-09 W-D: `!group@<this-instance>` names a local community.
+/// The mention resolver already folds the instance's own domain into
+/// the local namespace; group targeting must do the same instead of
+/// looking for a remote row with `domain=<self>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_domain_bang_group_mention_targets_local_group() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.instance.domain = "yonder.test".to_string();
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "localbangowner").await;
+    let group = create_group(&env.app, &owner, "localbang", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "hello !localbang@yonder.test, first post",
+            "visibility": "public"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(status_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        source, "local",
+        "own-domain bang mention did not target the local group"
+    );
+    assert!(
+        body["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["username"] == "localbang"),
+        "the local group mention itself must still resolve: {body}"
+    );
+    let remote_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM accounts WHERE lower(domain) = 'yonder.test'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        remote_rows, 0,
+        "own-domain targeting must not fabricate a remote row"
+    );
+}
+
+/// Review-09 W-B: community intent must never bind a cached same-named
+/// person. The `!` token misses the person row, fails closed when the
+/// group cannot be resolved, and leaves the person untouched; the `@`
+/// control still binds the same cached row. `.invalid` keeps the
+/// unresolved WebFinger probe off the real network — the regression is
+/// the cached-row selection, not the resolver's network success path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_mention_never_binds_a_cached_person() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.federation.request_timeout_seconds = 1;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let author = register(&env.app, "bangcacheposter").await;
+    let person_actor = "https://mention-cache.invalid/u/shared";
+    let person_id = insert_remote_actor(
+        &env.state.db,
+        "mention-cache.invalid",
+        "shared",
+        person_actor,
+        "Person",
+        None,
+    )
+    .await;
+
+    let (status, body) = post_status(
+        &env.app,
+        &author,
+        json!({"status": "hello !shared@mention-cache.invalid", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    let mentioned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_mentions WHERE status_id=$1 AND account_id=$2)",
+    )
+    .bind(status_id)
+    .bind(person_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !mentioned,
+        "community intent bound the cached person: {body}"
+    );
+    assert!(
+        !body["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["username"] == "shared"),
+        "the cached person surfaced in the mention entity list: {body}"
+    );
+
+    let (status, control) = post_status(
+        &env.app,
+        &author,
+        json!({"status": "hello @shared@mention-cache.invalid", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{control}");
+    let control_id: i64 = control["id"].as_str().unwrap().parse().unwrap();
+    let mentioned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_mentions WHERE status_id=$1 AND account_id=$2)",
+    )
+    .bind(control_id)
+    .bind(person_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(mentioned, "@ control did not bind the cached person");
+}
+
+/// Section 17 (plan §5.4.5): a reply maps into a group only when its
+/// parent thread actually belongs to that group. An explicit
+/// `group_id` contradicting the thread's verified community is a 422;
+/// so is one on a thread with no verified community at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_to_another_groups_thread_is_rejected() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let alpha = create_group(&env.app, &owner, "alpha", false).await;
+    let alpha_id: i64 = alpha["id"].as_str().unwrap().parse().unwrap();
+    let beta = create_group(&env.app, &owner, "beta", false).await;
+    let beta_id: i64 = beta["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, thread) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "alpha thread", "group_id": alpha_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let thread_id: i64 = thread["id"].as_str().unwrap().parse().unwrap();
+
+    // Explicit conflict: beta on alpha's thread → 422.
+    let (status, err) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "wrong community", "in_reply_to_id": thread_id, "group_id": beta_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("another community"),
+        "{err}"
+    );
+
+    // Explicit match: alpha on alpha's thread passes validation.
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "right community", "in_reply_to_id": thread_id, "group_id": alpha_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    // A thread with no verified community can't gain one through a
+    // reply: explicit targeting is a 422, never a silent rehoming.
+    let (status, plain) = post_status(&env.app, &owner, json!({"status": "plain thread"})).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let plain_id: i64 = plain["id"].as_str().unwrap().parse().unwrap();
+    let (status, err) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "grouped reply", "in_reply_to_id": plain_id, "group_id": alpha_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not belong"),
+        "{err}"
+    );
+
+    // Review-09 W-3: verified rows on an incomplete remote chain are
+    // not proof of root-thread membership. Such a parent neither
+    // verifies an explicit target nor silently inherits one.
+    let remote_actor = "https://lemmy.example/u/frag";
+    let remote_author_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "frag",
+        remote_actor,
+        "Person",
+        None,
+    )
+    .await;
+    let remote_group_actor = "https://lemmy.example/c/fragile";
+    let remote_group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "fragile",
+        remote_group_actor,
+        "Group",
+        Some("https://lemmy.example/c/fragile/followers"),
+    )
+    .await;
+    let parent_uri = "https://lemmy.example/comment/incomplete-parent";
+    let incomplete_parent_id: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses \
+         (account_id, uri, url, visibility, language, object_type, in_reply_to_uri) \
+         VALUES ($1,$2,$2,'public','en','Note','https://lemmy.example/post/missing-root') \
+         RETURNING id",
+    )
+    .bind(remote_author_id)
+    .bind(parent_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'announce')",
+    )
+    .bind(incomplete_parent_id)
+    .bind(remote_group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (status, err) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "explicit incomplete-chain reply",
+            "in_reply_to_id": incomplete_parent_id,
+            "group_id": remote_group_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not belong"),
+        "{err}"
+    );
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "implicit incomplete-chain reply",
+            "in_reply_to_id": incomplete_parent_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let inherited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(reply_id)
+    .bind(remote_group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !inherited,
+        "an incomplete remote chain must not verify inheritance"
+    );
+}
+
+/// Section 17 (plan §5.4.5): a bare Group mention on a reply never
+/// derives a group target — not into another community's thread, and
+/// not into a non-group thread. The mention itself is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_mention_on_reply_stays_a_plain_mention() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let alpha = create_group(&env.app, &owner, "alpha", false).await;
+    let alpha_id: i64 = alpha["id"].as_str().unwrap().parse().unwrap();
+    let beta = create_group(&env.app, &owner, "beta", false).await;
+    let beta_id: i64 = beta["id"].as_str().unwrap().parse().unwrap();
+
+    // Reply in alpha's thread mentioning beta: inherits alpha, no beta row.
+    let (status, thread) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "alpha thread", "group_id": alpha_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let thread_id: i64 = thread["id"].as_str().unwrap().parse().unwrap();
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "cc @beta", "in_reply_to_id": thread_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let rows: Vec<i64> =
+        sqlx::query_scalar("SELECT group_id FROM status_groups WHERE status_id=$1")
+            .bind(reply_id)
+            .fetch_all(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![alpha_id], "reply must stay in alpha only");
+    assert!(
+        reply["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["username"] == "beta"),
+        "the beta mention itself must survive: {reply}"
+    );
+
+    // Reply in a non-group thread mentioning beta: no group row at all.
+    let (status, plain) = post_status(&env.app, &owner, json!({"status": "plain thread"})).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let plain_id: i64 = plain["id"].as_str().unwrap().parse().unwrap();
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "cc @beta", "in_reply_to_id": plain_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+    let rows: Vec<i64> =
+        sqlx::query_scalar("SELECT group_id FROM status_groups WHERE status_id=$1")
+            .bind(reply_id)
+            .fetch_all(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        rows.is_empty(),
+        "a mention must not rehome a reply into beta"
+    );
+
+    // Control: the same mention on a top-level post still targets beta.
+    let (status, top) = post_status(&env.app, &owner, json!({"status": "hello @beta"})).await;
+    assert_eq!(status, StatusCode::OK, "{top}");
+    let top_id: i64 = top["id"].as_str().unwrap().parse().unwrap();
+    let rows: Vec<i64> =
+        sqlx::query_scalar("SELECT group_id FROM status_groups WHERE status_id=$1")
+            .bind(top_id)
+            .fetch_all(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![beta_id], "top-level mention targeting regressed");
+}
+
+/// Section 17 (plan §5.9 item 7): the group's WebFinger response binds
+/// the Group actor on the self link and points the profile-page link at
+/// the `/c/{username}` human page, while `/c/{username}` with an
+/// ActivityPub Accept serves the actor document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webfinger_group_profile_page_points_at_c_permalink() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let _group = create_group(&env.app, &owner, "webfingered", false).await;
+
+    let (status, webfinger) = raw_get(
+        &env.app,
+        "/.well-known/webfinger?resource=acct:webfingered@localhost",
+        "application/jrd+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{webfinger}");
+    let links = webfinger["links"].as_array().unwrap();
+    let self_link = links
+        .iter()
+        .find(|l| l["rel"] == "self")
+        .expect("self link missing");
+    assert_eq!(
+        self_link["href"],
+        json!(format!("{BASE}/ap/users/webfingered"))
+    );
+    let profile = links
+        .iter()
+        .find(|l| l["rel"] == "http://webfinger.net/rel/profile-page")
+        .expect("profile-page link missing");
+    assert_eq!(
+        profile["href"],
+        json!(format!("{BASE}/c/webfingered")),
+        "the profile-page link must point at the group human page: {webfinger}"
+    );
+
+    // `/c/{username}` with an AP Accept serves the Group actor document.
+    let (status, doc) = raw_get(&env.app, "/c/webfingered", "application/activity+json").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["type"], "Group");
+    assert_eq!(doc["preferredUsername"], "webfingered");
+
+    // A browser Accept keeps the SPA shell rather than the machine-readable
+    // actor document — content negotiation must not break the human page.
+    let resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/c/webfingered")
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/html"),
+        "browser Accept did not receive the SPA shell: {content_type}"
+    );
+
+    // A user's profile-page points at `/@{username}` — the rewrite is
+    // not group-specific.
+    let (status, user_wf) = raw_get(
+        &env.app,
+        "/.well-known/webfinger?resource=acct:owner@localhost",
+        "application/jrd+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user_wf}");
+    let profile = user_wf["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["rel"] == "http://webfinger.net/rel/profile-page")
+        .expect("profile-page link missing");
+    assert_eq!(profile["href"], json!(format!("{BASE}/@owner")));
+}
+
+/// Section 17 (plan §1.5): the thread head object has no `inReplyTo`,
+/// and a reply object's `inReplyTo` is the parent status — never the
+/// group actor, which appears only in the audience/addressing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_and_reply_objects_have_mastodon_compatible_shapes() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let group = create_group(&env.app, &owner, "shapes", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+
+    let (status, thread) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "shape thread", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let thread_id: i64 = thread["id"].as_str().unwrap().parse().unwrap();
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "shape reply", "in_reply_to_id": thread_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply_id: i64 = reply["id"].as_str().unwrap().parse().unwrap();
+
+    let object_for = async |id: i64| {
+        let uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+            .bind(id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        let path = uri.replace(BASE, "");
+        raw_get(&env.app, &path, "application/activity+json").await
+    };
+
+    let (status, head) = object_for(thread_id).await;
+    assert_eq!(status, StatusCode::OK, "{head}");
+    assert!(
+        head.get("inReplyTo").is_none() || head["inReplyTo"].is_null(),
+        "a thread head must not carry inReplyTo: {head}"
+    );
+    assert_ne!(head["attributedTo"], json!(group_actor));
+    assert_eq!(head["audience"], json!(group_actor));
+
+    let (status, reply_doc) = object_for(reply_id).await;
+    assert_eq!(status, StatusCode::OK, "{reply_doc}");
+    let parent_uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id=$1")
+        .bind(thread_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply_doc["inReplyTo"],
+        json!(parent_uri),
+        "the reply must reference its parent status, never the group: {reply_doc}"
+    );
+    assert_ne!(reply_doc["inReplyTo"], json!(group_actor));
+}
+
+/// Section 17 (plan §1.5): blocking the group account works like
+/// blocking any account — a boost already present in the blocker's
+/// home timeline disappears from it. The fan-out insertion is seeded
+/// directly because the e2e harness does not run the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_a_group_hides_boosts_already_in_home_timelines() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let member_token = register(&env.app, "member").await;
+    let group = create_group(&env.app, &owner, "blockme", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let member_id = account_id(&env.state.db, "member").await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(member_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let (status, thread) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "boosted into the timeline", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let thread_id: i64 = thread["id"].as_str().unwrap().parse().unwrap();
+    let boost_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+    )
+    .bind(group_id)
+    .bind(thread_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    let contains_boost = async |token: &str, id: i64| {
+        let (status, home) =
+            request(&env.app, "GET", "/api/v1/timelines/home", Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{home}");
+        home.as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id))
+    };
+    // The group boost is created by the same publish path; force the
+    // fan-out pass the way the jobs would, then confirm visibility.
+    yonder::timelines::fanout::add(
+        &env.state.db,
+        &env.state.redis,
+        &env.state.config().timelines,
+        boost_id,
+        group_id,
+    )
+    .await
+    .unwrap();
+    assert!(
+        contains_boost(&member_token, boost_id).await,
+        "the group boost never reached the member's home timeline"
+    );
+
+    let (status, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{group_id}/block"),
+        Some(&member_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !contains_boost(&member_token, boost_id).await,
+        "blocking the group must hide its boosts like any account block"
+    );
+}
+
+/// Section 17 (plan §4.4 caveat 3): when a remote host serves both a
+/// user and a community under one name, the first row keeps the acct
+/// and the second actor is stored under a deterministic disambiguated
+/// username — reachable by canonical URL and group-aware WebFinger
+/// resolution, never answering the bare acct. The disambiguated handle
+/// is the documented remote-collision default until Q7 is decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_acct_collision_disambiguates_the_latecomer() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let person_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "shared",
+        "https://lemmy.example/u/shared",
+        "Person",
+        None,
+    )
+    .await;
+
+    let group_doc = json!({
+        "id": "https://lemmy.example/c/shared",
+        "type": "Group",
+        "preferredUsername": "shared",
+        "inbox": "https://lemmy.example/c/shared/inbox",
+        "followers": "https://lemmy.example/c/shared/followers",
+    });
+    let group_row = yonder::activitypub::storage::upsert_remote_actor_row(
+        &env.state.db,
+        &env.state.config(),
+        "https://lemmy.example/c/shared",
+        &group_doc,
+        &env.state.dispatcher,
+    )
+    .await
+    .unwrap()
+    .expect("the group actor must still be stored");
+    assert_ne!(
+        group_row, person_id,
+        "the colliding actor must not fold into the holder's row"
+    );
+
+    let (person_name, group_name): (String, String) = sqlx::query_as(
+        "SELECT p.username, g.username FROM accounts p, accounts g WHERE p.id=$1 AND g.id=$2",
+    )
+    .bind(person_id)
+    .bind(group_row)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(person_name, "shared", "the holder keeps the acct");
+    assert_eq!(
+        group_name, "shared.2",
+        "the latecomer is stored under the deterministic disambiguated handle"
+    );
+    let claimed_name: Option<String> =
+        sqlx::query_scalar("SELECT actor_data->>'preferredUsername' FROM accounts WHERE id=$1")
+            .bind(group_row)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        claimed_name.as_deref(),
+        Some("shared"),
+        "the actor document keeps the remote community's canonical preferredUsername"
+    );
+
+    // The bare acct still resolves to the holder alone.
+    let holders: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE lower(username)='shared' AND lower(domain)='lemmy.example'",
+    )
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(holders, vec![person_id]);
+
+    // …while the group stays reachable by its canonical actor URL.
+    let by_url: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE actor_id='https://lemmy.example/c/shared'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(by_url, Some(group_row));
+}
+
+/// Section 17 (plan §5.4.5): a remote reply addressed to group G2
+/// inside a thread that belongs to G1 is not admitted into G2 — no
+/// association row, no Announce — while a reply continuing the thread's
+/// own community is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_reply_to_another_groups_thread_is_not_admitted() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "inboundowner").await;
+    let alpha = create_group(&env.app, &owner, "inalpha", false).await;
+    let alpha_id: i64 = alpha["id"].as_str().unwrap().parse().unwrap();
+    let beta = create_group(&env.app, &owner, "inbeta", false).await;
+    let beta_id: i64 = beta["id"].as_str().unwrap().parse().unwrap();
+    for id in [alpha_id, beta_id] {
+        sqlx::query("UPDATE groups SET posting_policy='anyone' WHERE account_id=$1")
+            .bind(id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+    }
+    let alpha_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(alpha_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let beta_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(beta_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let author = "https://remote.example/users/crossposter";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.example",
+        "crossposter",
+        author,
+        "Person",
+        None,
+    )
+    .await;
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    // A top-level submission admitted into alpha — the thread head.
+    let head_uri = "https://remote.example/objects/alpha-head";
+    let head_object = json!({
+        "id": head_uri,
+        "type": "Note",
+        "content": "<p>alpha thread</p>",
+        "attributedTo": author,
+        "audience": alpha_actor,
+        "to": [alpha_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (head_create, head_raw) = activity_with_addressing(
+        "Create",
+        author,
+        head_object,
+        vec![
+            alpha_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &head_create, &head_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &head_create, &head_raw)
+            .await
+            .unwrap()
+    );
+    let head_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(head_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(head_id)
+    .bind(alpha_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(admitted, "test setup did not admit the head into alpha");
+
+    // A reply to alpha's thread addressed to beta: not a beta submission.
+    let cross_uri = "https://remote.example/objects/cross-reply";
+    let cross_object = json!({
+        "id": cross_uri,
+        "type": "Note",
+        "content": "<p>cross-posted reply</p>",
+        "attributedTo": author,
+        "inReplyTo": head_uri,
+        "audience": beta_actor,
+        "to": [beta_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (cross_create, cross_raw) = activity_with_addressing(
+        "Create",
+        author,
+        cross_object,
+        vec![
+            beta_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &cross_create, &cross_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &cross_create, &cross_raw)
+            .await
+            .unwrap()
+    );
+    let cross_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(cross_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let beta_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(cross_id)
+    .bind(beta_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !beta_row,
+        "a reply inside alpha's thread must not be admitted into beta"
+    );
+    let beta_announces: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activities WHERE type='Announce' AND actor_id=$1")
+            .bind(&beta_actor)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        beta_announces, 0,
+        "beta must not amplify the foreign thread"
+    );
+
+    // Control: a reply addressed to alpha inside alpha's own thread IS admitted.
+    let in_uri = "https://remote.example/objects/in-reply";
+    let in_object = json!({
+        "id": in_uri,
+        "type": "Note",
+        "content": "<p>in-community reply</p>",
+        "attributedTo": author,
+        "inReplyTo": head_uri,
+        "audience": alpha_actor,
+        "to": [alpha_actor, "https://www.w3.org/ns/activitystreams#Public"]
+    });
+    let (in_create, in_raw) = activity_with_addressing(
+        "Create",
+        author,
+        in_object,
+        vec![
+            alpha_actor.clone(),
+            "https://www.w3.org/ns/activitystreams#Public".to_string(),
+        ],
+        Vec::new(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &in_create, &in_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &in_create, &in_raw)
+            .await
+            .unwrap()
+    );
+    let in_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(in_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let alpha_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+    )
+    .bind(in_id)
+    .bind(alpha_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(alpha_row, "an in-community reply was not admitted");
+}
+
+/// Review-09 W-1: group owners/moderators do not receive staff report
+/// notifications merely because the reported status belongs to their
+/// community. The report surface and the moderation actions are still
+/// instance-staff-only, and the notification embeds the reporter
+/// identity plus the report comment; group-scoped report access can
+/// revisit this when it exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_on_group_thread_notifies_staff_not_group_moderators() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "groupowner").await;
+    let reporter = register(&env.app, "reporter").await;
+    let admin = register(&env.app, "siteadmin").await;
+    sqlx::query("UPDATE accounts SET role='admin' WHERE username='siteadmin' AND domain IS NULL")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let group = create_group(&env.app, &owner, "reported", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let owner_id = account_id(&env.state.db, "groupowner").await;
+    let _reporter_id = account_id(&env.state.db, "reporter").await;
+
+    let (status, thread) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "reportable thread", "group_id": group_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    let thread_id: i64 = thread["id"].as_str().unwrap().parse().unwrap();
+
+    // The reporter files against the thread's author with the thread
+    // attached — one row, fanned out off the request path.
+    let (status, report) = request(
+        &env.app,
+        "POST",
+        "/api/v1/reports",
+        Some(&reporter),
+        Some(json!({
+            "account_id": owner_id.to_string(),
+            "status_ids": [thread_id.to_string()],
+            "comment": "group content report",
+            "category": "other",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+
+    // Run the notification fan-out jobs the worker would run.
+    for stream in ["default", "notifications"] {
+        let key = env.state.redis.key(&format!("queue:{stream}"));
+        let mut conn = env.state.redis.conn().await.unwrap();
+        let reply: redis::streams::StreamRangeReply = conn.xrange(&key, "-", "+").await.unwrap();
+        for entry in reply.ids {
+            if let Some(v) = entry.map.get("job") {
+                let body: String = redis::from_redis_value(v).unwrap();
+                let envelope = queue::decode(&body).unwrap();
+                if envelope.kind == JobKind::NotificationFanout {
+                    use yonder::jobs::JobHandler;
+                    yonder::notifications::fanout::NotificationFanoutJob
+                        .run(
+                            &JobContext {
+                                db: env.state.db.clone(),
+                                redis: env.state.redis.clone(),
+                                config: env.state.config().clone(),
+                                media: env.state.media.clone(),
+                            },
+                            &envelope.payload,
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            let _: i64 = conn.xdel(&key, &[entry.id]).await.unwrap();
+        }
+    }
+
+    // Instance staff receive the report; the group owner — who holds no
+    // instance role and cannot open the staff report surface — does not.
+    let (status, staff_notifs) =
+        request(&env.app, "GET", "/api/v1/notifications", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{staff_notifs}");
+    assert!(
+        staff_notifs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["type"] == "admin.report"),
+        "instance staff were not notified of the report: {staff_notifs}"
+    );
+    let (status, owner_notifs) =
+        request(&env.app, "GET", "/api/v1/notifications", Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{owner_notifs}");
+    assert!(
+        !owner_notifs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["type"] == "admin.report"),
+        "the non-staff group owner received a staff report: {owner_notifs}"
     );
 }

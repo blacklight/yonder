@@ -596,7 +596,7 @@ pub async fn lookup(
         // sign-in rather than rendering "not found".
         return Err(Error::Unauthorized);
     };
-    match crate::search::resolve::lookup_fqn(&state, &username, &domain).await? {
+    match crate::search::resolve::lookup_fqn(&state, &username, &domain, false).await? {
         Some(id) => Ok(Json(public_account_entity(&state, id).await?)),
         None => Err(Error::NotFound("account".into())),
     }

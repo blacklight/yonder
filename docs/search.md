@@ -31,7 +31,7 @@ Pagination is **offset-based** — no `Link` headers.
 | Shape | Kind | Behavior |
 |---|---|---|
 | `https://…` | URL | Local/known-row lookup, then remote fetch per `resolve` |
-| `@user@domain` / `user@domain` / `!group@domain` | FQN | Exact account match, then WebFinger resolve per `resolve` |
+| `@user@domain` / `user@domain` / `!group@domain` | FQN | Exact account match, then WebFinger resolve per `resolve` (`!` restricts results to Group actors) |
 | `#tag` | Hashtag | Exact tag match (prefix in autocomplete mode) |
 | anything else | Text | Substring match across all three buckets |
 
@@ -46,6 +46,12 @@ does Yonder.
   row wins when present; otherwise WebFinger via pubby's SSRF-guarded
   client, a bare `accounts` stub upsert (shared with mention resolution
   in `activitypub::lookup`), and a `RemoteActorFetch` job to enrich it.
+  A `!`-prefixed query is community intent: it restricts account
+  results to Group actors on every path — the cached exact match never
+  surfaces a same-named user, and the WebFinger resolution binds only
+  `rel=self` links whose properties mark them `Group` (on both the
+  `acct:!name@domain` and plain `acct:name@domain` resources), failing
+  closed when no link is marked.
   Pubby answers `https://{domain}/@{username}` when WebFinger fails —
   that fabricated guess is treated as a miss: no stub row, and the
   failure is negatively cached.
@@ -82,7 +88,9 @@ does Yonder.
 - **Threadiverse permalinks**: Lemmy/PieFed comment permalinks of the
   exact numeric shape `/post/{post}/{comment}` are rewritten to
   `/comment/{comment}` and that AP spelling is fetched before the
-  original URL. `/c/{name}`, `/u/{name}`, `/post/{id}` and
+  original URL. The shape rule is host-agnostic — Yonder does not
+  require the host to identify as Lemmy or PieFed first.
+  `/c/{name}`, `/u/{name}`, `/post/{id}` and
   `/comment/{id}` pass through unchanged. When neither the rewritten
   nor original URL serves a materializable AP document, the original
   is fetched once as HTML and
@@ -101,7 +109,9 @@ does Yonder.
   and the `search` rate-limit bucket.
 - **Negative lookups** (failed fetches, unresolvable FQNs, non-entity
   or untrusted documents) are cached in Redis
-  (`search:neglookup:*`) for 10 minutes. A URL lookup whose fallback
+  (`search:neglookup:*`) for 10 minutes. Remote URL lookups are also
+  suppressed while the domain's bulk federation circuit is open, before
+  any signed or unsigned fetch is attempted. A URL lookup whose fallback
   chain is cut short by the shared 4-second deadline is not cached as a
   negative: one or more attempts may not have completed, so an immediate
   retry is allowed to resume the full chain.
@@ -110,8 +120,9 @@ does Yonder.
   group-only filter: a blocked/muted/domain-blocked or suspended actor
   is filtered even from an exact URL lookup, and a resolved Person is
   not returned by `type=groups`/`group=true`. A first-time remote group
-  resolved only through WebFinger is a `Person` type; but it never returns
-  an account not yet known to be a `Group`. The resolved status still
+  resolved only through WebFinger is stored as `Person` until the actor
+  enrichment job runs, so it is not returned by a group-only query in
+  that interim state. The resolved status still
   passes the caller visibility check before it's returned. Lookups are
   single-hit: they answer page one only (`offset > 0` → empty).
 
@@ -141,7 +152,9 @@ Every query composes:
   is a Yonder extension that folds into the accounts bucket, so
   Mastodon clients can keep using `type=accounts` unchanged. `group`
   only applies when account results are requested; with
-  `type=statuses` or `type=hashtags` it has no effect.
+  `type=statuses` or `type=hashtags` it has no effect. Group-only FQN
+  resolution uses the same fail-closed Group-only WebFinger binding as
+  a `!` query, even when the query is written in the plain `@` form.
 
 ## Matching details
 

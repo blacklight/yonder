@@ -343,6 +343,41 @@ async fn upsert_remote_account(
             .await
             .map_err(db_err)?
         {
+            // Remote acct collision fail-safe (plan §4.4 caveat 3): one
+            // acct per `(username, domain)` — typically a Lemmy-style
+            // user/community pair sharing a name. The holder keeps the
+            // acct; this actor is still stored keyed by its `actor_id`
+            // under a disambiguated username, so it stays reachable by
+            // canonical URL and group-aware WebFinger resolution but
+            // never answers the bare acct. Cached handle lookups match
+            // the stored username, so the disambiguated handle is what
+            // clients see until the unresolved Q7 remote-collision
+            // policy is decided. The collision is logged because it is
+            // the visible symptom of that policy gap.
+            let holder: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, actor_type FROM accounts \
+                 WHERE lower(username) = lower($1) \
+                   AND lower(COALESCE(domain, '')) = lower($2) \
+                   AND actor_id <> $3 \
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(&username)
+            .bind(domain)
+            .bind(actor_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+            if let Some((holder_id, holder_type)) = holder {
+                tracing::debug!(
+                    holder_account_id = holder_id,
+                    holder_actor_type = %holder_type,
+                    claimed_username = %username,
+                    domain = %domain,
+                    actor = %actor_id,
+                    colliding_actor_type = actor_data.get("type").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                    "remote acct collision: actor stored under a disambiguated username"
+                );
+            }
             username = super::lookup::free_username(pool, domain, &username, actor_id)
                 .await
                 .map_err(db_err)?;
@@ -1359,8 +1394,11 @@ impl ActivityPubStorage for PgActivityPubStorage {
 }
 
 /// Upsert a remote actor row for callers outside the trait (the
-/// `RemoteActorFetch` job, `on_activity` side-effects).
-pub(crate) async fn upsert_remote_actor_row(
+/// `RemoteActorFetch` job, `on_activity` side-effects). `pub` so the
+/// e2e suite can exercise the acct-collision fail-safe directly, but
+/// hidden because it is not part of the supported library surface.
+#[doc(hidden)]
+pub async fn upsert_remote_actor_row(
     pool: &PgPool,
     config: &crate::config::Config,
     actor_id: &str,

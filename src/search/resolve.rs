@@ -81,11 +81,15 @@ async fn remember_miss(state: &AppState, key: &str) -> Result<()> {
 /// `@user@domain` → `accounts.id` via WebFinger + stub upsert +
 /// `RemoteActorFetch` enrichment (shared with mention resolution).
 /// Call only when the fetch gates hold — the caller already checked
-/// the DB for a cached row.
+/// the DB for a cached row. `prefer_group` marks a community-aware
+/// query (`!group@domain`, or `type=groups`): the WebFinger link
+/// choice then prefers the Group actor on hosts where a user and a
+/// community share the acct.
 pub(crate) async fn lookup_fqn(
     state: &AppState,
     username: &str,
     domain: &str,
+    prefer_group: bool,
 ) -> Result<Option<i64>> {
     // `user@<this-instance>` is a local account — resolve it without
     // WebFinger (and never stub ourselves as remote).
@@ -116,7 +120,16 @@ pub(crate) async fn lookup_fqn(
     };
     // `resolve_actor_url` already filters pubby's fabricated
     // `https://{d}/@{u}` fallback, so `None` here is a genuine miss.
-    match lookup::resolve_actor_url(Some(ap), username, domain, INTERACTIVE_LOOKUP_BUDGET).await? {
+    // The group-aware variant additionally prefers the community link
+    // when the query is known to name one (`!` sigil or group-only
+    // search) — the Lemmy user/community collision case.
+    let resolved = if prefer_group {
+        lookup::resolve_group_actor_url(Some(ap), username, domain, INTERACTIVE_LOOKUP_BUDGET)
+            .await?
+    } else {
+        lookup::resolve_actor_url(Some(ap), username, domain, INTERACTIVE_LOOKUP_BUDGET).await?
+    };
+    match resolved {
         Some(actor_url) => {
             // An open remote circuit means the domain can't be fetched
             // — don't mint a stub row for it.
@@ -230,6 +243,19 @@ pub(crate) async fn lookup_url(
     }
     let key = format!("search:neglookup:url:{url}");
     if known_miss(state, &key).await? {
+        return Ok(None);
+    }
+    // An open remote circuit means the domain can't be fetched. Apply
+    // the same bulk-resolution gate as the acct path before any signed
+    // or unsigned candidate request; otherwise every interactive search
+    // can add another probe to an already failing host.
+    if crate::jobs::remote_gate::circuit_open(
+        state.dispatcher.redis(),
+        &domain,
+        crate::jobs::remote_gate::GateClass::Bulk,
+    )
+    .await
+    {
         return Ok(None);
     }
 

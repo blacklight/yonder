@@ -2000,6 +2000,57 @@ async fn bang_fqn_exact_match_finds_group() {
     }
 }
 
+/// Review-09 W-A: community intent must never surface a same-named
+/// user. A `!` exact-match query against a cached *person* returns
+/// nothing — both the index exact match and the resolution path fail
+/// closed — while the plain `@` form still resolves the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_fqn_exact_match_never_returns_a_user() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.ml', 'shared', $1, $1, 'https://lemmy.ml/u/shared/inbox', 'Person')",
+    )
+    .bind("https://lemmy.ml/u/shared")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21shared%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert!(
+        body["accounts"].as_array().unwrap().is_empty(),
+        "a `!` query must not bind the same-named user: {body}"
+    );
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40shared%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(
+        accounts.len(),
+        1,
+        "@ control must still find the user: {body}"
+    );
+    assert_eq!(accounts[0]["acct"], "shared@lemmy.ml");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_groups_returns_only_groups() {
     let _permit = harness::acquire().await;
@@ -2083,11 +2134,23 @@ async fn type_groups_returns_only_groups() {
     )
     .await;
     assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
-    // …while the unfiltered exact match still finds the person.
+    // …while the plain `@` exact match still finds the person. A `!`
+    // query with `type=accounts` returns nothing: the community sigil
+    // is explicit intent and never surfaces a same-named user
+    // (review-09 W-A).
     let (_, body) = request(
         &env.app,
         "GET",
         "/api/v2/search?q=%21selfhost%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40selfhost%40lemmy.ml&type=accounts",
         Some(&alice),
         None,
     )
@@ -2124,7 +2187,7 @@ async fn type_groups_filters_resolved_accounts() {
     let (_, body) = request(
         &env.app,
         "GET",
-        "/api/v2/search?q=%21alice%40example.com&type=accounts&resolve=true",
+        "/api/v2/search?q=%40alice%40example.com&type=accounts&resolve=true",
         Some(&alice),
         None,
     )
@@ -2240,4 +2303,66 @@ async fn html_alternate_transport_failure_is_a_miss() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
     assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+}
+
+/// Review carry-over N-1: an open bulk circuit suppresses the whole
+/// remote URL lookup chain before any signed or unsigned fetch. The
+/// hit-counting server proves the search did not probe the domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn url_lookup_skips_fetch_when_domain_circuit_is_open() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_hits = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let server_hits = server_hits.clone();
+        async move {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NOT_FOUND
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = env.state.config();
+    for _ in 0..config.jobs.remote_circuit_failure_threshold {
+        yonder::jobs::remote_gate::record_failure(
+            &env.state.redis,
+            &config.jobs,
+            "localhost",
+            yonder::jobs::remote_gate::GateClass::Bulk,
+        )
+        .await;
+    }
+    assert!(
+        yonder::jobs::remote_gate::circuit_open(
+            &env.state.redis,
+            "localhost",
+            yonder::jobs::remote_gate::GateClass::Bulk,
+        )
+        .await,
+        "the test failed to trip the bulk circuit"
+    );
+
+    let url = format!("http://localhost:{port}/posts/circuit-open");
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "an open circuit still allowed a remote URL fetch"
+    );
 }

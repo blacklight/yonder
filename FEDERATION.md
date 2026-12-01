@@ -54,6 +54,18 @@ under `/c/{name}`.
   `audience`, or in `to` (the Lemmy/Friendica form); a `cc`-only
   reference is a Mastodon-style passing mention, not a submission.
   Direct messages and passing mention-like replies are not submissions.
+- Replies map into a community only through verified thread
+  membership: the thread root must carry a `local`/`announce` association
+  and the ancestor chain must be complete. An explicit community choice
+  contradicting the thread's verified community (or made on a thread
+  with no verified community) is rejected with a validation error rather
+  than silently dropped. A bare community mention on a reply never
+  targets the community — it stays a plain mention, and targeting input
+  on replies is the explicit community picker or nothing. One
+  consequence: a local author's own post into a *remote* community
+  starts as an unverified `audience` claim, so its thread cannot take
+  community-context replies until the community echoes it back with an
+  Announce.
 
 ### Inbound trust rules
 
@@ -135,6 +147,74 @@ notification even if the object was published long ago. This never
 widens visibility — subscriber, block, mute and audience checks still
 apply — and redistribution never triggers author-inbox-only mention
 notifications or ancestor-path fetching.
+
+### Resolving remote communities
+
+`!name@domain` (in search or in a mention) is explicit community
+intent. Resolution first queries WebFinger for `acct:!name@domain` —
+the form Lemmy/PieFed use to disambiguate a community from a
+same-named user — then falls back to `acct:name@domain`. On **both**
+resources only a `rel=self` link whose `properties` type is `Group` is
+ever bound: an unmarked link is indistinguishable from the same-named
+user, so community intent fails closed rather than risking a binding
+to a person. This is safe in practice because Lemmy has marked every
+`rel=self` link with its actor type since early 2023, and PieFed
+follows the same convention. Communities on hosts that emit
+no type marker are unreachable through `!` resolution; their canonical
+URLs still resolve through ordinary URL lookup. Plain `@name@domain`
+lookups are unaffected and keep the document-order selection. The type
+marker was added to Lemmy in
+[LemmyNet/lemmy#2746](https://github.com/LemmyNet/lemmy/pull/2746)
+(commit
+[`0db3fc0`](https://github.com/LemmyNet/lemmy/commit/0db3fc0b2da1850017092d2d8cec4a97f9ada9f8),
+February 2023), resolving
+[LemmyNet/lemmy#2037](https://github.com/LemmyNet/lemmy/issues/2037).
+
+When a remote host serves a user and a community under the same acct,
+the first materialized actor keeps `name@domain`. The colliding actor
+is still stored under its canonical actor URL, but with a deterministic
+disambiguated username such as `name.2`; that disambiguated handle is
+the handle clients see. Group-aware WebFinger resolution can still find
+the community from `!name@domain`, but cached handle lookups match the
+stored username, so `!name@domain` does not bind the cached row directly
+and re-runs WebFinger before binding the canonical actor URL. This is
+the deliberate remote-collision default until the open Q7 policy is
+decided; it never makes the second actor answer the bare `@name@domain`
+acct.
+
+A community mention written with the instance's own host —
+`!name@<this-instance>` — folds into the local namespace. It resolves
+and targets the local `name` community rather than a remote row with
+`domain=<self>`.
+
+### Mastodon compatibility notes
+
+For Mastodon-family servers (and other non-group-aware ActivityPub
+implementations) the group model degrades to the account model: the
+group is a profile, a top-level group post is a status with no parent,
+and a group reply is a reply to its parent status. Group output is
+entirely `Announce` redistribution — the group actor never authors
+content itself — with two consequences worth knowing:
+
+- **Home timeline delivery works.** Mastodon home timelines include
+  boosts from followed accounts, so a Mastodon user following a Yonder
+  group sees group posts as ordinary boosted statuses attributed to
+  their original authors.
+- **Bell subscriptions never fire.** Mastodon's "notify me when this
+  account posts" subscription only triggers for original posts — never
+  for boosts or replies. This is enforced in
+  [`FeedInsertWorker#notify?`](https://github.com/mastodon/mastodon/blob/main/app/workers/feed_insert_worker.rb),
+  which returns early when the status is a reblog or a reply to someone
+  other than the author (user-facing writeup:
+  [Fedi.Tips](https://fedi.tips/how-to-be-notified-when-someone-posts-on-mastodon/)).
+  Since a group profile's output is boosts-only, a bell subscription on
+  it produces no notifications at all. This is inherent to the
+  group-as-profile mapping: Lemmy communities are also pure-announcer
+  profiles, so they are expected to expose the same behaviour. It cannot
+  be fixed at the protocol level without breaking author attribution;
+  it is documented rather than worked around.
+- **Blocking/muting/reports are account-shaped** and behave exactly as
+  they do for any other profile.
 
 ## FEP-8a8e: Events
 

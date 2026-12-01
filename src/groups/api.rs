@@ -359,6 +359,22 @@ async fn create_inner(
             return Err(Error::Validation("group ownership limit reached".into()));
         }
     }
+    // Friendly pre-check with the kind-aware message (plan §4.4 — one
+    // namespace per host): a name held by a user account reads "in use
+    // by an account", not a bare "taken". The insert below is still the
+    // uniqueness race arbiter.
+    let holder_kind: Option<String> = sqlx::query_scalar(
+        "SELECT actor_type FROM accounts \
+         WHERE lower(username) = lower($1) AND domain IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(&username)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if holder_kind.is_some() {
+        return Err(Error::Conflict(
+            crate::auth::registration::username_taken_message_for_kind(holder_kind.as_deref()),
+        ));
+    }
     // The insert itself is the uniqueness race arbiter; translating
     // the database error keeps two simultaneous creates from producing
     // a keyless partial group.

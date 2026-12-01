@@ -730,6 +730,11 @@ pub async fn notify_report(db: &PgPool, dispatcher: &Dispatcher, report_id: i64)
     else {
         return Err(Error::NotFound("report".into()));
     };
+    // Reports stay staff-only until group-scoped report access and
+    // moderation actions exist: the notification entity embeds the
+    // reporter identity and report comment, so fanning it out to group
+    // owners/moderators would disclose the full report to people who
+    // cannot currently act on it through any report surface.
     let recipients: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM accounts \
          WHERE domain IS NULL AND role IN ('admin', 'moderator') \

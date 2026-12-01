@@ -115,7 +115,85 @@ pub async fn serve(state: Arc<AppState>, req: Request) -> Response {
     } else {
         resp
     };
+    let resp = if dreq.path == "/.well-known/webfinger" {
+        inject_webfinger_profile_page(resp, &state.db).await
+    } else {
+        resp
+    };
     super::edge::apply(resp, true, anonymous)
+}
+
+/// pubby's WebFinger template uses the actor id for the
+/// `profile-page` link, but the human page lives elsewhere (`/@user`,
+/// `/c/group`). Rewrite the link to the account's stored `url` so
+/// group profiles resolve to their `/c/{username}` page (plan §5.9
+/// item 7) — and user profiles to `/@{username}` — for Mastodon-style
+/// consumers that prefer the HTML link over the AP one. Best-effort:
+/// malformed or unrewritable bodies return the original response; a
+/// body-read failure is a 500 because the original body is no longer
+/// available once consumption fails.
+async fn inject_webfinger_profile_page(resp: Response, db: &sqlx::PgPool) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    if parts.status != StatusCode::OK {
+        return Response::from_parts(parts, body);
+    }
+    let bytes = match to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let Some(self_href) = doc
+        .get("links")
+        .and_then(|v| v.as_array())
+        .and_then(|links| {
+            links.iter().find_map(|link| {
+                (link.get("rel").and_then(|v| v.as_str()) == Some("self"))
+                    .then(|| link.get("href")?.as_str().map(str::to_string))?
+            })
+        })
+    else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let profile_url: Option<String> =
+        match sqlx::query_scalar("SELECT url FROM accounts WHERE actor_id = $1 AND domain IS NULL")
+            .bind(&self_href)
+            .fetch_optional(db)
+            .await
+        {
+            Ok(row) => row.filter(|u: &String| !u.is_empty() && u != &self_href),
+            Err(e) => {
+                tracing::warn!(error = %e, "webfinger profile-page lookup failed");
+                None
+            }
+        };
+    let Some(profile_url) = profile_url else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let mut rewritten = false;
+    if let Some(links) = doc.get_mut("links").and_then(|v| v.as_array_mut()) {
+        for link in links.iter_mut() {
+            if link.get("rel").and_then(|v| v.as_str())
+                == Some("http://webfinger.net/rel/profile-page")
+            {
+                link["href"] = serde_json::json!(profile_url);
+                rewritten = true;
+            }
+        }
+    }
+    if !rewritten {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let json_bytes = serde_json::to_vec(&doc).unwrap_or_else(|_| bytes.to_vec());
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("\"{:x}\"", {
+        use sha1::{Digest as _, Sha1};
+        Sha1::digest(&json_bytes)
+    })) {
+        parts.headers.insert(header::ETAG, v);
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(json_bytes))
 }
 
 /// The exact actor-document path (`/ap/users/{username}`, no further

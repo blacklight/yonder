@@ -115,13 +115,36 @@ pub async fn search(
     match &kind {
         QueryKind::Fqn { username, domain } => {
             if wants(SearchType::Accounts) {
+                // A `!`-prefixed community query restricts account
+                // results to Group actors on every path: community
+                // intent must never surface a same-named user, whether
+                // the actor is cached locally (the exact index match)
+                // or freshly resolved (where `resolve_group_actor_url`
+                // already fails closed on unmarked links).
+                let effective;
+                let params = if params.q.trim_start().starts_with('!') && !params.groups_only {
+                    effective = SearchParams {
+                        groups_only: true,
+                        ..params.clone()
+                    };
+                    &effective
+                } else {
+                    params
+                };
                 out.account_ids = index
                     .search_accounts(&state.db, viewer, params, &kind)
                     .await?;
                 // Remote resolve only on a local miss — the cached row
                 // wins and no WebFinger is issued for known actors.
                 if out.account_ids.is_empty() && can_resolve && first_page {
-                    if let Some(id) = resolve::lookup_fqn(state, username, domain).await? {
+                    // A community-aware query (`!group@domain` or a
+                    // group-only search) prefers the Group link when
+                    // the remote acct serves both a user and a
+                    // community — the Lemmy collision shape.
+                    let prefer_group = params.groups_only || params.q.trim_start().starts_with('!');
+                    if let Some(id) =
+                        resolve::lookup_fqn(state, username, domain, prefer_group).await?
+                    {
                         if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
                             out.account_ids.push(id);
                         }

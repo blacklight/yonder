@@ -3015,7 +3015,7 @@ async fn unverified_audience_group_claim_does_not_enable_votes_or_delivery() {
         .fetch_one(&env.state.db)
         .await
         .unwrap();
-    assert_ne!(like["audience"], json!([group_actor]), "{like}");
+    assert!(like.get("audience").is_none(), "{like}");
     assert!(
         !like["cc"].as_array().unwrap().contains(&json!(group_actor)),
         "{like}"
@@ -3315,7 +3315,7 @@ async fn remote_vote_switch_selectively_federates_undo() {
         .await
         .unwrap();
     assert_eq!(like["type"], "Like");
-    assert_eq!(like["audience"], json!([group_actor]));
+    assert_eq!(like["audience"], json!(group_actor));
     assert!(like["cc"].as_array().unwrap().contains(&json!(group_actor)));
 
     // Switch to downvote. The Dislike is full fan-out; Undo{Like} is not.
@@ -3346,7 +3346,7 @@ async fn remote_vote_switch_selectively_federates_undo() {
         .await
         .unwrap();
     assert_eq!(dislike["type"], "Dislike");
-    assert_eq!(dislike["audience"], json!([group_actor]));
+    assert_eq!(dislike["audience"], json!(group_actor));
 
     let undo_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT a.activity_id, d.inbox_url FROM deliveries d \

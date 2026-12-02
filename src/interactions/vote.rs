@@ -290,10 +290,23 @@ fn build_vote(
             None,
         ),
     };
-    if !audience.is_empty() {
+    if audience.len() == 1 {
+        activity["audience"] = Value::String(audience[0].clone());
+    } else if !audience.is_empty() {
         activity["audience"] = json!(audience);
     }
     activity
+}
+
+fn canonicalize_singleton_audience(activity: &mut Value) {
+    let single = activity
+        .get("audience")
+        .and_then(Value::as_array)
+        .filter(|items| items.len() == 1)
+        .and_then(|items| items[0].as_str().map(str::to_owned));
+    if let Some(single) = single {
+        activity["audience"] = Value::String(single);
+    }
 }
 
 async fn vote_addressing(
@@ -498,9 +511,10 @@ pub async fn publish_undo_vote(
     };
     let (username, actor_id) = account_parts(ctx, account_id).await?;
     let (to, cc, audience) = vote_addressing(ctx, status, &actor_id).await?;
-    let inner = stored_activity(&ctx.db, activity_uri)
+    let mut inner = stored_activity(&ctx.db, activity_uri)
         .await?
         .unwrap_or_else(|| build_vote(kind, &actor_id, &uri, to, cc, audience, Some(activity_uri)));
+    canonicalize_singleton_audience(&mut inner);
     // No explicit addressing: `build_undo_activity` inherits the inner
     // vote's audience, which is exactly the audience the original reached.
     let undo = pubby_sdk::build_undo_activity(
@@ -529,6 +543,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn vote_serializes_a_single_audience_as_a_string() {
+        let group = "https://lemmy.example/c/rust";
+        let activity = build_vote(
+            VoteKind::Up,
+            "https://yonder.example/users/bob",
+            "https://lemmy.example/comment/1",
+            vec![],
+            vec![],
+            vec![group.to_string()],
+            Some("https://yonder.example/users/bob/activities/1"),
+        );
+        assert_eq!(activity["audience"], json!(group));
+    }
+
+    #[test]
+    fn undo_canonicalizes_a_legacy_singleton_audience_array() {
+        let group = "https://lemmy.example/c/rust";
+        let mut inner = json!({
+            "type": "Like",
+            "actor": "https://yonder.example/users/bob",
+            "object": "https://lemmy.example/comment/1",
+            "audience": [group],
+        });
+        canonicalize_singleton_audience(&mut inner);
+        assert_eq!(inner["audience"], json!(group));
+    }
 
     #[test]
     fn remote_policy_uses_the_matching_dimension() {

@@ -1073,6 +1073,65 @@ async fn inline_export_and_archive_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_cleanup_fails_stuck_exports_and_imports() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    register(&env, "cleanupowner", None).await;
+    let owner = account_id(&env.state, "cleanupowner").await;
+    env.state
+        .media
+        .put("imports/stuck-upload.csv", b"follows", "text/csv")
+        .await
+        .unwrap();
+    let export_id: i64 = sqlx::query_scalar(
+        "INSERT INTO archive_exports (account_id, kind, state, created_at) \
+         VALUES ($1, 'archive', 'running', now() - interval '25 hours') RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let import_id: i64 = sqlx::query_scalar(
+        "INSERT INTO archive_imports (account_id, kind, mode, state, file_key, created_at) \
+         VALUES ($1, 'following', 'merge', 'running', 'imports/stuck-upload.csv', \
+                 now() - interval '25 hours') RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    transfer::ExportCleanupJob
+        .run(&job_ctx(&env.state), &json!({}))
+        .await
+        .unwrap();
+
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT state FROM ( \
+           SELECT state, 1 AS ord FROM archive_exports WHERE id = $1 \
+           UNION ALL \
+           SELECT state, 2 AS ord FROM archive_imports WHERE id = $2 \
+         ) s ORDER BY ord",
+    )
+    .bind(export_id)
+    .bind(import_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(states, vec!["failed".to_string(), "failed".to_string()]);
+    assert!(
+        env.state
+            .media
+            .get("imports/stuck-upload.csv")
+            .await
+            .is_err(),
+        "the stuck import upload is removed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_applies_rows_and_posts_keep_source_ids() {
     let _permit = harness::acquire().await;
     let Some(env) = test_env(Config::default()).await else {

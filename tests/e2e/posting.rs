@@ -5368,6 +5368,70 @@ async fn create_local_event() {
     assert!(!has_start);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_reminder_sweep_marks_due_participant() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let organizer = register(&env.app, "remorg", "remorg@x.com").await;
+    let _participant = register(&env.app, "rempart", "rempart@x.com").await;
+    let participant_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'rempart'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let start = (chrono::Utc::now() + chrono::Duration::minutes(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&organizer),
+        Some(json!({
+            "status": "Reminder test",
+            "post_type": "event",
+            "visibility": "public",
+            "event": {
+                "start_time": start,
+                "timezone": "UTC",
+                "join_mode": "free",
+            }
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let status_id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "INSERT INTO event_participations (status_id, account_id, role, state, protocol) \
+         VALUES ($1, $2, 'participant', 'accepted', 'join')",
+    )
+    .bind(status_id)
+    .bind(participant_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    yonder::events::jobs::EventReminderSweepJob
+        .run(&job_ctx(&env), &json!({}))
+        .await
+        .unwrap();
+
+    let reminded: bool = sqlx::query_scalar(
+        "SELECT reminded_at IS NOT NULL FROM event_participations \
+         WHERE status_id = $1 AND account_id = $2",
+    )
+    .bind(status_id)
+    .bind(participant_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(reminded, "the due participant row is stamped");
+}
+
 /// Regression: the outbound AP `summary` carries the rendered HTML
 /// description — never the raw markdown source, because Mastodon
 /// renders the summary in place of the content for non-Note types —

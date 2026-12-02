@@ -13,6 +13,7 @@
 //! failure are not evidence of deletion.
 
 use serde_json::{json, Value};
+use sqlx::Row;
 
 use crate::{
     activitypub::{lookup, ApCore},
@@ -318,6 +319,10 @@ fn interaction_target(inner: &Value) -> Option<String> {
     object_uri(inner.get("object"))
 }
 
+/// Cache-only extraction for an announced Undo. Unlike
+/// [`undo_vote_parts`], this does not validate the embedded actor; it is
+/// used only to stale remote count snapshots, never to mutate a local
+/// vote edge.
 fn undo_target(inner: &Value) -> Option<String> {
     let object = inner.get("object")?;
     match object {
@@ -340,6 +345,166 @@ fn actor_of(inner: &Value) -> Option<String> {
         Some(Value::Object(m)) => m.get("id").and_then(|v| v.as_str()).map(str::to_string),
         _ => None,
     }
+}
+
+/// The embedded vote carried by a strict `Undo`. A bare activity URI is
+/// not actionable here: without the embedded actor and target there is
+/// nothing the announcing community can prove about the retraction.
+fn undo_vote_parts(inner: &Value) -> Option<(String, String, String, Value)> {
+    let undo_actor = actor_of(inner)?;
+    let vote = match inner.get("object") {
+        Some(vote @ Value::Object(_)) => vote.clone(),
+        _ => return None,
+    };
+    let kind = vote.get("type").and_then(|v| v.as_str())?;
+    if !matches!(kind, "Like" | "Dislike") {
+        return None;
+    }
+    let voter = actor_of(&vote)?;
+    if voter != undo_actor {
+        return None;
+    }
+    let target = object_uri(vote.get("object"))?;
+    Some((kind.to_string(), target, voter, vote))
+}
+
+/// A vote audience may be absent; when present it must name the
+/// announcing community. Additional entries do not weaken the proof —
+/// the community could simply omit them — but they do not count as a
+/// mismatch either.
+fn vote_audience_matches(inner: &Value, group: &GroupContext) -> bool {
+    let audience = context::ref_urls(inner.get("audience"));
+    audience.is_empty() || audience.iter().any(|url| url == &group.group_actor_id)
+}
+
+fn resolved_non_group_actor_data(actor_data: &Value) -> bool {
+    crate::activitypub::storage::actor_type_from_document(actor_data)
+        .is_some_and(|kind| kind != "Group")
+}
+
+async fn non_group_account(core: &ApCore, account_id: i64) -> Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE id=$1 AND actor_type <> 'Group' \
+         AND suspended_at IS NULL AND deleted_at IS NULL",
+    )
+    .bind(account_id)
+    .fetch_optional(&core.db)
+    .await
+    .map_err(Into::into)
+}
+
+/// Resolve an announced voter with stronger evidence than the ordinary
+/// direct-interaction path. A known document-backed non-group row is
+/// enough; a bare remote stub is not, because its default `Person` type
+/// may only be the schema placeholder. Unknown or unresolved actors get
+/// one bounded synchronous probe, and only a fetched non-group actor
+/// document is accepted. A failed probe drops this copy of the vote
+/// rather than trusting the asserted actor type. Self-origin voters are
+/// rejected outright: a genuine local vote is already authoritative
+/// locally, so accepting its unsigned echo would only let a community
+/// forge a local user's action.
+async fn announced_voter_account(core: &ApCore, actor_url: &str) -> Result<Option<i64>> {
+    if crate::search::resolve::same_origin(actor_url, &core.base_url) {
+        return Ok(None);
+    }
+
+    let Some(domain) = crate::activitypub::moderation::actor_domain(actor_url) else {
+        return Ok(None);
+    };
+    if crate::search::resolve::domain_suspended(&core.db, &domain).await? {
+        return Ok(None);
+    }
+
+    if let Some(row) = sqlx::query(
+        "SELECT id, actor_type, actor_data, suspended_at, deleted_at FROM accounts WHERE actor_id=$1",
+    )
+    .bind(actor_url)
+    .fetch_optional(&core.db)
+    .await?
+    {
+        if row
+            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("suspended_at")
+            .is_some()
+            || row
+                .get::<Option<chrono::DateTime<chrono::Utc>>, _>("deleted_at")
+                .is_some()
+            || row.get::<String, _>("actor_type") == "Group"
+        {
+            return Ok(None);
+        }
+        let actor_data: Value = row.get("actor_data");
+        if resolved_non_group_actor_data(&actor_data) {
+            return Ok(Some(row.get("id")));
+        }
+    }
+
+    if let lookup::RemoteFetch::Doc(fetched) = lookup::fetch_remote_object_detailed_core(
+        core,
+        actor_url,
+        std::time::Duration::from_secs(4),
+    )
+    .await?
+    {
+        let claimed_id = fetched
+            .doc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(actor_url);
+        let same_origin = crate::search::resolve::same_origin(claimed_id, &fetched.url)
+            || crate::search::resolve::same_origin(claimed_id, actor_url);
+        let actor_type = crate::activitypub::storage::actor_type_from_document(&fetched.doc);
+        if same_origin && actor_type.is_some_and(|kind| kind != "Group") {
+            if let Some(id) = crate::activitypub::storage::upsert_remote_actor_row(
+                &core.db,
+                &core.config,
+                claimed_id,
+                &fetched.doc,
+                &core.dispatcher,
+            )
+            .await?
+            {
+                return non_group_account(core, id).await;
+            }
+        } else if actor_type == Some("Group") {
+            return Ok(None);
+        }
+    }
+
+    // Preserve the ordinary asynchronous enrichment path for a future
+    // direct activity, but do not count this unproven vote.
+    let _ = lookup::upsert_remote_stub(&core.db, &core.dispatcher, &core.config, actor_url).await;
+    Ok(None)
+}
+
+/// Validate the strict trust gate for a group-redistributed vote on a
+/// local object. The announcing community must be the verified vote
+/// owner already associated with the target; the voter must resolve to
+/// usable non-group evidence; and ordinary author blocks still apply.
+async fn announced_vote_context(
+    core: &ApCore,
+    group: &GroupContext,
+    target_uri: &str,
+    voter_url: &str,
+) -> Result<Option<(posts::StatusRow, i64, crate::interactions::vote::VoteGroup)>> {
+    let Some(target) = posts::load_by_uri(&core.db, target_uri).await? else {
+        return Ok(None);
+    };
+    if !target.local || target.tombstone {
+        return Ok(None);
+    }
+    let Some(owner) = crate::interactions::vote::vote_group(&core.db, &target).await? else {
+        return Ok(None);
+    };
+    if owner.account_id != group.group_account_id || voter_url == group.group_actor_id {
+        return Ok(None);
+    }
+    let Some(voter) = announced_voter_account(core, voter_url).await? else {
+        return Ok(None);
+    };
+    if crate::interactions::is_blocked(&core.db, target.account_id, voter).await? {
+        return Ok(None);
+    }
+    Ok(Some((target, voter, owner)))
 }
 
 async fn owner_of(core: &ApCore, status: &posts::StatusRow) -> Result<Option<String>> {
@@ -377,10 +542,12 @@ fn synthetic_activity(kind: &str, actor: &str, object: Value) -> (pubby_sdk::Act
     )
 }
 
-/// Apply the non-content part of a group Announce. Likes/Dislikes only
-/// stale the cached remote counters; Update/Delete are accepted solely
-/// when the inner actor already owns the stored object, and cross-origin
-/// claims must be proven by an origin fetch.
+/// Apply the non-content part of a group Announce. Votes on remote
+/// objects still only stale the cached origin counters, while votes on a
+/// local object are applied only under the strict announced-vote trust
+/// gate. Update/Delete are accepted solely when the inner actor already
+/// owns the stored object, and cross-origin claims must be proven by an
+/// origin fetch.
 async fn ingest_interaction(
     core: &ApCore,
     announcer: &str,
@@ -390,12 +557,95 @@ async fn ingest_interaction(
 ) -> Result<()> {
     match kind {
         "Like" | "Dislike" => {
-            if let Some(target) = interaction_target(inner) {
-                mark_counts_stale(core, &target).await?;
+            if let Some(target_uri) = interaction_target(inner) {
+                let voter = actor_of(inner);
+                let applied = if vote_audience_matches(inner, group) {
+                    match voter.as_deref() {
+                        Some(voter) => {
+                            match announced_vote_context(core, group, &target_uri, voter).await? {
+                                Some((target, voter, owner)) => {
+                                    if kind == "Like" {
+                                        let inserted =
+                                            crate::interactions::vote::apply_inbound_like(
+                                                &core.db, voter, &target,
+                                            )
+                                            .await?;
+                                        if inserted {
+                                            crate::interactions::emit_notification_event(
+                                                &core.db,
+                                                &core.dispatcher,
+                                                "favourite",
+                                                voter,
+                                                Some(target.id),
+                                                target.account_id,
+                                            )
+                                            .await;
+                                        }
+                                    } else {
+                                        let mut allowed = true;
+                                        if owner.local {
+                                            let subscribed =
+                                                crate::interactions::vote::account_follows_group(
+                                                    &core.db,
+                                                    voter,
+                                                    owner.account_id,
+                                                )
+                                                .await?;
+                                            allowed = crate::interactions::vote::inbound_remote_downvote_allowed(
+                                                &owner.policy,
+                                                subscribed,
+                                            );
+                                        }
+                                        if allowed {
+                                            crate::interactions::vote::apply_inbound_dislike(
+                                                &core.db, voter, &target,
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                    true
+                                }
+                                None => false,
+                            }
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if !applied {
+                    mark_counts_stale(core, &target_uri).await?;
+                }
             }
         }
         "Undo" => {
-            if let Some(target) = undo_target(inner) {
+            if let Some((vote_kind, target_uri, voter, vote)) = undo_vote_parts(inner) {
+                let applied =
+                    if vote_audience_matches(inner, group) && vote_audience_matches(&vote, group) {
+                        match announced_vote_context(core, group, &target_uri, &voter).await? {
+                            Some((target, voter, _)) => {
+                                if vote_kind == "Like" {
+                                    crate::interactions::vote::apply_inbound_undo_like(
+                                        &core.db, voter, &target,
+                                    )
+                                    .await?;
+                                } else {
+                                    crate::interactions::vote::apply_inbound_undo_dislike(
+                                        &core.db, voter, &target,
+                                    )
+                                    .await?;
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                if !applied {
+                    mark_counts_stale(core, &target_uri).await?;
+                }
+            } else if let Some(target) = undo_target(inner) {
                 mark_counts_stale(core, &target).await?;
             }
         }

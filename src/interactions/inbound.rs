@@ -135,41 +135,7 @@ async fn like_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Result
     if blocked_on_target(&core.db, target.account_id, actor).await? {
         return Ok(());
     }
-    let mut tx = core.db.begin().await?;
-    super::vote::lock_pair(&mut tx, actor, target.id).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO favourites (account_id, status_id) VALUES ($1,$2) \
-         ON CONFLICT (account_id, status_id) DO NOTHING",
-    )
-    .bind(actor)
-    .bind(target.id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if inserted > 0 {
-        sqlx::query("UPDATE statuses SET favourites_count = favourites_count + 1 WHERE id = $1")
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await?;
-        // Threadiverse software treats votes as one-per-user: a new Like
-        // replaces any prior Dislike even when no Undo precedes it.
-        let removed_downvote =
-            sqlx::query("DELETE FROM downvotes WHERE account_id=$1 AND status_id=$2")
-                .bind(actor)
-                .bind(target.id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        if removed_downvote > 0 {
-            sqlx::query(
-                "UPDATE statuses SET downvotes_count = GREATEST(downvotes_count - 1, 0) WHERE id=$1",
-            )
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_like(&core.db, actor, &target).await?;
     Ok(())
 }
 
@@ -201,42 +167,7 @@ async fn dislike_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Res
             }
         }
     }
-    let mut tx = core.db.begin().await?;
-    super::vote::lock_pair(&mut tx, actor, target.id).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO downvotes (account_id, status_id) VALUES ($1,$2) \
-         ON CONFLICT (account_id, status_id) DO NOTHING",
-    )
-    .bind(actor)
-    .bind(target.id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if inserted > 0 {
-        sqlx::query("UPDATE statuses SET downvotes_count = downvotes_count + 1 WHERE id=$1")
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await?;
-        // Replacement semantics are symmetric: a new Dislike supersedes
-        // the actor's earlier Like even when the implementation omits
-        // the matching Undo (Lemmy does exactly this on vote switches).
-        let removed_like =
-            sqlx::query("DELETE FROM favourites WHERE account_id=$1 AND status_id=$2")
-                .bind(actor)
-                .bind(target.id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        if removed_like > 0 {
-            sqlx::query(
-                "UPDATE statuses SET favourites_count = GREATEST(favourites_count - 1, 0) WHERE id=$1",
-            )
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_dislike(&core.db, actor, &target).await?;
     Ok(())
 }
 
@@ -371,22 +302,7 @@ async fn undo_like_inbound(core: &ApCore, activity: &Activity, inner: &Value) ->
     let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
         return Ok(());
     };
-    let mut tx = core.db.begin().await?;
-    let removed = sqlx::query("DELETE FROM favourites WHERE account_id = $1 AND status_id = $2")
-        .bind(actor)
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if removed > 0 {
-        sqlx::query(
-            "UPDATE statuses SET favourites_count = GREATEST(favourites_count - 1, 0) WHERE id = $1",
-        )
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_undo_like(&core.db, actor, &target).await?;
     Ok(())
 }
 
@@ -400,22 +316,7 @@ async fn undo_dislike_inbound(core: &ApCore, activity: &Activity, inner: &Value)
     let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
         return Ok(());
     };
-    let mut tx = core.db.begin().await?;
-    let removed = sqlx::query("DELETE FROM downvotes WHERE account_id=$1 AND status_id=$2")
-        .bind(actor)
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if removed > 0 {
-        sqlx::query(
-            "UPDATE statuses SET downvotes_count = GREATEST(downvotes_count - 1, 0) WHERE id=$1",
-        )
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_undo_dislike(&core.db, actor, &target).await?;
     Ok(())
 }
 

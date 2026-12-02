@@ -247,6 +247,141 @@ pub async fn adjust_display_counts(
     Ok(())
 }
 
+pub(crate) async fn apply_inbound_like(
+    db: &PgPool,
+    actor: i64,
+    target: &StatusRow,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    lock_pair(&mut tx, actor, target.id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO favourites (account_id, status_id) VALUES ($1,$2) \
+         ON CONFLICT (account_id, status_id) DO NOTHING",
+    )
+    .bind(actor)
+    .bind(target.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted > 0 {
+        sqlx::query("UPDATE statuses SET favourites_count = favourites_count + 1 WHERE id = $1")
+            .bind(target.id)
+            .execute(&mut *tx)
+            .await?;
+        // Threadiverse software treats votes as one-per-user: a new Like
+        // replaces any prior Dislike even when no Undo precedes it.
+        let removed_downvote =
+            sqlx::query("DELETE FROM downvotes WHERE account_id=$1 AND status_id=$2")
+                .bind(actor)
+                .bind(target.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed_downvote > 0 {
+            sqlx::query(
+                "UPDATE statuses SET downvotes_count = GREATEST(downvotes_count - 1, 0) WHERE id=$1",
+            )
+            .bind(target.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(inserted > 0)
+}
+
+pub(crate) async fn apply_inbound_dislike(
+    db: &PgPool,
+    actor: i64,
+    target: &StatusRow,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    lock_pair(&mut tx, actor, target.id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO downvotes (account_id, status_id) VALUES ($1,$2) \
+         ON CONFLICT (account_id, status_id) DO NOTHING",
+    )
+    .bind(actor)
+    .bind(target.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted > 0 {
+        sqlx::query("UPDATE statuses SET downvotes_count = downvotes_count + 1 WHERE id=$1")
+            .bind(target.id)
+            .execute(&mut *tx)
+            .await?;
+        // Replacement semantics are symmetric: a new Dislike supersedes
+        // the actor's earlier Like even when the implementation omits
+        // the matching Undo (Lemmy does exactly this on vote switches).
+        let removed_like =
+            sqlx::query("DELETE FROM favourites WHERE account_id=$1 AND status_id=$2")
+                .bind(actor)
+                .bind(target.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed_like > 0 {
+            sqlx::query(
+                "UPDATE statuses SET favourites_count = GREATEST(favourites_count - 1, 0) WHERE id=$1",
+            )
+            .bind(target.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(inserted > 0)
+}
+
+pub(crate) async fn apply_inbound_undo_like(
+    db: &PgPool,
+    actor: i64,
+    target: &StatusRow,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let removed = sqlx::query("DELETE FROM favourites WHERE account_id = $1 AND status_id = $2")
+        .bind(actor)
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if removed > 0 {
+        sqlx::query(
+            "UPDATE statuses SET favourites_count = GREATEST(favourites_count - 1, 0) WHERE id = $1",
+        )
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(removed > 0)
+}
+
+pub(crate) async fn apply_inbound_undo_dislike(
+    db: &PgPool,
+    actor: i64,
+    target: &StatusRow,
+) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let removed = sqlx::query("DELETE FROM downvotes WHERE account_id=$1 AND status_id=$2")
+        .bind(actor)
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if removed > 0 {
+        sqlx::query(
+            "UPDATE statuses SET downvotes_count = GREATEST(downvotes_count - 1, 0) WHERE id=$1",
+        )
+        .bind(target.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(removed > 0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoteKind {
     Up,

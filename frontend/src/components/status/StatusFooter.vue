@@ -3,13 +3,14 @@ import { ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   bookmark,
+  downvote,
   favourite,
   reblog,
   unbookmark,
+  undownvote,
   unfavourite,
   unreblog,
 } from "@/api/statuses";
-import { ApiError } from "@/api/errors";
 import { FontAwesomeIcon } from "@/icons";
 import { useAuthStore } from "@/stores/auth";
 import type { Status } from "@/api/entities";
@@ -23,9 +24,10 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const auth = useAuthStore();
 const busy = ref(false);
+const actionError = ref<string | null>(null);
 
 // Optimistic toggle: flip the flag/counter locally, roll back on
-// ApiError. `st` aliases the timeline store's reactive entity, so
+// failure. `st` aliases the timeline store's reactive entity, so
 // writes through it update every card sharing the row.
 async function toggle(
   flag: "favourited" | "reblogged" | "bookmarked",
@@ -36,6 +38,7 @@ async function toggle(
 ) {
   if (busy.value) return;
   busy.value = true;
+  actionError.value = null;
   const st = props.status;
   const was = st[flag];
   st[flag] = !was;
@@ -45,14 +48,41 @@ async function toggle(
   try {
     await (was ? off : on)(st.id);
   } catch (e) {
-    if (e instanceof ApiError) {
-      st[flag] = was;
-      if (count !== null) {
-        st[count] += was ? 1 : -1;
-      }
-    } else {
-      throw e;
+    st[flag] = was;
+    if (count !== null) {
+      st[count] += was ? 1 : -1;
     }
+    actionError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** Arrow-score voting. Upvotes are Mastodon favourites; downvotes use
+ * the Yonder extension. The response entity carries the authoritative
+ * `yonder.votes` block and replaces the optimistic-free local copy. */
+async function vote(direction: 1 | -1) {
+  if (busy.value) return;
+  const st = props.status;
+  const votes = st.yonder?.votes;
+  if (!votes) return;
+  busy.value = true;
+  actionError.value = null;
+  try {
+    const updated =
+      direction === 1
+        ? votes.my_vote === 1
+          ? await unfavourite(st.id)
+          : await favourite(st.id)
+        : votes.my_vote === -1
+          ? await undownvote(st.id)
+          : await downvote(st.id);
+    if (updated.yonder?.votes)
+      st.yonder = { ...st.yonder, votes: updated.yonder.votes };
+    st.favourited = updated.favourited;
+    st.favourites_count = updated.favourites_count;
+  } catch (e) {
+    actionError.value = e instanceof Error ? e.message : String(e);
   } finally {
     busy.value = false;
   }
@@ -60,85 +90,137 @@ async function toggle(
 </script>
 
 <template>
-  <footer class="status-footer" :aria-label="t('status.actions')">
-    <button
-      type="button"
-      class="status-footer__btn"
-      :aria-label="t('status.reply')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="reply"
-      @click="emit('reply', status)"
-    >
-      <FontAwesomeIcon icon="reply" />
-      <span class="status-footer__count">{{ status.replies_count }}</span>
-    </button>
-    <button
-      type="button"
-      class="status-footer__btn"
-      :class="{ 'status-footer__btn--active': status.favourited }"
-      :aria-pressed="status.favourited"
-      :aria-label="t('status.like')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="like"
-      @click="toggle('favourited', 'favourites_count', favourite, unfavourite)"
-    >
-      <FontAwesomeIcon :icon="status.favourited ? 'heart' : ['far', 'heart']" />
-      <span class="status-footer__count">{{ status.favourites_count }}</span>
-    </button>
-    <!-- A direct status has no public surface — boosting or quoting
+  <div class="status-footer-wrap">
+    <footer class="status-footer" :aria-label="t('status.actions')">
+      <span
+        v-if="status.yonder?.votes"
+        class="status-footer__votes"
+        data-testid="vote-control"
+      >
+        <button
+          type="button"
+          class="status-footer__btn"
+          :class="{
+            'status-footer__btn--active': status.yonder.votes.my_vote === 1,
+          }"
+          :aria-pressed="status.yonder.votes.my_vote === 1"
+          :aria-label="t('status.upvote')"
+          :disabled="!auth.isLoggedIn || busy"
+          data-testid="upvote"
+          @click="vote(1)"
+        >
+          <FontAwesomeIcon icon="arrow-up" />
+        </button>
+        <span class="status-footer__score" data-testid="vote-score">
+          {{ status.yonder.votes.score }}
+        </span>
+        <button
+          type="button"
+          class="status-footer__btn"
+          :class="{
+            'status-footer__btn--active': status.yonder.votes.my_vote === -1,
+          }"
+          :aria-pressed="status.yonder.votes.my_vote === -1"
+          :aria-label="t('status.downvote')"
+          :disabled="!auth.isLoggedIn || busy"
+          data-testid="downvote"
+          @click="vote(-1)"
+        >
+          <FontAwesomeIcon icon="arrow-down" />
+        </button>
+      </span>
+      <button
+        type="button"
+        class="status-footer__btn"
+        :aria-label="t('status.reply')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="reply"
+        @click="emit('reply', status)"
+      >
+        <FontAwesomeIcon icon="reply" />
+        <span class="status-footer__count">{{ status.replies_count }}</span>
+      </button>
+      <button
+        v-if="!status.yonder?.votes"
+        type="button"
+        class="status-footer__btn"
+        :class="{ 'status-footer__btn--active': status.favourited }"
+        :aria-pressed="status.favourited"
+        :aria-label="t('status.like')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="like"
+        @click="
+          toggle('favourited', 'favourites_count', favourite, unfavourite)
+        "
+      >
+        <FontAwesomeIcon
+          :icon="status.favourited ? 'heart' : ['far', 'heart']"
+        />
+        <span class="status-footer__count">{{ status.favourites_count }}</span>
+      </button>
+      <!-- A direct status has no public surface — boosting or quoting
          it would leak a private message, so the buttons don't render
          at all (not merely disabled). -->
-    <button
-      v-if="status.visibility !== 'direct'"
-      type="button"
-      class="status-footer__btn"
-      :class="{ 'status-footer__btn--active': status.reblogged }"
-      :aria-pressed="status.reblogged"
-      :aria-label="t('status.boost')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="boost"
-      @click="toggle('reblogged', 'reblogs_count', reblog, unreblog)"
+      <button
+        v-if="status.visibility !== 'direct'"
+        type="button"
+        class="status-footer__btn"
+        :class="{ 'status-footer__btn--active': status.reblogged }"
+        :aria-pressed="status.reblogged"
+        :aria-label="t('status.boost')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="boost"
+        @click="toggle('reblogged', 'reblogs_count', reblog, unreblog)"
+      >
+        <FontAwesomeIcon icon="retweet" />
+        <span class="status-footer__count">{{ status.reblogs_count }}</span>
+      </button>
+      <button
+        v-if="status.visibility !== 'direct'"
+        type="button"
+        class="status-footer__btn"
+        :aria-label="t('status.quote')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="quote"
+        @click="emit('quote', status)"
+      >
+        <FontAwesomeIcon icon="quote-left" />
+        <span class="status-footer__count">{{ status.quotes_count }}</span>
+      </button>
+      <button
+        type="button"
+        class="status-footer__btn"
+        :aria-label="t('status.react')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="react"
+        @click="emit('react', status)"
+      >
+        <FontAwesomeIcon :icon="['far', 'face-smile']" />
+      </button>
+      <button
+        type="button"
+        class="status-footer__btn"
+        :class="{ 'status-footer__btn--active': status.bookmarked }"
+        :aria-pressed="status.bookmarked"
+        :aria-label="t('status.bookmark')"
+        :disabled="!auth.isLoggedIn"
+        data-testid="bookmark"
+        @click="toggle('bookmarked', null, bookmark, unbookmark)"
+      >
+        <FontAwesomeIcon
+          :icon="status.bookmarked ? 'bookmark' : ['far', 'bookmark']"
+        />
+      </button>
+    </footer>
+    <p
+      v-if="actionError"
+      class="status-footer__error"
+      role="alert"
+      data-testid="status-action-error"
     >
-      <FontAwesomeIcon icon="retweet" />
-      <span class="status-footer__count">{{ status.reblogs_count }}</span>
-    </button>
-    <button
-      v-if="status.visibility !== 'direct'"
-      type="button"
-      class="status-footer__btn"
-      :aria-label="t('status.quote')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="quote"
-      @click="emit('quote', status)"
-    >
-      <FontAwesomeIcon icon="quote-left" />
-      <span class="status-footer__count">{{ status.quotes_count }}</span>
-    </button>
-    <button
-      type="button"
-      class="status-footer__btn"
-      :aria-label="t('status.react')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="react"
-      @click="emit('react', status)"
-    >
-      <FontAwesomeIcon :icon="['far', 'face-smile']" />
-    </button>
-    <button
-      type="button"
-      class="status-footer__btn"
-      :class="{ 'status-footer__btn--active': status.bookmarked }"
-      :aria-pressed="status.bookmarked"
-      :aria-label="t('status.bookmark')"
-      :disabled="!auth.isLoggedIn"
-      data-testid="bookmark"
-      @click="toggle('bookmarked', null, bookmark, unbookmark)"
-    >
-      <FontAwesomeIcon
-        :icon="status.bookmarked ? 'bookmark' : ['far', 'bookmark']"
-      />
-    </button>
-  </footer>
+      {{ actionError }}
+    </p>
+  </div>
 </template>
 
 <style scoped>
@@ -172,6 +254,24 @@ async function toggle(
   cursor: default;
 }
 .status-footer__count {
+  font-size: var(--text-sm);
+}
+
+.status-footer__votes {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-end: var(--space-2);
+}
+.status-footer__score {
+  min-width: 2ch;
+  text-align: center;
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+.status-footer__error {
+  margin: var(--space-1) 0 0;
+  color: var(--danger);
   font-size: var(--text-sm);
 }
 </style>

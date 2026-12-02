@@ -90,7 +90,15 @@ const article = computed(() => shown.value.yonder?.article ?? null);
 const articleBody = computed(() => {
   const html = shownContent.value;
   const a = article.value;
-  if (!a?.title || !shown.value.account.acct.includes("@")) return html;
+  // Verified group posts store unfolded bodies — stripping their first
+  // paragraph would eat real content. Only remote non-group articles
+  // carry the folded headline prefix.
+  if (
+    !a?.title ||
+    shown.value.yonder?.group ||
+    !shown.value.account.acct.includes("@")
+  )
+    return html;
   const esc = (s: string) =>
     s
       .replace(/&/g, "&amp;")
@@ -140,6 +148,18 @@ const booster = computed(() =>
 const clampBody = computed(() => !props.expanded && !shown.value.spoiler_text);
 
 const account = computed(() => shown.value.account);
+const accountLink = computed(() =>
+  account.value.group
+    ? `/c/${encodeURIComponent(account.value.acct)}`
+    : `/@${account.value.acct}`,
+);
+const groupRef = computed(() => shown.value.yonder?.group ?? null);
+// A boost wrapper whose target could not be fetched (or is invisible
+// to the viewer) is explicitly marked by the backend; Mastodon's
+// wrapper shape otherwise erases the distinction from an empty post.
+const missingBoostTarget = computed(
+  () => shown.value.yonder?.reblog_target_missing === true,
+);
 // A reply to a direct status is itself a DM — regardless of where the
 // card renders (thread page passes `directReply`, the home timeline
 // doesn't). Going through `openReply` would seed a public reply to a
@@ -654,8 +674,15 @@ async function onReact(emoji: string) {
       {{ t("status.pinned") }}
     </p>
 
+    <p v-if="groupRef" class="status-card__group" data-testid="group-chip">
+      <FontAwesomeIcon icon="users" />
+      <router-link :to="`/c/${encodeURIComponent(groupRef.acct)}`">
+        {{ t("status.inGroup", { group: `!${groupRef.acct}` }) }}
+      </router-link>
+    </p>
+
     <header class="status-card__header">
-      <router-link :to="`/@${account.acct}`" class="status-card__author">
+      <router-link :to="accountLink" class="status-card__author">
         <Avatar
           :src="account.avatar"
           :name="account.display_name || account.username"
@@ -739,8 +766,15 @@ async function onReact(emoji: string) {
       <!-- Only the text clamps — media, quotes, polls and link
            previews always render whole, never sliced by the fade. -->
       <ShowMore :disabled="!clampBody">
+        <p
+          v-if="missingBoostTarget"
+          class="status-card__missing"
+          data-testid="missing-boost-target"
+        >
+          {{ t("status.missingBoostTarget") }}
+        </p>
         <!-- eslint-disable-next-line vue/no-v-html -->
-        <div class="status-card__content" v-html="displayedContent" />
+        <div v-else class="status-card__content" v-html="displayedContent" />
       </ShowMore>
 
       <StatusMedia
@@ -1340,6 +1374,23 @@ a.status-card__stat:hover {
   color: var(--text-faint);
   font-size: var(--text-sm);
   font-weight: bold;
+}
+
+.status-card__group {
+  margin: 0 0 var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.status-card__group a {
+  color: inherit;
+}
+.status-card__missing {
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-style: italic;
 }
 </style>
 

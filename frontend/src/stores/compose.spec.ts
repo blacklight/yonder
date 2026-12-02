@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import { useComposeStore } from "./compose";
+import { useComposeStore, type DraftEntry } from "./compose";
 import { useAuthStore } from "./auth";
 import type { Status } from "@/api/entities";
 
@@ -310,6 +310,24 @@ describe("compose store", () => {
     expect(c.draft.text).toBe("");
   });
 
+  it("unstash normalizes a legacy direct draft carrying a channel", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    localStorage.setItem(
+      "yonder.compose.stashed",
+      JSON.stringify({
+        ...c.draft,
+        visibility: "direct",
+        groupId: "20",
+        groupAcct: "rust@x.test",
+      }),
+    );
+    c.unstash();
+    expect(c.draft.visibility).toBe("direct");
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
+  });
+
   it("restores a persisted draft on a fresh store", () => {
     const c = useComposeStore();
     c.update({ text: "kept", spoilerText: "cw", cwEnabled: true });
@@ -324,6 +342,25 @@ describe("compose store", () => {
     expect(JSON.parse(localStorage.getItem("yonder.compose.draft")!).text).toBe(
       "",
     );
+  });
+
+  it("normalizes a persisted direct draft carrying a channel on load", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    localStorage.setItem(
+      "yonder.compose.draft",
+      JSON.stringify({
+        ...c.draft,
+        visibility: "direct",
+        groupId: "20",
+        groupAcct: "rust@x.test",
+      }),
+    );
+    setActivePinia(createPinia());
+    const fresh = useComposeStore();
+    expect(fresh.draft.visibility).toBe("direct");
+    expect(fresh.draft.groupId).toBeNull();
+    expect(fresh.draft.groupAcct).toBeNull();
   });
 });
 
@@ -343,6 +380,34 @@ describe("context hygiene + drafts", () => {
     expect(c.draft.seededText).toBe("");
     expect(c.draft.text).toBe("@bob@x.test a real reply");
     expect(c.contextIsLive).toBe(false);
+  });
+
+  it("clearContext preserves a group channel target", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    expect(c.hasContext).toBe(true);
+    c.clearContext();
+    expect(c.draft.groupId).toBe("20");
+    expect(c.draft.groupAcct).toBe("rust@x.test");
+    expect(c.hasContext).toBe(true);
+    expect(c.contextIsLive).toBe(false);
+  });
+
+  it("switching the visibility to direct drops the channel target", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    expect(c.draft.groupId).toBe("20");
+    c.update({ visibility: "direct" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
+  });
+
+  it("a channel target cannot be set on a direct draft", () => {
+    const c = useComposeStore();
+    c.openDirect("bob@x.test");
+    c.update({ groupId: "20", groupAcct: "rust@x.test" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
   });
 
   it("clearContext collapses a seed-only shell entirely", () => {
@@ -425,6 +490,26 @@ describe("context hygiene + drafts", () => {
     c.loadDraftEntry(id!);
     expect(c.draft.inReplyToId).toBe("10");
     expect(c.contextIsLive).toBe(true);
+  });
+
+  it("loadDraftEntry normalizes a legacy direct draft carrying a channel", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    const entry: DraftEntry = {
+      ...c.draft,
+      visibility: "direct",
+      groupId: "20",
+      groupAcct: "rust@x.test",
+      refId: "legacy",
+      id: "legacy",
+      updatedAt: new Date().toISOString(),
+    };
+    c.drafts.unshift(entry);
+    c.reset();
+    c.loadDraftEntry("legacy");
+    expect(c.draft.visibility).toBe("direct");
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
   });
 
   it("saveAsDraft refuses an empty draft", () => {

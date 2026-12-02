@@ -133,8 +133,10 @@ async fn search_inner(
                 let p = alloc(Bind::I64s(ids.to_vec()));
                 clauses.push(format!("a.id = ANY({p})"));
             }
-            // Mastodon strips a leading '@' from account queries.
-            let t = text.strip_prefix('@').unwrap_or(text);
+            // Mastodon strips a leading '@' from account queries; the
+            // Threadiverse '!' sigil is stripped the same way (the
+            // group-only filter is applied by the caller).
+            let t = text.strip_prefix(['@', '!']).unwrap_or(text);
             let prefix = is_prefix_mode(params, kind);
             let mut match_clauses = Vec::new();
             if ids.is_none() {

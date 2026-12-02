@@ -32,9 +32,24 @@ export interface Account {
   limited?: boolean;
   /** Instance-suspended — the profile renders with a tombstone badge. */
   suspended?: boolean;
+  /** Yonder extension — true when the account is a Threadiverse group
+   *  actor (`actor_type = 'Group'`). Not an upstream Mastodon field. */
+  group?: boolean;
   yonder?: {
     avatar_blurhash?: string | null;
     header_blurhash?: string | null;
+    /** Group metadata — local groups expose policy and moderator ids. */
+    group?: {
+      is_local: boolean;
+      posting_policy?: string;
+      downvote_policy?: string;
+      rules?: string | null;
+      /** Raw local bio source for the settings form (`note` is rendered
+       * HTML); remote groups are not editable through this panel. */
+      note?: string | null;
+      owner?: string;
+      moderators?: string[];
+    };
     /** Staff role — only emitted on local non-`user` accounts. */
     role?: string;
     /** Set when `moved_to_account_id` points at a gone destination. */
@@ -242,6 +257,31 @@ export interface Status {
       summary: string | null;
       cover: MediaAttachment | null;
     } | null;
+    /** Set on a boost wrapper whose target is deleted, unfetchable or
+     * not visible to the viewer; render an explicit placeholder. */
+    reblog_target_missing?: boolean;
+    /** Threadiverse group reference (`status_groups`) rendered as a
+     * channel chip; audience-only rows may be author-claimed. */
+    group?: {
+      id: string;
+      acct: string;
+      display_name: string;
+      url: string;
+      is_local: boolean;
+    } | null;
+    /** Thread root/subscription state for threadlike statuses. */
+    thread?: {
+      root_id: string;
+      following: boolean;
+      notifying: boolean;
+    } | null;
+    /** Threadiverse arrow-score state — omitted when policy-ineligible. */
+    votes?: {
+      up: number;
+      down: number;
+      score: number;
+      my_vote: -1 | 0 | 1;
+    };
     /** FEP-8a8e event metadata — present on `object_type = 'Event'`
      * statuses; `participation` is the viewer's own RSVP row. */
     event?: {
@@ -643,6 +683,8 @@ export interface InstanceEntity {
     single_user?: string | null;
     /** `events.enabled` — absent on older servers. */
     events_enabled?: boolean;
+    /** `groups.enabled` — absent on older servers. */
+    groups_enabled?: boolean;
     /** `[events.geocoding]` provider name, or null/absent when off. */
     events_geocoding?: "nominatim" | "google" | null;
     /** `[events] map_provider` — `osm` (default) or `google`. */
@@ -670,6 +712,8 @@ export interface StatusCreateBody {
     hide_totals?: boolean;
   };
   quote_id?: string;
+  /** Threadiverse target group account id (Yonder extension). */
+  group_id?: string;
   scheduled_at?: string;
   /** `note`/`article` — FEP-b2b8 long-form text. */
   post_type?: string;

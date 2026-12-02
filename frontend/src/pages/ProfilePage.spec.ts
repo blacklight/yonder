@@ -219,6 +219,27 @@ describe("ProfilePage", () => {
     expect(document.title).toBe("Profile — Yonder");
   });
 
+  it("redirects a group actor from /@… to the canonical /c/… surface", async () => {
+    vi.mocked(lookup).mockResolvedValue(
+      account({ acct: "rust@example.org", group: true }),
+    );
+    const { router } = mountWith(ProfilePage);
+    await router.push("/@rust@example.org");
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe("group-acct");
+    expect(router.currentRoute.value.params.acct).toBe("rust@example.org");
+  });
+
+  it("keeps a person account on the /@… profile surface", async () => {
+    vi.mocked(lookup).mockResolvedValue(
+      account({ acct: "alice@example.org", group: false }),
+    );
+    const { router } = mountWith(ProfilePage);
+    await router.push("/@alice@example.org");
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe("profile-acct");
+  });
+
   it("renders a raw-URL field with the scheme stripped for display", async () => {
     vi.mocked(lookup).mockResolvedValue(
       account({

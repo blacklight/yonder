@@ -1461,6 +1461,7 @@ impl StatusBatch {
         let quote_block = self.quote_block(ctx, status, viewer, depth)?;
         let emoji_reactions = self.reactions.get(&status.id).cloned().unwrap_or_default();
         let reblog_inner = !in_reblog && depth == 0;
+        let mut reblog_target_missing = false;
         let (reblog, content, spoiler, media_json, poll_json) =
             match (status.reblog_of_id, reblog_inner) {
                 (Some(orig), true) => {
@@ -1470,6 +1471,7 @@ impl StatusBatch {
                         }
                         _ => Value::Null,
                     };
+                    reblog_target_missing = nested.is_null();
                     // Mastodon renders "" for the boost wrapper's own text.
                     (
                         nested,
@@ -1677,6 +1679,12 @@ impl StatusBatch {
         entity["yonder"]["thread"] = thread_block;
         if let Some(votes) = self.votes.get(&status.id) {
             entity["yonder"]["votes"] = votes.clone();
+        }
+        // Distinguish a boost whose original is missing/invisible from an
+        // ordinary empty-looking status; clients need an explicit marker
+        // because Mastodon's wrapper shape erases `reblog_of_id`.
+        if reblog_target_missing {
+            entity["yonder"]["reblog_target_missing"] = json!(true);
         }
         Ok(entity)
     }

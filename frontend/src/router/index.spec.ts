@@ -183,3 +183,14 @@ describe("feed document route", () => {
     expect(router.resolve("/about").name).toBe("about");
   });
 });
+
+describe("group routes", () => {
+  it("resolves the directory, channel and numeric forum routes", () => {
+    expect(router.resolve("/groups").name).toBe("groups");
+    expect(router.resolve("/c/rust").name).toBe("group-acct");
+    expect(router.resolve("/c/rust@example.org").name).toBe("group-acct");
+    expect(router.resolve("/groups/42").name).toBe("group");
+    // Numeric handles still belong to the pre-existing account route.
+    expect(router.resolve("/@123").name).toBe("profile-acct");
+  });
+});

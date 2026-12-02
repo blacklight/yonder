@@ -20,6 +20,9 @@ export interface AcItem {
   labelEmojis?: EmojiRef[];
   /** Muted trailing text (e.g. `@acct`). */
   detail?: string;
+  /** Small pill that identifies a special row kind (for example a
+   * community channel among account suggestions). */
+  badge?: string;
 }
 </script>
 
@@ -208,6 +211,7 @@ watch(
           :emojis="item.labelEmojis"
         /><template v-else>{{ item.label }}</template></span
       >
+      <span v-if="item.badge" class="text-ac__badge">{{ item.badge }}</span>
       <span v-if="item.detail" class="text-ac__detail" dir="ltr">{{
         item.detail
       }}</span>
@@ -268,6 +272,15 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.text-ac__badge {
+  flex: 0 0 auto;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-full);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  line-height: 1.5;
 }
 .text-ac__detail {
   color: var(--text-muted);

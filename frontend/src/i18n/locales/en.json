@@ -24,7 +24,8 @@
     "messages": "Messages",
     "signUp": "Sign up",
     "restricted": "Your data",
-    "events": "Events"
+    "events": "Events",
+    "communities": "Communities"
   },
   "settingsNav": {
     "label": "Settings sections",
@@ -600,7 +601,11 @@
       "boosts": "Boosts",
       "quotes": "Quotes",
       "likes": "Likes"
-    }
+    },
+    "inGroup": "in {group}",
+    "missingBoostTarget": "This post could not be loaded.",
+    "upvote": "Upvote",
+    "downvote": "Downvote"
   },
   "timeline": {
     "empty": "Nothing here yet.",
@@ -731,7 +736,18 @@
     "postType_event": "Event",
     "eventRescheduleConfirm": "Changing the start time will mark this event as rescheduled. Continue?",
     "eventLocSearch": "Search address…",
-    "eventLocGeoCredit": "Geodata © OpenStreetMap contributors"
+    "eventLocGeoCredit": "Geodata © OpenStreetMap contributors",
+    "channel": "Channel",
+    "channelPickerTitle": "Choose a channel",
+    "channelEmpty": "No communities found.",
+    "channelChip": "Posting in {group}",
+    "channelRemove": "Remove channel",
+    "threadTitlePlaceholder": "Thread title",
+    "threadTitle": "Thread title",
+    "threadTitleCwPlaceholder": "Thread title (or content warning)",
+    "groupCwTitleHint": "For a community thread, this warning becomes the title when the title field is empty.",
+    "groupSuggestions": "Community suggestions",
+    "channelSearchPlaceholder": "Search communities…"
   },
   "moderation": {
     "showResolved": "Show resolved",
@@ -1071,6 +1087,7 @@
   "common": {
     "loading": "Loading…",
     "loadMore": "Load more",
+    "retry": "Retry",
     "confirm": "Confirm",
     "save": "Save",
     "delete": "Delete",
@@ -1085,7 +1102,9 @@
     "hashtags": "Hashtags",
     "signInRequired": "Sign in to search this instance.",
     "remoteHint": "Sign in to look up remote accounts and posts.",
-    "resultTypes": "Search result types"
+    "resultTypes": "Search result types",
+    "channel": "channel",
+    "channelHint": "Use !name{'@'}domain to mention a community."
   },
   "lists": {
     "empty": "Nothing here yet.",
@@ -1585,5 +1604,88 @@
     "nearClear": "Clear",
     "nearFailed": "Location unavailable",
     "empty": "No events found."
+  },
+  "groups": {
+    "title": "Communities",
+    "syntaxHint": "Use !name{'@'}domain to mention a community.",
+    "empty": "No communities found.",
+    "follow": "Follow",
+    "unfollow": "Unfollow",
+    "requested": "Requested",
+    "notify": "Notify",
+    "notificationsOn": "Notifications on",
+    "members": "{count} members",
+    "posts": "{count} posts",
+    "newThread": "New thread",
+    "forum": "Threads",
+    "forumEmpty": "No threads here yet.",
+    "notFound": "Community not found.",
+    "loadError": "The community could not be loaded.",
+    "search": "Search communities",
+    "searchPlaceholder": "Name or domain…",
+    "tabs": {
+      "communities": "Communities",
+      "threads": "Threads",
+      "label": "Community views"
+    },
+    "filters": {
+      "all": "All",
+      "local": "This instance",
+      "mine": "Mine",
+      "label": "Community filters"
+    },
+    "create": {
+      "open": "New community",
+      "title": "Create a community",
+      "username": "Username",
+      "usernameRequired": "A username is required.",
+      "usernameInvalid": "Only letters, numbers and underscores are allowed.",
+      "displayName": "Display name",
+      "bio": "Bio",
+      "rules": "Rules",
+      "locked": "Require approval to join",
+      "discoverable": "List in the directory",
+      "postingPolicy": "Who can post",
+      "submit": "Create"
+    },
+    "policy": {
+      "anyone": "Anyone",
+      "members": "Members",
+      "moderators": "Moderators"
+    },
+    "threads": {
+      "help": "Followed threads collect new replies here; enabling notifications also alerts you about each reply.",
+      "signIn": "Sign in to see your followed threads.",
+      "empty": "You are not following any threads yet.",
+      "untitled": "Untitled thread",
+      "notify": "notifications",
+      "inTimeline": "in home timeline"
+    },
+    "settings": {
+      "open": "Community settings",
+      "title": "Community settings",
+      "downvotePolicy": "Downvotes",
+      "avatar": "Avatar",
+      "header": "Header",
+      "moderators": "Moderators",
+      "remove": "Remove",
+      "addModerator": "Add moderator by handle",
+      "add": "Add",
+      "followRequests": "Follow requests",
+      "authorize": "Authorize",
+      "reject": "Reject"
+    },
+    "downvotes": {
+      "all": "Everyone",
+      "local": "Local users",
+      "subscribed": "Members",
+      "disabled": "Disabled"
+    }
+  },
+  "threads": {
+    "follow": "Follow thread",
+    "following": "Following thread",
+    "subscribe": "Subscribe to updates",
+    "subscribed": "Subscribed"
   }
 }

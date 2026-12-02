@@ -406,7 +406,7 @@ impl SearchIndex for ElasticsearchIndex {
             unreachable!()
         };
         let prefix = is_prefix_mode(params, kind);
-        let t = text.strip_prefix('@').unwrap_or(text);
+        let t = text.strip_prefix(['@', '!']).unwrap_or(text);
         match self
             .candidate_ids(&self.accounts_index(), account_query(t, prefix))
             .await

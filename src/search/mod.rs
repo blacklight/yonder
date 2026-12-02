@@ -97,6 +97,19 @@ pub async fn search(
     };
     let hide = crate::filters::apply::hide_clause(&rules);
     let index = state.search_index.clone();
+    // Community intent applies to every account-search shape, not only
+    // exact FQNs: composer autocomplete issues partial `!name` text
+    // queries, and those must rank/filter groups rather than people.
+    let effective_params;
+    let params = if params.q.trim_start().starts_with('!') && !params.groups_only {
+        effective_params = SearchParams {
+            groups_only: true,
+            ..params.clone()
+        };
+        &effective_params
+    } else {
+        params
+    };
     let kind = params::effective_kind(params, params::classify(&params.q));
     let prefix = params::is_prefix_mode(params, &kind);
     let can_resolve = caller.is_some()
@@ -120,17 +133,9 @@ pub async fn search(
                 // intent must never surface a same-named user, whether
                 // the actor is cached locally (the exact index match)
                 // or freshly resolved (where `resolve_group_actor_url`
-                // already fails closed on unmarked links).
-                let effective;
-                let params = if params.q.trim_start().starts_with('!') && !params.groups_only {
-                    effective = SearchParams {
-                        groups_only: true,
-                        ..params.clone()
-                    };
-                    &effective
-                } else {
-                    params
-                };
+                // already fails closed on unmarked links). The effective
+                // `groups_only` parameter was applied above for both
+                // exact and partial queries.
                 out.account_ids = index
                     .search_accounts(&state.db, viewer, params, &kind)
                     .await?;

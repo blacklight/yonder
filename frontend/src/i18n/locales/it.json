@@ -24,7 +24,8 @@
     "messages": "Messaggi",
     "signUp": "Registrati",
     "restricted": "I tuoi dati",
-    "events": "Eventi"
+    "events": "Eventi",
+    "communities": "Comunità"
   },
   "settingsNav": {
     "label": "Sezioni delle impostazioni",
@@ -630,7 +631,11 @@
       "boosts": "Boost",
       "quotes": "Citazioni",
       "likes": "Mi piace"
-    }
+    },
+    "inGroup": "in {group}",
+    "missingBoostTarget": "Impossibile caricare questo post.",
+    "upvote": "Voto positivo",
+    "downvote": "Voto negativo"
   },
   "timeline": {
     "empty": "Ancora niente qui.",
@@ -761,7 +766,18 @@
     "postType_event": "Evento",
     "eventRescheduleConfirm": "Cambiare l'orario di inizio segnerà l'evento come riprogrammato. Continuare?",
     "eventLocSearch": "Cerca indirizzo…",
-    "eventLocGeoCredit": "Geodati © collaboratori di OpenStreetMap"
+    "eventLocGeoCredit": "Geodati © collaboratori di OpenStreetMap",
+    "channel": "Canale",
+    "channelPickerTitle": "Scegli un canale",
+    "channelEmpty": "Nessuna comunità trovata.",
+    "channelChip": "Pubblicazione in {group}",
+    "channelRemove": "Rimuovi canale",
+    "threadTitlePlaceholder": "Titolo del thread",
+    "threadTitle": "Titolo del thread",
+    "threadTitleCwPlaceholder": "Titolo del thread (o avviso sui contenuti)",
+    "groupCwTitleHint": "In un thread di comunità, questo avviso diventa il titolo quando il campo del titolo è vuoto.",
+    "groupSuggestions": "Suggerimenti di comunità",
+    "channelSearchPlaceholder": "Cerca comunità…"
   },
   "moderation": {
     "showResolved": "Mostra risolte",
@@ -1101,6 +1117,7 @@
   "common": {
     "loading": "Caricamento…",
     "loadMore": "Carica altro",
+    "retry": "Riprova",
     "confirm": "Conferma",
     "save": "Salva",
     "delete": "Elimina",
@@ -1115,7 +1132,9 @@
     "hashtags": "Hashtag",
     "signInRequired": "Accedi per cercare in questa istanza.",
     "remoteHint": "Accedi per cercare account e post remoti.",
-    "resultTypes": "Tipi di risultati di ricerca"
+    "resultTypes": "Tipi di risultati di ricerca",
+    "channel": "canale",
+    "channelHint": "Usa !nome{'@'}dominio per menzionare una comunità."
   },
   "lists": {
     "empty": "Niente qui per ora.",
@@ -1585,5 +1604,88 @@
     "nearClear": "Azzera",
     "nearFailed": "Posizione non disponibile",
     "empty": "Nessun evento trovato."
+  },
+  "groups": {
+    "title": "Comunità",
+    "syntaxHint": "Usa !nome{'@'}dominio per menzionare una comunità.",
+    "empty": "Nessuna comunità trovata.",
+    "follow": "Segui",
+    "unfollow": "Smetti di seguire",
+    "requested": "Richiesto",
+    "notify": "Notifica",
+    "notificationsOn": "Notifiche attive",
+    "members": "{count} membri",
+    "posts": "{count} post",
+    "newThread": "Nuovo thread",
+    "forum": "Thread",
+    "forumEmpty": "Non ci sono ancora thread qui.",
+    "notFound": "Comunità non trovata.",
+    "loadError": "Impossibile caricare la community.",
+    "search": "Cerca comunità",
+    "searchPlaceholder": "Nome o dominio…",
+    "tabs": {
+      "communities": "Comunità",
+      "threads": "Thread",
+      "label": "Viste delle comunità"
+    },
+    "filters": {
+      "all": "Tutte",
+      "local": "Questa istanza",
+      "mine": "Mie",
+      "label": "Filtri delle comunità"
+    },
+    "create": {
+      "open": "Nuova comunità",
+      "title": "Crea una comunità",
+      "username": "Nome utente",
+      "usernameRequired": "Il nome utente è obbligatorio.",
+      "usernameInvalid": "Sono consentiti solo lettere, numeri e trattini bassi.",
+      "displayName": "Nome visualizzato",
+      "bio": "Biografia",
+      "rules": "Regole",
+      "locked": "Richiedi approvazione per iscriversi",
+      "discoverable": "Mostra nella directory",
+      "postingPolicy": "Chi può pubblicare",
+      "submit": "Crea"
+    },
+    "policy": {
+      "anyone": "Chiunque",
+      "members": "Membri",
+      "moderators": "Moderatori"
+    },
+    "threads": {
+      "help": "I thread seguiti raccolgono qui le nuove risposte; attivando le notifiche ricevi anche un avviso per ogni risposta.",
+      "signIn": "Accedi per vedere i thread che segui.",
+      "empty": "Non stai ancora seguendo nessun thread.",
+      "untitled": "Thread senza titolo",
+      "notify": "notifiche",
+      "inTimeline": "nella timeline principale"
+    },
+    "settings": {
+      "open": "Impostazioni della comunità",
+      "title": "Impostazioni della comunità",
+      "downvotePolicy": "Voti negativi",
+      "avatar": "Avatar",
+      "header": "Intestazione",
+      "moderators": "Moderatori",
+      "remove": "Rimuovi",
+      "addModerator": "Aggiungi moderatore tramite handle",
+      "add": "Aggiungi",
+      "followRequests": "Richieste di follow",
+      "authorize": "Autorizza",
+      "reject": "Rifiuta"
+    },
+    "downvotes": {
+      "all": "Tutti",
+      "local": "Utenti locali",
+      "subscribed": "Membri",
+      "disabled": "Disattivati"
+    }
+  },
+  "threads": {
+    "follow": "Segui thread",
+    "following": "Thread seguito",
+    "subscribe": "Iscriviti agli aggiornamenti",
+    "subscribed": "Iscritto"
   }
 }

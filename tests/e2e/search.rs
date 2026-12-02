@@ -1997,6 +1997,15 @@ async fn bang_fqn_exact_match_finds_group() {
         assert_eq!(accounts.len(), 1, "{q}: {body}");
         assert_eq!(accounts[0]["username"], "selfhost");
         assert_eq!(accounts[0]["acct"], "selfhost@lemmy.ml");
+        assert_eq!(accounts[0]["yonder"]["group"]["is_local"], false);
+        assert!(
+            accounts[0]["yonder"]["group"]
+                .as_object()
+                .unwrap()
+                .get("note")
+                .is_none(),
+            "remote groups must not expose the local-edit raw bio field: {body}"
+        );
     }
 }
 
@@ -2049,6 +2058,47 @@ async fn bang_fqn_exact_match_never_returns_a_user() {
         "@ control must still find the user: {body}"
     );
     assert_eq!(accounts[0]["acct"], "shared@lemmy.ml");
+}
+
+/// Composer autocomplete issues partial `!name` queries. The sigil is
+/// an operator, not part of the username: strip it for matching and
+/// keep community intent group-only even before the query becomes an
+/// exact FQN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_partial_account_search_matches_groups_without_the_sigil() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type)          VALUES ('lemmy.ml', 'rustaceans', $1, $1, 'https://lemmy.ml/c/rustaceans/inbox', 'Group')",
+    )
+    .bind("https://lemmy.ml/c/rustaceans")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type)          VALUES ('example.com', 'rustafarian', $1, $1, 'https://example.com/users/rustafarian/inbox', 'Person')",
+    )
+    .bind("https://example.com/users/rustafarian")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21ru&type=accounts&limit=5",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["username"], "rustaceans");
+    assert_eq!(accounts[0]["group"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

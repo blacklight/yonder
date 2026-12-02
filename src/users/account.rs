@@ -462,7 +462,7 @@ async fn load_group_meta(
         out.insert(account.id, json!({"is_local": account.domain.is_none()}));
     }
     let local_rows =
-        sqlx::query("SELECT account_id, posting_policy FROM groups WHERE account_id = ANY($1)")
+        sqlx::query("SELECT account_id, posting_policy, downvote_policy, rules FROM groups WHERE account_id = ANY($1)")
             .bind(&ids)
             .fetch_all(db)
             .await?;
@@ -470,6 +470,23 @@ async fn load_group_meta(
         let id: i64 = row.get("account_id");
         if let Some(meta) = out.get_mut(&id) {
             meta["posting_policy"] = row.get::<String, _>("posting_policy").into();
+            meta["downvote_policy"] = row.get::<String, _>("downvote_policy").into();
+            meta["rules"] = row
+                .get::<Option<String>, _>("rules")
+                .map(Into::into)
+                .unwrap_or(Value::Null);
+        }
+    }
+    // Raw bio for owner/moderator edit forms — the public `note` field is
+    // rendered HTML and must not round-trip through a textarea. Only local
+    // groups are editable through this instance, so remote groups do not
+    // expose a second copy of their stored bio here.
+    for account in accounts
+        .iter()
+        .filter(|a| a.actor_type == "Group" && a.domain.is_none())
+    {
+        if let Some(meta) = out.get_mut(&account.id) {
+            meta["note"] = account.bio.clone().map(Into::into).unwrap_or(Value::Null);
         }
     }
     let moderator_rows = sqlx::query(

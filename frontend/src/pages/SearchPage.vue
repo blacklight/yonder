@@ -46,6 +46,9 @@ const isFqnOrUrl = computed(
     /^https?:\/\//.test(q.value.trim()) ||
     /^@?[\w.]+@[\w.-]+\.[a-zA-Z]{2,}$/.test(q.value.trim()),
 );
+const hasGroupResults = computed(() =>
+  Boolean(store.results?.accounts.some((a) => a.group)),
+);
 const activeEmpty = computed(() => {
   const r = store.results;
   if (!r || store.loading) return false;
@@ -104,8 +107,12 @@ function submit() {
   else void router.push({ name: "search", query: { q: term } });
 }
 
-function goAccount(acct: string) {
-  router.push(`/@${acct}`);
+function goAccount(account: { acct: string; group?: boolean }) {
+  router.push(
+    account.group
+      ? `/c/${encodeURIComponent(account.acct)}`
+      : `/@${account.acct}`,
+  );
 }
 function goTag(name: string) {
   router.push(`/tags/${encodeURIComponent(name)}`);
@@ -188,8 +195,8 @@ watch(
           class="search__result"
           role="button"
           tabindex="0"
-          @click="goAccount(a.acct)"
-          @keydown.enter="goAccount(a.acct)"
+          @click="goAccount(a)"
+          @keydown.enter="goAccount(a)"
         >
           <Avatar :src="a.avatar" :name="a.display_name || a.acct" size="sm" />
           <span class="search__names">
@@ -198,7 +205,12 @@ watch(
                 :text="a.display_name || a.username"
                 :emojis="a.emojis"
             /></span>
-            <span class="search__acct">@{{ a.acct }}</span>
+            <span class="search__acct"
+              >{{ a.group ? "!" : "@" }}{{ a.acct }}</span
+            >
+            <span v-if="a.group" class="search__channel">{{
+              t("search.channel")
+            }}</span>
           </span>
         </li>
       </ul>
@@ -224,6 +236,13 @@ watch(
         </li>
       </ul>
       <p v-if="activeEmpty" class="search__state">{{ t("lists.empty") }}</p>
+      <p
+        v-if="hasGroupResults"
+        class="search__hint"
+        data-testid="group-syntax-hint"
+      >
+        {{ t("search.channelHint") }}
+      </p>
       <p v-if="isFqnOrUrl && !auth.isLoggedIn" class="search__hint">
         {{ t("search.remoteHint") }}
       </p>
@@ -301,5 +320,14 @@ watch(
   margin: var(--space-3) 0 0;
   color: var(--text-muted);
   font-size: var(--text-sm);
+}
+
+.search__channel {
+  align-self: flex-start;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
 }
 </style>

@@ -109,6 +109,10 @@ export interface ComposeDraft {
   replyToAcct: string | null;
   quoteId: string | null;
   quotedAcct: string | null;
+  /** Threadiverse channel target (`group_id` on submission). */
+  groupId: string | null;
+  /** Acct shown on the channel chip (`!name@domain`). */
+  groupAcct: string | null;
   scheduledAt: string | null;
   /** Saved-draft entry this working draft was loaded from. */
   refId: string | null;
@@ -143,18 +147,35 @@ function emptyDraft(): ComposeDraft {
     replyToAcct: null,
     quoteId: null,
     quotedAcct: null,
+    groupId: null,
+    groupAcct: null,
     scheduledAt: null,
     refId: null,
   };
+}
+
+/** Enforce draft-shape invariants, including for malformed or legacy
+ * persisted payloads that bypassed `update()`. */
+function normalizeDraft<T extends ComposeDraft>(draft: T): T {
+  // A direct status can't target a channel — the server rejects the
+  // pair with a 422, so the draft never carries both.
+  if (draft.visibility === "direct" && (draft.groupId || draft.groupAcct)) {
+    draft.groupId = null;
+    draft.groupAcct = null;
+  }
+  return draft;
+}
+
+function draftWithDefaults(fields: Partial<ComposeDraft>): ComposeDraft {
+  // Merge over the defaults so fields added later can't be undefined.
+  return normalizeDraft({ ...emptyDraft(), ...fields });
 }
 
 function loadDraft(): ComposeDraft {
   try {
     const raw = storageGet(DRAFT_KEY);
     if (!raw) return emptyDraft();
-    const parsed = JSON.parse(raw) as Partial<ComposeDraft>;
-    // Merge over the defaults so fields added later can't be undefined.
-    return { ...emptyDraft(), ...parsed };
+    return draftWithDefaults(JSON.parse(raw) as Partial<ComposeDraft>);
   } catch {
     return emptyDraft();
   }
@@ -185,7 +206,11 @@ function loadDrafts(): DraftEntry[] {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((e): e is DraftEntry => !!e && typeof e.id === "string")
-      .map((e) => ({ ...emptyDraft(), ...e }));
+      .map((e) => ({
+        ...draftWithDefaults(e),
+        id: e.id,
+        updatedAt: e.updatedAt,
+      }));
   } catch {
     return [];
   }
@@ -266,6 +291,7 @@ export const useComposeStore = defineStore("compose", {
       Boolean(
         s.draft.inReplyToId ||
         s.draft.quoteId ||
+        s.draft.groupId ||
         s.draft.seededText ||
         s.draft.visibility === "direct",
       ),
@@ -281,6 +307,7 @@ export const useComposeStore = defineStore("compose", {
 
     update(patch: Partial<ComposeDraft>) {
       Object.assign(this.draft, patch);
+      normalizeDraft(this.draft);
       this.persist();
     },
 
@@ -288,7 +315,9 @@ export const useComposeStore = defineStore("compose", {
      * Strip reply/quote/DM targeting — a fresh compose window must
      * never inherit another conversation's `in_reply_to_id`. Text the
      * user actually typed survives; a seed-only shell collapses
-     * fully (seeded mention line, direct visibility).
+     * fully (seeded mention line, direct visibility). A channel target
+     * survives: unlike inherited reply context, it is an explicit
+     * audience choice and remains visible on the channel chip.
      */
     clearContext() {
       const d = this.draft;
@@ -362,6 +391,20 @@ export const useComposeStore = defineStore("compose", {
       this.update({ text: `@${acct} `, seededText: `@${acct} ` });
       this.contextIsLive = true;
       this.openSignal++;
+    },
+
+    /** Thread target — a fresh public draft addressed to a group.
+     * The explicit `group_id` means no `!mention` text seed is needed. */
+    openGroup(group: { id: string; acct: string }) {
+      this.reset();
+      this.update({ groupId: group.id, groupAcct: group.acct });
+      this.contextIsLive = true;
+      this.openSignal++;
+    },
+
+    /** Clear only the channel target — the channel chip's remove action. */
+    clearGroup() {
+      this.update({ groupId: null, groupAcct: null });
     },
 
     /** Direct-message mode; seeds `@a @b ` for one or more recipients. */
@@ -500,10 +543,9 @@ export const useComposeStore = defineStore("compose", {
       if (!raw) return;
       storageRemove(STASH_KEY);
       try {
-        this.draft = {
-          ...emptyDraft(),
-          ...(JSON.parse(raw) as Partial<ComposeDraft>),
-        };
+        this.draft = draftWithDefaults(
+          JSON.parse(raw) as Partial<ComposeDraft>,
+        );
         this.persist();
         this.contextIsLive = this.hasContext;
       } catch {
@@ -539,7 +581,7 @@ export const useComposeStore = defineStore("compose", {
       const fields: Partial<DraftEntry> = { ...entry };
       delete fields.id;
       delete fields.updatedAt;
-      this.draft = { ...emptyDraft(), ...fields, refId: id };
+      this.draft = draftWithDefaults({ ...fields, refId: id });
       this.persist();
       this.contextIsLive = this.hasContext;
       this.openSignal++;

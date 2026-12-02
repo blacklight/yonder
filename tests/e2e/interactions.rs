@@ -2611,8 +2611,13 @@ async fn viewer_blocks_hide_authors_everywhere() {
     // blocked original inside it is suppressed; carol sees it whole.
     let (_, body) = request(&env.app, "GET", &boost_path, Some(&alice), None).await;
     assert!(body["reblog"].is_null(), "{body}");
+    assert_eq!(body["yonder"]["reblog_target_missing"], true, "{body}");
     let (_, body) = request(&env.app, "GET", &boost_path, Some(&carol), None).await;
     assert!(body["reblog"].is_object(), "{body}");
+    assert!(
+        body["yonder"].get("reblog_target_missing").is_none(),
+        "{body}"
+    );
 
     // Listings filter per viewer; anonymous is unaffected.
     let (_, body) = request(&env.app, "GET", &followers_path, Some(&alice), None).await;

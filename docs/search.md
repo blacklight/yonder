@@ -51,7 +51,11 @@ does Yonder.
   surfaces a same-named user, and the WebFinger resolution binds only
   `rel=self` links whose properties mark them `Group` (on both the
   `acct:!name@domain` and plain `acct:name@domain` resources), failing
-  closed when no link is marked.
+  closed when no link is marked. The same sigil rule applies to partial
+  account text queries (autocomplete): `!ru` is matched as `ru` and
+  restricted to Group actors rather than literally matching a leading
+  exclamation mark. A query consisting only of the sigil (`!`) is a
+  422 validation error rather than an empty-term all-groups search.
   Pubby answers `https://{domain}/@{username}` when WebFinger fails —
   that fabricated guess is treated as a miss: no stub row, and the
   failure is negatively cached.

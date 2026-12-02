@@ -509,6 +509,13 @@ async function resolve(): Promise<void> {
       state.value = "not-found";
       return;
     }
+    // Group actors have their canonical surface under `/c/…`; an
+    // `/@group` URL still resolves (Mastodon compatibility) but lands
+    // on the channel/forum presentation immediately.
+    if (a.group) {
+      await router.replace(`/c/${encodeURIComponent(a.acct)}`);
+      return;
+    }
     // Mastodon-style moved presentation: the old profile stays
     // rendered (with a destination banner) rather than auto-following
     // the `moved` chain — explicit navigation to the target is the

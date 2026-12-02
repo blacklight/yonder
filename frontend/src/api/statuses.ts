@@ -235,6 +235,23 @@ export function unpin(id: string): Promise<Status> {
   return postStatusAction(id, "unpin");
 }
 
+/** `POST /api/v1/yonder/statuses/{id}/downvote` — Threadiverse downvote. */
+export function downvote(id: string): Promise<Status> {
+  return request<Status>({
+    path: `/yonder/statuses/${encodeURIComponent(id)}/downvote`,
+    method: "POST",
+    body: {},
+  });
+}
+
+/** `DELETE /api/v1/yonder/statuses/{id}/downvote` — undo a downvote. */
+export function undownvote(id: string): Promise<Status> {
+  return request<Status>({
+    path: `/yonder/statuses/${encodeURIComponent(id)}/downvote`,
+    method: "DELETE",
+  });
+}
+
 function reactionPath(id: string, emoji?: string): string {
   const base = `/pleroma/statuses/${encodeURIComponent(id)}/reactions`;
   return emoji === undefined ? base : `${base}/${encodeURIComponent(emoji)}`;

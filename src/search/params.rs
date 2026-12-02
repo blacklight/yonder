@@ -76,6 +76,13 @@ pub fn parse(params: &HashMap<String, String>) -> Result<SearchParams> {
     if q.chars().count() > 512 {
         return Err(Error::Validation("search query too long".to_string()));
     }
+    // A bare community sigil strips to an empty term and would otherwise
+    // degenerate into a bounded but meaningless all-groups search.
+    if q == "!" {
+        return Err(Error::Validation(
+            "community search requires a name after '!'".to_string(),
+        ));
+    }
     // `groups` is a Yonder extension: groups are accounts, so the
     // type folds into `accounts` with the group-only restriction.
     // Mastodon clients keep using `type=accounts`.
@@ -198,6 +205,15 @@ mod tests {
             parse(&params(&[("q", "   ")])),
             Err(Error::Validation(_))
         ));
+    }
+
+    #[test]
+    fn bare_community_sigil_is_validation() {
+        assert!(matches!(
+            parse(&params(&[("q", "!")])),
+            Err(Error::Validation(_))
+        ));
+        assert!(parse(&params(&[("q", "!rust")])).is_ok());
     }
 
     #[test]

@@ -691,6 +691,25 @@ describe("ComposeBox", () => {
     expect(wrapper.find(".compose__private").exists()).toBe(true);
   });
 
+  it("keeps a persisted channel target when stale reply context is stripped", async () => {
+    mockPost();
+    const compose = useComposeStore();
+    compose.openGroup({ id: "20", acct: "rust@x.test" });
+    compose.update({ text: "channel post" });
+    // A reload leaves contextIsLive false; the standalone composer strips
+    // inherited reply context but keeps the explicit channel audience.
+    compose.contextIsLive = false;
+    const { wrapper } = mountWith(ComposeBox, {
+      props: { standalone: true },
+    });
+    await flushPromises();
+    expect(compose.draft.groupId).toBe("20");
+    expect(compose.draft.groupAcct).toBe("rust@x.test");
+    expect(wrapper.get("[data-testid='channel-chip']").text()).toContain(
+      "!rust@x.test",
+    );
+  });
+
   it("options selects are captioned and their choices carry icons", async () => {
     const { wrapper } = mountWith(ComposeBox);
     await flushPromises();

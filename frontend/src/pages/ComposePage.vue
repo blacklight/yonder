@@ -26,6 +26,7 @@ function draftLabel(d: DraftEntry): string {
     return t("compose.draftMedia", { n: d.mediaIds.length });
   if (d.inReplyToId && d.replyToAcct)
     return t("compose.draftReplyTo", { user: d.replyToAcct });
+  if (d.groupAcct) return `!${d.groupAcct}`;
   return t("compose.draftUntitled");
 }
 

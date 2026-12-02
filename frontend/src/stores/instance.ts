@@ -31,6 +31,11 @@ export const useInstanceStore = defineStore("instance", () => {
   const eventsMapProvider = computed<"osm" | "google">(
     () => entity.value?.yonder?.events_map_provider ?? "osm",
   );
+  // `groups.enabled` — absent on older servers, treated as enabled.
+  const groupsEnabled = computed(
+    () =>
+      entity.value !== null && entity.value.yonder?.groups_enabled !== false,
+  );
   let inflight: Promise<InstanceEntity | null> | null = null;
 
   /** Fetch the instance entity once; failures stay unloaded — every
@@ -50,6 +55,7 @@ export const useInstanceStore = defineStore("instance", () => {
     eventsEnabled,
     eventsGeocoding,
     eventsMapProvider,
+    groupsEnabled,
     ensure,
   };
 });

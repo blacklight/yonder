@@ -246,6 +246,9 @@ async fn create_group_provisions_group_actor_document_and_entity() {
     assert_eq!(entity["url"], json!(format!("{BASE}/c/rustaceans")));
     assert_eq!(entity["yonder"]["group"]["is_local"], true);
     assert_eq!(entity["yonder"]["group"]["posting_policy"], "members");
+    assert_eq!(entity["yonder"]["group"]["downvote_policy"], "all");
+    assert_eq!(entity["yonder"]["group"]["rules"], "Be kind");
+    assert_eq!(entity["yonder"]["group"]["note"], "A test group");
     assert!(entity["yonder"]["group"]["owner"].is_string());
 
     let group_id: i64 = entity["id"].as_str().unwrap().parse().unwrap();

@@ -89,6 +89,29 @@ export const router = createRouter({
       props: { timeline: "public", stream: "public", emptyKey: "explore" },
     },
     {
+      // Threadiverse groups directory — plus the viewer's followed
+      // threads on its second tab.
+      path: "/groups",
+      name: "groups",
+      component: () => import("@/pages/GroupsPage.vue"),
+      meta: { dynamicTitle: true },
+    },
+    {
+      // `/c/name` / `/c/name@domain` — the canonical community URL.
+      path: "/c/:acct",
+      name: "group-acct",
+      component: () => import("@/pages/GroupPage.vue"),
+      meta: { dynamicTitle: true },
+    },
+    {
+      // Numeric group route used by directory cards and API ids.
+      path: "/groups/:id(\\d+)",
+      name: "group",
+      component: () => import("@/pages/GroupPage.vue"),
+      props: { forum: true },
+      meta: { dynamicTitle: true },
+    },
+    {
       path: "/tags",
       name: "tags",
       component: () => import("@/pages/TagsPage.vue"),

@@ -293,20 +293,23 @@ onMounted(async () => {
       const s = await getStatus(edit);
       editId.value = edit;
       media.value = s.media_attachments;
+      const group = s.in_reply_to_id ? null : (s.yonder?.group ?? null);
       // A dirty draft is parked, not destroyed — restored after the
       // edit is submitted (see `unstash` in the reset path below).
       if (compose.isDirty) compose.stash();
       compose.update({
         text: s.yonder?.source ?? s.content.replace(/<[^>]+>/g, ""),
         contentType: s.yonder?.content_type ?? "text/plain",
-        postType: s.yonder?.article
-          ? "article"
-          : s.yonder?.event
-            ? "event"
-            : "note",
+        postType: group
+          ? "note"
+          : s.yonder?.article
+            ? "article"
+            : s.yonder?.event
+              ? "event"
+              : "note",
         title: s.yonder?.article?.title ?? s.yonder?.event?.name ?? "",
-        summary: s.yonder?.article?.summary ?? "",
-        coverMediaId: s.yonder?.article?.cover?.id ?? null,
+        summary: group ? "" : (s.yonder?.article?.summary ?? ""),
+        coverMediaId: group ? null : (s.yonder?.article?.cover?.id ?? null),
         event: s.yonder?.event ? eventDraftFromStatus(s) : null,
         visibility: s.visibility,
         language: s.language,
@@ -314,6 +317,8 @@ onMounted(async () => {
         cwEnabled: Boolean(s.spoiler_text),
         spoilerText: s.spoiler_text,
         mediaIds: s.media_attachments.map((m) => m.id),
+        groupId: group?.id ?? null,
+        groupAcct: group?.acct ?? null,
         // An edit never carries reply/quote context.
         inReplyToId: null,
         replyToAcct: null,
@@ -1087,6 +1092,7 @@ async function submit() {
           t("compose.channelChip", { group: `!${d.groupAcct}` })
         }}</span>
         <button
+          v-if="!editId"
           type="button"
           class="compose__banner-x"
           :aria-label="t('compose.channelRemove')"
@@ -1265,7 +1271,7 @@ async function submit() {
           :class="{ 'compose__ctl--on': isGroupTarget }"
           :aria-label="t('compose.channel')"
           :title="t('compose.channel')"
-          :disabled="Boolean(d.inReplyToId) || isDirect"
+          :disabled="Boolean(editId) || Boolean(d.inReplyToId) || isDirect"
           data-testid="channel-picker"
           @click="openChannelPicker"
         >

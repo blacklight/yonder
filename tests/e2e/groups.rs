@@ -4880,6 +4880,17 @@ async fn remote_group_announce_of_existing_local_post_upgrades_association() {
         Some("https://lemmy.example/c/roundtrip/followers"),
     )
     .await;
+    // Pubby resolves directed recipients through its actor cache. Seed
+    // the cache copy of the fixture actor so the delivery ledger proves
+    // which activities the community inbox is selected for.
+    sqlx::query(
+        "INSERT INTO actor_cache (actor_id, actor_data, fetched_at) \
+         SELECT actor_id, actor_data, now() FROM accounts WHERE id=$1",
+    )
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
     let (status, post) = post_status(
         &env.app,
         &author_token,
@@ -4910,7 +4921,7 @@ async fn remote_group_announce_of_existing_local_post_upgrades_association() {
     .await
     .unwrap();
     let object = json!({
-        "id": uri,
+        "id": uri.clone(),
         "type": "Page",
         "content": "<p>forged remote copy</p>",
         "attributedTo": author_actor,
@@ -4957,6 +4968,88 @@ async fn remote_group_announce_of_existing_local_post_upgrades_association() {
     assert_eq!(
         unchanged, html,
         "the embedded remote copy rewrote the local object"
+    );
+
+    // Updates already carry the full object and therefore preserve its
+    // audience; pin that contrasting behavior before the delete case.
+    let (status, edit) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{status_id}"),
+        Some(&author_token),
+        Some(json!({"status": "Edited local post for a remote community"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edit}");
+    let update_delivered: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+         SELECT 1 FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.type='Update' AND a.object_id=$1 AND d.inbox_url=$2)",
+    )
+    .bind(&uri)
+    .bind(format!("{group_actor}/inbox"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        update_delivered,
+        "the Update was not directed to the community inbox"
+    );
+
+    // The author's Delete must preserve the original audience even
+    // though its embedded object is only a Tombstone. Otherwise a
+    // remote community that is not one of the author's followers never
+    // receives the lifecycle activity (Lemmy then keeps the thread).
+    let create_delivered: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+         SELECT 1 FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.type='Create' AND a.object_id=$1 AND d.inbox_url=$2)",
+    )
+    .bind(&uri)
+    .bind(format!("{group_actor}/inbox"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        create_delivered,
+        "the original Create was not directed to the community inbox"
+    );
+    let (status, delete) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/statuses/{status_id}"),
+        Some(&author_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{delete}");
+    let delete_activity: Value = sqlx::query_scalar(
+        "SELECT object FROM activities \
+         WHERE type='Delete' AND object_id=$1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        delete_activity["cc"]
+            .as_array()
+            .is_some_and(|cc| cc.contains(&json!(group_actor))),
+        "delete lost the community audience: {delete_activity}"
+    );
+    let delete_delivered: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+         SELECT 1 FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.type='Delete' AND a.object_id=$1 AND d.inbox_url=$2)",
+    )
+    .bind(&uri)
+    .bind(format!("{group_actor}/inbox"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        delete_delivered,
+        "the Delete was not directed to the community inbox"
     );
 }
 

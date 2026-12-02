@@ -1383,6 +1383,7 @@ a.status-card__stat:hover {
 }
 .status-card__group a {
   color: inherit;
+  margin-inline-start: var(--space-2);
 }
 .status-card__missing {
   margin: 0;

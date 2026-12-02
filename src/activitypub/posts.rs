@@ -287,20 +287,27 @@ async fn object_group(ctx: &PostContext, status_id: i64) -> Result<Option<Object
     }))
 }
 
-/// The full object document (Note/Article/Question/Page) for a stored
-/// status — served verbatim by the object GET and embedded in
-/// Create/Update.
-pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value> {
-    let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
+struct StatusAddressing {
+    to: Vec<String>,
+    cc: Vec<String>,
+    mentions: Vec<ResolvedMention>,
+}
+
+/// The object/activity `to`/`cc` pair for a status. Delete envelopes
+/// need the same audience as the original object even though their
+/// embedded object is only a Tombstone: group actors are commonly
+/// addressed participants rather than followers of the author, and
+/// omitting them means the community never receives the lifecycle
+/// activity it must re-announce or apply.
+async fn status_addressing(
+    ctx: &PostContext,
+    status: &StatusRow,
+    actor_id: &str,
+    group: Option<&ObjectGroup>,
+) -> Result<StatusAddressing> {
     let author_followers = format!("{actor_id}/followers");
-    let group = object_group(ctx, status.id).await?;
-    // Private group posts are addressed to the community's followers
-    // collection, not the author's: membership in a locked/private
-    // community is the access list, and the author may have no follower
-    // overlap with it at all.
     let followers = if matches!(status.visibility.as_str(), "followers_only" | "private") {
         group
-            .as_ref()
             .and_then(|g| g.followers_url.clone())
             .unwrap_or_else(|| author_followers.clone())
     } else {
@@ -308,13 +315,24 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
     };
     let mentions = mention_audience(ctx, status.id).await?;
     let mention_urls = posts::mentions::mention_actor_urls(&mentions);
+    let audience = group.map(|g| g.actor_id.as_str());
+    let (to, cc) = posts::addressing(&status.visibility, &followers, &mention_urls, audience);
+    Ok(StatusAddressing { to, cc, mentions })
+}
+
+/// The full object document (Note/Article/Question/Page) for a stored
+/// status — served verbatim by the object GET and embedded in
+/// Create/Update.
+pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value> {
+    let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
+    let group = object_group(ctx, status.id).await?;
+    // Private group posts are addressed to the community's followers
+    // collection, not the author's: membership in a locked/private
+    // community is the access list, and the author may have no follower
+    // overlap with it at all.
     let audience = group.as_ref().map(|g| g.actor_id.clone());
-    let (to, cc) = posts::addressing(
-        &status.visibility,
-        &followers,
-        &mention_urls,
-        audience.as_deref(),
-    );
+    let addressing = status_addressing(ctx, status, &actor_id, group.as_ref()).await?;
+    let StatusAddressing { to, cc, mentions } = addressing;
 
     let mut object = Object::new(status.uri.clone().unwrap_or_default());
     let event = event_bundle(ctx, status).await?;
@@ -1028,7 +1046,21 @@ pub(crate) async fn delete_activity_document(
     };
     let handler = crate::activitypub::handler_for_username(ap, &username)?
         .ok_or_else(|| Error::NotFound(format!("actor {username}")))?;
-    Ok(sync_call(move || handler.outbox.build_delete_activity_obj(&uri)).await)
+    let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
+    let group = object_group(ctx, status.id).await?;
+    let addressing = status_addressing(ctx, status, &actor_id, group.as_ref()).await?;
+    Ok(sync_call(move || {
+        pubby_sdk::build_delete_activity(
+            &handler.outbox.actor_id,
+            &uri,
+            Some(addressing.to),
+            Some(addressing.cc),
+            None,
+            None,
+            None,
+        )
+    })
+    .await)
 }
 
 /// Delete → `Delete(object_uri)` to the stored audience's inboxes.

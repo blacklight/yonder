@@ -1124,40 +1124,76 @@ pub async fn publish_group_lifecycle_announce(
     Ok(())
 }
 
-/// Tombstone the local group's boost of `target` after the author's
-/// delete. The original post is already gone; removing the amplification
-/// keeps forum/home rows from pointing at a tombstone through the group.
-pub async fn tombstone_group_boost_core(
-    core: &ApCore,
-    group_account_id: i64,
+/// Tombstone every group-owned boost of `target` after the target's
+/// authoritative delete. The original post is already gone; removing the
+/// amplification keeps forum/home rows from pointing at a tombstone
+/// through a group. Ordinary user boosts are deliberately unaffected:
+/// their missing-target state is explicit API/rendering state.
+pub async fn tombstone_group_boosts_for_target(
+    ctx: &posts::PostContext,
     target_status_id: i64,
-) -> Result<()> {
-    let boost: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
+) -> Result<usize> {
+    let boost_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT b.id FROM statuses b JOIN accounts a ON a.id=b.account_id \
+         WHERE b.reblog_of_id=$1 AND NOT b.tombstone AND a.actor_type='Group' \
+         ORDER BY b.id",
     )
-    .bind(group_account_id)
     .bind(target_status_id)
-    .fetch_optional(&core.db)
+    .fetch_all(&ctx.db)
     .await?;
-    let Some((boost_id,)) = boost else {
-        return Ok(());
-    };
-    let mut tx = core.db.begin().await?;
-    sqlx::query("UPDATE statuses SET tombstone=true, updated_at=now() WHERE id=$1")
-        .bind(boost_id)
+    if boost_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut boosts = Vec::new();
+    for id in boost_ids {
+        if let Some(boost) = posts::load_any(&ctx.db, id).await? {
+            boosts.push(boost);
+        }
+    }
+    let mut tx = ctx.db.begin().await?;
+    let mut tombstoned = Vec::new();
+    for boost in boosts {
+        // The counter moves only when this tombstone transition wins —
+        // a racing Undo/Delete must not decrement the target twice.
+        let transitioned = sqlx::query(
+            "UPDATE statuses SET tombstone=true, updated_at=now() \
+             WHERE id=$1 AND NOT tombstone",
+        )
+        .bind(boost.id)
         .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE statuses SET reblogs_count=GREATEST(reblogs_count-1,0) WHERE id=$1")
-        .bind(target_status_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM status_groups WHERE status_id=$1")
-        .bind(boost_id)
-        .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        if transitioned == 0 {
+            continue;
+        }
+        sqlx::query("UPDATE statuses SET reblogs_count=GREATEST(reblogs_count-1,0) WHERE id=$1")
+            .bind(target_status_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM status_groups WHERE status_id=$1")
+            .bind(boost.id)
+            .execute(&mut *tx)
+            .await?;
+        crate::notifications::delete_for_status(&mut *tx, boost.id).await?;
+        tombstoned.push(boost);
+    }
     tx.commit().await?;
-    crate::notifications::delete_for_status(&core.db, boost_id).await?;
-    Ok(())
+
+    for boost in &tombstoned {
+        crate::search::index::enqueue_remove(&ctx.dispatcher, &ctx.config, "status", boost.id)
+            .await;
+        crate::timelines::fanout::remove_quiet(
+            &ctx.db,
+            &ctx.redis,
+            &ctx.config.timelines,
+            boost.id,
+            boost.account_id,
+        )
+        .await;
+        crate::timelines::stream::publish_delete(&ctx.db, &ctx.bus, boost).await;
+    }
+    Ok(tombstoned.len())
 }
 
 #[cfg(test)]

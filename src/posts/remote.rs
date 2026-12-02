@@ -1973,6 +1973,12 @@ async fn tombstone(core: &ApCore, activity: &pubby_sdk::Activity, object_id: &st
         .execute(&core.db)
         .await?;
     }
+    let post_ctx = crate::timelines::stream::post_ctx_for_core(core);
+    if let Err(e) =
+        crate::groups::announce::tombstone_group_boosts_for_target(&post_ctx, existing.id).await
+    {
+        tracing::warn!(status_id = existing.id, error = %e, "group boost tombstone failed");
+    }
     crate::timelines::fanout::remove_quiet(
         &core.db,
         &core.redis,

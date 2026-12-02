@@ -2427,16 +2427,13 @@ pub async fn tombstone(ctx: &PostContext, status: &StatusRow) -> Result<StatusRo
                         tracing::warn!(status_id = status.id, group_id, error = %e, "group inner Delete build failed")
                     }
                 }
-                if let Err(e) = crate::groups::announce::tombstone_group_boost_core(
-                    &ap.core, group_id, status.id,
-                )
-                .await
-                {
-                    tracing::warn!(status_id = status.id, group_id, error = %e, "group boost tombstone failed");
-                }
             }
         }
         crate::activitypub::posts::invalidate_object(ap, status.id);
+    }
+    if let Err(e) = crate::groups::announce::tombstone_group_boosts_for_target(ctx, status.id).await
+    {
+        tracing::warn!(status_id = status.id, error = %e, "group boost tombstone failed");
     }
     if status.object_type.as_deref() == Some("Event") {
         crate::activitypub::upcoming::invalidate(ctx, status.account_id).await;

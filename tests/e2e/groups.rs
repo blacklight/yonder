@@ -2679,17 +2679,33 @@ async fn local_group_post_serializes_page_and_announces() {
         "PUT",
         &format!("/api/v1/statuses/{status_id}"),
         Some(&owner),
-        Some(json!({"status": "Edited title\n\nEdited body"})),
+        Some(json!({"status": "Edited body", "title": "Edited thread title"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{edit}");
-    let edited_type: Option<String> =
-        sqlx::query_scalar("SELECT object_type FROM statuses WHERE id=$1")
+    assert_eq!(edit["yonder"]["article"]["title"], "Edited thread title");
+    let (edited_type, edited_title): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT object_type, title FROM statuses WHERE id=$1")
             .bind(status_id)
             .fetch_one(&env.state.db)
             .await
             .unwrap();
     assert_eq!(edited_type.as_deref(), Some("Page"));
+    assert_eq!(edited_title.as_deref(), Some("Edited thread title"));
+    let update_object: Value = sqlx::query_scalar(
+        "SELECT object FROM activities \
+         WHERE type='Update' AND object_id=(SELECT uri FROM statuses WHERE id=$1) \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(update_object["object"]["name"], "Edited thread title");
+    assert_eq!(
+        update_object["object"]["nameMap"]["en"],
+        "Edited thread title"
+    );
     let announce_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
     )
@@ -4950,15 +4966,14 @@ async fn remote_group_announce_of_existing_local_post_upgrades_association() {
             .await
             .unwrap();
     assert_eq!(after, "announce");
-    let boost_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+    let boost_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone",
     )
     .bind(group_id)
     .bind(status_id)
     .fetch_one(&env.state.db)
     .await
     .unwrap();
-    assert!(boost_exists);
     let unchanged: Option<String> =
         sqlx::query_scalar("SELECT content_html FROM statuses WHERE id=$1")
             .bind(status_id)
@@ -5051,6 +5066,23 @@ async fn remote_group_announce_of_existing_local_post_upgrades_association() {
         delete_delivered,
         "the Delete was not directed to the community inbox"
     );
+    let (boost_tombstoned, boost_associations, target_reblogs): (bool, i64, i32) = sqlx::query_as(
+        "SELECT b.tombstone, \
+             (SELECT COUNT(*) FROM status_groups WHERE status_id=b.id), \
+             (SELECT reblogs_count FROM statuses WHERE id=$2) \
+             FROM statuses b WHERE b.id=$1",
+    )
+    .bind(boost_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        boost_tombstoned,
+        "the remote group's boost survived the author delete"
+    );
+    assert_eq!(boost_associations, 0, "the boost kept its group row");
+    assert_eq!(target_reblogs, 0, "the boost count was not released");
 }
 
 /// Section 9 hardening: a bare remote actor stub still defaults to
@@ -5482,6 +5514,21 @@ async fn announced_delete_requires_association_and_explicit_origin_proof() {
     let (delete, raw) = announce_delete(1);
     yonder::interactions::inbound::handle(&core, &delete, &raw).unwrap();
     assert!(tombstoned(1).await, "a 410 did not delete the object");
+    let (boost_tombstoned, target_reblogs): (bool, i32) = sqlx::query_as(
+        "SELECT b.tombstone, t.reblogs_count FROM statuses b \
+         JOIN statuses t ON t.id=b.reblog_of_id \
+         WHERE b.account_id=$1 AND t.uri=$2",
+    )
+    .bind(group_id)
+    .bind(object_uri(1))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        boost_tombstoned,
+        "the group boost survived the announced author delete"
+    );
+    assert_eq!(target_reblogs, 0, "the boost count was not released");
 
     // A canonical Tombstone document is the other explicit proof.
     responses.lock().unwrap().insert(

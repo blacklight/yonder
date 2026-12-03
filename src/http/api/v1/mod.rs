@@ -486,6 +486,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::delete(groups::remove_moderator),
         )
         .route(
+            "/api/v1/yonder/groups/{id}/transfer",
+            post(groups::transfer_ownership),
+        )
+        .route(
             "/api/v1/yonder/groups/{id}/follow_requests",
             get(groups::follow_requests),
         )
@@ -1346,6 +1350,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     groups::list_moderators,
     groups::add_moderator,
     groups::remove_moderator,
+    groups::transfer_ownership,
     groups::follow_requests,
     groups::authorize_follow_request,
     groups::reject_follow_request,

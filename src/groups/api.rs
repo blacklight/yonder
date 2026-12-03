@@ -692,8 +692,185 @@ pub async fn publish_membership_activity(
     }
 }
 
-/// Add a local person as moderator; owner-only. No-op when already
-/// present. The owner row can never be downgraded through this path.
+/// Timeout for the synchronous actor probe validating a remote
+/// moderator candidate — interactive budget in the same order as
+/// search resolution, so an unreachable host cannot hold the settings
+/// form open.
+const MODERATOR_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Resolve a free-text moderator query — an acct (`user`,
+/// `@user@domain`) or an actor URL — to an account id, fetching
+/// remote actors when the interactive-resolution gates hold
+/// (`search.remote_fetch` + federation up; the caller is always
+/// authenticated here). Rows already in the database resolve without
+/// network or gates. A URL that resolves to a status rather than an
+/// account is a miss.
+pub async fn resolve_moderator_candidate(state: &AppState, query: &str) -> Result<i64> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(Error::Validation("moderator query is required".into()));
+    }
+    let fetch_remote = state.config().search.remote_fetch && state.ap.is_some();
+    if query.starts_with("https://") || query.starts_with("http://") {
+        return match crate::search::resolve::lookup_url(state, query, fetch_remote).await? {
+            Some(crate::search::resolve::ResolvedHit::Account(id)) => Ok(id),
+            _ => Err(Error::NotFound("account".into())),
+        };
+    }
+    // `!group@domain` names a community — never a moderator.
+    if query.starts_with('!') {
+        return Err(Error::Validation("invalid acct".into()));
+    }
+    // `user@<our-domain>` normalizes to the bare local handle exactly
+    // like `GET /accounts/lookup` — local rows carry `domain IS NULL`.
+    let body = query.strip_prefix('@').unwrap_or(query);
+    let normalized = match body.rsplit_once('@') {
+        Some((user, d)) if d.eq_ignore_ascii_case(&state.config().instance.domain) => {
+            user.to_string()
+        }
+        _ => query.to_string(),
+    };
+    let (username, domain) = crate::search::params::parse_acct(&normalized)?;
+    let known: Option<i64> = match &domain {
+        None => {
+            sqlx::query_scalar(
+                "SELECT id FROM accounts                  WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL",
+            )
+            .bind(&username)
+            .fetch_optional(&state.db)
+            .await?
+        }
+        Some(d) => {
+            sqlx::query_scalar(
+                "SELECT id FROM accounts                  WHERE lower(username) = lower($1) AND lower(domain) = lower($2)                    AND deleted_at IS NULL",
+            )
+            .bind(&username)
+            .bind(d)
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
+    if let Some(id) = known {
+        return Ok(id);
+    }
+    let Some(domain) = domain else {
+        return Err(Error::NotFound("account".into()));
+    };
+    if !fetch_remote {
+        return Err(Error::NotFound("account".into()));
+    }
+    // `prefer_group=false`: a user/community collision on the remote
+    // host must pick the person — communities cannot moderate.
+    match crate::search::resolve::lookup_fqn(state, &username, &domain, false).await? {
+        Some(id) => Ok(id),
+        None => Err(Error::NotFound("account".into())),
+    }
+}
+
+/// Validate a moderator candidate and return the account id the
+/// membership must bind — the input everywhere except a probe that
+/// discovers the actor's canonical id differs from the stub's: the
+/// enriched row is the correct membership target then. Local and
+/// remote accounts must be live `Person` rows. A remote row whose
+/// stored actor document carries no type evidence yet (a bare stub
+/// minted by the resolution path moments ago) is probed
+/// synchronously under [`MODERATOR_PROBE_BUDGET`]: the document must
+/// claim a same-origin `Person` actor, and the upsert enriches the
+/// row in the same step. Network in this pre-transaction phase keeps
+/// the mutating transaction itself free of remote I/O.
+async fn validate_moderator_candidate(state: &AppState, account_id: i64) -> Result<i64> {
+    let row = sqlx::query(
+        "SELECT actor_id, domain, actor_type, actor_data, suspended_at, deleted_at          FROM accounts WHERE id=$1",
+    )
+    .bind(account_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| Error::NotFound("account".into()))?;
+    if row
+        .get::<Option<chrono::DateTime<chrono::Utc>>, _>("suspended_at")
+        .is_some()
+        || row
+            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("deleted_at")
+            .is_some()
+    {
+        return Err(Error::NotFound("account".into()));
+    }
+    let actor_id: String = row.get("actor_id");
+    let domain: Option<String> = row.get("domain");
+    let actor_type: String = row.get("actor_type");
+    if domain.is_none() {
+        if actor_type != "Person" {
+            return Err(Error::Validation(
+                "only person accounts can moderate a group".into(),
+            ));
+        }
+        return Ok(account_id);
+    }
+    let actor_data: serde_json::Value = row.get("actor_data");
+    if let Some(kind) = crate::activitypub::storage::actor_type_from_document(&actor_data) {
+        if kind != "Person" {
+            return Err(Error::Validation(
+                "only person accounts can moderate a group".into(),
+            ));
+        }
+        return Ok(account_id);
+    }
+    // Unproven stub — confirm the actor document synchronously rather
+    // than trusting the schema-default `Person` column.
+    let Some(ap) = &state.ap else {
+        return Err(Error::Validation(
+            "the remote account cannot be verified while federation is disabled".into(),
+        ));
+    };
+    use crate::activitypub::lookup::RemoteFetch;
+    match crate::activitypub::lookup::fetch_remote_object_detailed_bounded(
+        ap,
+        &actor_id,
+        MODERATOR_PROBE_BUDGET,
+    )
+    .await?
+    {
+        RemoteFetch::Doc(fetched) => {
+            let claimed_id = fetched
+                .doc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&actor_id);
+            let same_origin = crate::search::resolve::same_origin(claimed_id, &fetched.url)
+                || crate::search::resolve::same_origin(claimed_id, &actor_id);
+            let kind = crate::activitypub::storage::actor_type_from_document(&fetched.doc);
+            if !same_origin || kind != Some("Person") {
+                return Err(Error::Validation(
+                    "only person accounts can moderate a group".into(),
+                ));
+            }
+            // Bind the enriched row when the canonical id differs from
+            // the stub's — otherwise the membership would key on a row
+            // that never receives the actor document.
+            let upserted = crate::activitypub::storage::upsert_remote_actor_row(
+                &state.db,
+                &state.config(),
+                claimed_id,
+                &fetched.doc,
+                &state.dispatcher,
+            )
+            .await?
+            .unwrap_or(account_id);
+            Ok(upserted)
+        }
+        RemoteFetch::Deleted { .. } | RemoteFetch::Gone => Err(Error::NotFound("account".into())),
+        RemoteFetch::RateLimited | RemoteFetch::Failed => Err(Error::Validation(
+            "the remote account could not be verified right now; try again later".into(),
+        )),
+    }
+}
+
+/// Add a person as moderator; owner-only. Local and remote accounts
+/// are both eligible — a remote moderator cannot use this instance's
+/// API, so the role is federation-visible (the moderators collection,
+/// the posting-policy bypass when their posts arrive federated)
+/// rather than locally actionable. No-op when already present. The
+/// owner row can never be downgraded through this path.
 pub async fn add_moderator(
     state: &AppState,
     group_id: i64,
@@ -701,6 +878,20 @@ pub async fn add_moderator(
     target_account_id: i64,
 ) -> Result<bool> {
     let group = load_local_group(&state.db, group_id).await?;
+    // Cheap owner pre-check before any network I/O: the probe below
+    // fetches a remote document, and unauthorized callers must not be
+    // able to trigger that. The authoritative role check re-runs under
+    // row locks inside the transaction.
+    check_role(
+        role_of(&state.db, group_id, caller_account_id)
+            .await?
+            .as_deref(),
+        true,
+    )?;
+    // Validate — and probe unproven remote stubs — before the
+    // transaction opens: the probe is bounded network I/O that must
+    // not hold a database connection or row locks.
+    let target_account_id = validate_moderator_candidate(state, target_account_id).await?;
     let mut tx = state.db.begin().await?;
     // Serialize the count+insert per group: two concurrent additions
     // otherwise read the same pre-insert count and can exceed the cap.
@@ -720,7 +911,7 @@ pub async fn add_moderator(
     // suspended account. Every view and the cap count filter suspended
     // accounts, and unsuspend restores the row (review N39).
     let target_actor_id: String = sqlx::query_scalar(
-        "SELECT actor_id FROM accounts WHERE id=$1 AND domain IS NULL AND actor_type='Person' \
+        "SELECT actor_id FROM accounts WHERE id=$1 AND actor_type='Person' \
            AND suspended_at IS NULL AND deleted_at IS NULL",
     )
     .bind(target_account_id)
@@ -804,6 +995,113 @@ pub async fn remove_moderator(
     Ok(())
 }
 
+/// Transfer ownership to a local account; the previous owner is
+/// demoted to plain moderator (their row stays — a transfer is not a
+/// removal). The admin escape hatch for a group whose owner is remote
+/// or otherwise not locally actionable: the target must be a live
+/// *local* `Person`, because ownership that cannot use this
+/// instance's API is exactly the state this path exists to fix. When
+/// the target is not yet a moderator their insert counts against the
+/// cap, exactly like an owner-driven addition. No-op (`Ok(false)`)
+/// when the target already owns the group. Publishes a membership
+/// `Add` only when the target newly joins the collection — a
+/// promotion changes ordering, not membership.
+pub async fn transfer_ownership(
+    state: &AppState,
+    group_id: i64,
+    actor_account_id: i64,
+    target_account_id: i64,
+) -> Result<bool> {
+    let group = load_local_group(&state.db, group_id).await?;
+    let target_actor_id: String = sqlx::query_scalar(
+        "SELECT actor_id FROM accounts WHERE id=$1 AND domain IS NULL AND actor_type='Person' \
+           AND suspended_at IS NULL AND deleted_at IS NULL",
+    )
+    .bind(target_account_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| {
+        Error::Validation("ownership can only transfer to a live local person".into())
+    })?;
+    let mut tx = state.db.begin().await?;
+    // Serialize against concurrent membership mutations in the same
+    // order every other membership-deleting path uses.
+    lock_member_rows(&mut tx, group_id).await?;
+    lock_live_group(&mut tx, group_id).await?;
+    let current_owner: Option<i64> = sqlx::query_scalar(
+        "SELECT account_id FROM group_moderators WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current_owner == Some(target_account_id) {
+        return Ok(false);
+    }
+    let target_is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_moderators WHERE group_account_id=$1 AND account_id=$2)",
+    )
+    .bind(group_id)
+    .bind(target_account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !target_is_member {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM group_moderators gm \
+             JOIN accounts a ON a.id = gm.account_id \
+             WHERE gm.group_account_id=$1 AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+        )
+        .bind(group_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if count >= i64::from(state.config().groups.max_moderators) {
+            return Err(Error::Validation("group moderator limit reached".into()));
+        }
+    }
+    // Demote before promoting: the unique owner index admits exactly
+    // one owner row per group, and the ordering keeps the group
+    // owned at every instant inside the transaction.
+    sqlx::query(
+        "UPDATE group_moderators SET role='moderator' WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(group_id)
+    .execute(&mut *tx)
+    .await?;
+    if target_is_member {
+        sqlx::query(
+            "UPDATE group_moderators SET role='owner' WHERE group_account_id=$1 AND account_id=$2",
+        )
+        .bind(group_id)
+        .bind(target_account_id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO group_moderators (group_account_id, account_id, role) VALUES ($1,$2,'owner')",
+        )
+        .bind(group_id)
+        .bind(target_account_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    crate::moderation::audit::record(
+        &mut *tx,
+        Some(actor_account_id),
+        "group.transfer_ownership",
+        "account",
+        Some(group_id),
+        json!({
+            "target_account_id": target_account_id,
+            "previous_owner_account_id": current_owner,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    if !target_is_member {
+        publish_membership_activity(state, &group, "Add", &target_actor_id).await;
+    }
+    Ok(true)
+}
+
 /// A group tombstoned because its owner had no active successor. The
 /// caller must publish its `Delete` before committing the owner-loss
 /// transaction: after commit pubby can no longer resolve the actor.
@@ -820,7 +1118,11 @@ pub struct OrphanedGroup {
 /// Reassign or delete every group owned by `owner_account_id` inside
 /// an existing transaction. Used before the owner is purged
 /// (deletion) or suspended (moderation): the oldest remaining active
-/// moderator becomes owner.
+/// local moderator becomes owner, falling back to the oldest active
+/// remote moderator when no local one remains — a remote owner cannot
+/// use this instance's API, so the group's settings freeze, but the
+/// forum keeps federating and the handoff stays reversible where a
+/// tombstone is not.
 ///
 /// `tombstone_orphans` controls groups with no successor. The purge
 /// passes `true`: the deletion is final, so an owner-less group is
@@ -862,12 +1164,17 @@ pub async fn reassign_owned_groups_conn(
         // delete and removal paths use. Otherwise the owner-then-successor
         // order here can close a cycle with an admin delete (review W-12).
         lock_member_rows(conn, group_id).await?;
+        // Local moderators inherit before remote ones: a remote owner
+        // cannot use this instance's API, so their ownership freezes
+        // settings, imagery and moderator management (the forum itself
+        // keeps federating). Remote successors still beat orphaning —
+        // a frozen group is reversible, a tombstone is not.
         let successor: Option<i64> = sqlx::query_scalar(
             "SELECT gm.account_id FROM group_moderators gm \
              JOIN accounts a ON a.id = gm.account_id \
              WHERE gm.group_account_id=$1 AND gm.role='moderator' \
                AND a.deleted_at IS NULL AND a.suspended_at IS NULL \
-             ORDER BY gm.created_at, gm.account_id LIMIT 1",
+             ORDER BY a.domain IS NOT NULL, gm.created_at, gm.account_id LIMIT 1",
         )
         .bind(group_id)
         .fetch_optional(&mut *conn)

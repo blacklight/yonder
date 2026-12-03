@@ -1695,6 +1695,14 @@
       "local": "Lokale Nutzer:innen",
       "subscribed": "Mitglieder",
       "disabled": "Deaktiviert"
+    },
+    "transfer": {
+      "open": "Eigentümerschaft übertragen",
+      "title": "Eigentümerschaft übertragen",
+      "help": "Übergib diese Community an ein anderes lokales Konto. Der bisherige Eigentümer bleibt Moderator.",
+      "newOwner": "Neuer Eigentümer",
+      "confirm": "Übertragen",
+      "required": "Wähle zuerst den neuen Eigentümer."
     }
   },
   "threads": {

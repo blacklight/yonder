@@ -840,6 +840,463 @@ async fn unlocked_group_autoaccepts_and_owner_loss_reassigns_oldest_moderator() 
     assert_eq!(orphan_delete_activities, 1);
 }
 
+/// Remote persons can moderate a local group: the role is accepted
+/// both by account id and by free-text query, surfaces in the API
+/// list and the FEP-1b12 collection, and rejects non-person actors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_accounts_can_moderate_local_groups() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let entity = create_group(&env.app, &owner, "remotemods", false).await;
+    let group_id: i64 = entity["id"].as_str().unwrap().parse().unwrap();
+
+    let remote_mod = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "remotemod",
+        "https://lemmy.example/u/remotemod",
+        "Person",
+        None,
+    )
+    .await;
+
+    // By account id — a fully resolved remote Person is accepted.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        Some(json!({"account_id": remote_mod.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], true);
+
+    // By free-text query — a DB-known acct resolves without network.
+    let remote_second = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "secondmod",
+        "https://lemmy.example/u/secondmod",
+        "Person",
+        None,
+    )
+    .await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        Some(json!({"query": "@secondmod@lemmy.example"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], true);
+    let row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_moderators WHERE group_account_id=$1 AND account_id=$2)",
+    )
+    .bind(group_id)
+    .bind(remote_second)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(row);
+
+    // The API list and the FEP-1b12 collection both carry the remote
+    // moderators, owner first.
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let accts: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["acct"].as_str().unwrap())
+        .collect();
+    assert_eq!(accts.len(), 3, "{accts:?}");
+    assert!(
+        accts.contains(&"remotemod@lemmy.example") && accts.contains(&"secondmod@lemmy.example"),
+        "{accts:?}"
+    );
+
+    let (status, collection) = raw_get(
+        &env.app,
+        "/ap/users/remotemods/collections/moderators",
+        "application/activity+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{collection}");
+    assert_eq!(collection["totalItems"], 3);
+    let items: Vec<&str> = collection["orderedItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        items.contains(&"https://lemmy.example/u/remotemod"),
+        "{items:?}"
+    );
+    assert!(
+        items.contains(&"https://lemmy.example/u/secondmod"),
+        "{items:?}"
+    );
+    assert_eq!(items[0], format!("{BASE}/ap/users/owner"));
+
+    // A Group actor can never moderate — the type evidence in its
+    // actor document fails validation before the insert.
+    let remote_group = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "othercommunity",
+        "https://lemmy.example/c/othercommunity",
+        "Group",
+        None,
+    )
+    .await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        Some(json!({"account_id": remote_group.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // A bare stub without resolved type evidence is probed
+    // synchronously; an unreachable host fails the addition rather
+    // than trusting the schema-default `Person` column (a dead host
+    // is `Gone` — the same 404 a genuinely missing account gets).
+    let probe_miss: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ('mod-probe.invalid','ghost','https://mod-probe.invalid/u/ghost',\
+                 'https://mod-probe.invalid/u/ghost','') RETURNING id",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        Some(json!({"account_id": probe_miss.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let ghost_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_moderators WHERE group_account_id=$1 AND account_id=$2)",
+    )
+    .bind(group_id)
+    .bind(probe_miss)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!ghost_row);
+
+    // Neither an empty body nor a neither-field body is accepted.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/moderators"),
+        Some(&owner),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// Ownership succession prefers local moderators over remote ones;
+/// a remote moderator still inherits when no local successor exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_succession_prefers_local_over_remote_moderators() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let _local_mod = register(&env.app, "localmod").await;
+    let owner_id = account_id(&env.state.db, "owner").await;
+    let local_mod_id = account_id(&env.state.db, "localmod").await;
+
+    // First group: the remote moderator was added *before* the local
+    // one — seniority alone would pick the remote, locality must win.
+    let entity = create_group(&env.app, &owner, "mixedmods", false).await;
+    let mixed_id: i64 = entity["id"].as_str().unwrap().parse().unwrap();
+    let remote_mod = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "seniormod",
+        "https://lemmy.example/u/seniormod",
+        "Person",
+        None,
+    )
+    .await;
+    yonder::groups::api::add_moderator(&env.state, mixed_id, owner_id, remote_mod)
+        .await
+        .unwrap();
+    yonder::groups::api::add_moderator(&env.state, mixed_id, owner_id, local_mod_id)
+        .await
+        .unwrap();
+
+    // Second group: only a remote moderator — they inherit rather
+    // than orphaning the group.
+    let entity = create_group(&env.app, &owner, "remoteonly", false).await;
+    let remote_only_id: i64 = entity["id"].as_str().unwrap().parse().unwrap();
+    yonder::groups::api::add_moderator(&env.state, remote_only_id, owner_id, remote_mod)
+        .await
+        .unwrap();
+
+    yonder::users::deletion::schedule_account_deletion(
+        &env.state,
+        owner_id,
+        Some(owner_id),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    yonder::users::deletion::purge_account(&job_ctx(&env.state), env.state.ap.as_ref(), owner_id)
+        .await
+        .unwrap();
+
+    let mixed_owner: i64 = sqlx::query_scalar(
+        "SELECT account_id FROM group_moderators WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(mixed_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(mixed_owner, local_mod_id);
+
+    let remote_owner: i64 = sqlx::query_scalar(
+        "SELECT account_id FROM group_moderators WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(remote_only_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(remote_owner, remote_mod);
+
+    // Neither group was tombstoned — both had a successor.
+    for id in [mixed_id, remote_only_id] {
+        let live: bool = sqlx::query_scalar("SELECT deleted_at IS NULL FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        assert!(live);
+    }
+}
+
+/// Admins can transfer ownership to a live local person — the escape
+/// hatch for a group owned by a remote account. The previous owner is
+/// demoted to moderator, the audit row commits atomically, and the
+/// cap still applies to a target outside the membership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_transfers_ownership_to_a_local_account() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let admin = register(&env.app, "admin").await;
+    let _newowner = register(&env.app, "newowner").await;
+    sqlx::query("UPDATE accounts SET role='admin' WHERE username='admin' AND domain IS NULL")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let entity = create_group(&env.app, &owner, "transferable", false).await;
+    let group_id: i64 = entity["id"].as_str().unwrap().parse().unwrap();
+    let owner_id = account_id(&env.state.db, "owner").await;
+    let newowner_id = account_id(&env.state.db, "newowner").await;
+
+    // A plain member can neither moderate nor transfer — the hand-off
+    // is owner-or-admin only.
+    let member = register(&env.app, "member").await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&member),
+        Some(json!({"account_id": newowner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The owner can hand off voluntarily — the same self-demotion the
+    // admin escape hatch applies. The hand-off target takes over, and
+    // the original owner stays on as a moderator, so transfer the
+    // group back before the remote-owner simulation below.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&owner),
+        Some(json!({"account_id": newowner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["transferred"], true);
+    let handoff_owner: i64 = sqlx::query_scalar(
+        "SELECT account_id FROM group_moderators WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(handoff_owner, newowner_id);
+    let owner_demoted: String = sqlx::query_scalar(
+        "SELECT role FROM group_moderators WHERE group_account_id=$1 AND account_id=$2",
+    )
+    .bind(group_id)
+    .bind(owner_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(owner_demoted, "moderator");
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&admin),
+        Some(json!({"account_id": owner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Simulate the frozen state: a remote account owns the group.
+    let remote_mod = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "remoteowner",
+        "https://lemmy.example/u/remoteowner",
+        "Person",
+        None,
+    )
+    .await;
+    yonder::groups::api::add_moderator(&env.state, group_id, owner_id, remote_mod)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE group_moderators SET role='moderator' WHERE group_account_id=$1 AND account_id=$2",
+    )
+    .bind(group_id)
+    .bind(owner_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE group_moderators SET role='owner' WHERE group_account_id=$1 AND account_id=$2",
+    )
+    .bind(group_id)
+    .bind(remote_mod)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    // A remote target is rejected — ownership must be locally actionable.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&admin),
+        Some(json!({"account_id": remote_mod.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // The admin escape hatch: transfer away from the frozen remote
+    // owner — they are demoted to plain moderator, and the audit row
+    // lands atomically.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&admin),
+        Some(json!({"account_id": newowner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["transferred"], true);
+    let roles: std::collections::HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT account_id, role FROM group_moderators WHERE group_account_id=$1",
+    )
+    .bind(group_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect();
+    assert_eq!(roles.len(), 3, "{roles:?}");
+    assert_eq!(roles.get(&owner_id).map(String::as_str), Some("moderator"));
+    assert_eq!(roles.get(&newowner_id).map(String::as_str), Some("owner"));
+    assert_eq!(
+        roles.get(&remote_mod).map(String::as_str),
+        Some("moderator")
+    );
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log \
+         WHERE action='group.transfer_ownership' AND target_id=$1 \
+           AND details->>'target_account_id'=$2)",
+    )
+    .bind(group_id)
+    .bind(newowner_id.to_string())
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(audited);
+
+    // A repeat transfer to the same target is a no-op.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&admin),
+        Some(json!({"account_id": newowner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["transferred"], false);
+
+    // Transfer to an existing moderator reuses their row — no new
+    // membership is minted.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/groups/{group_id}/transfer"),
+        Some(&admin),
+        Some(json!({"account_id": owner_id.to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["transferred"], true);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM group_moderators WHERE group_account_id=$1")
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 3);
+    let final_owner: i64 = sqlx::query_scalar(
+        "SELECT account_id FROM group_moderators WHERE group_account_id=$1 AND role='owner'",
+    )
+    .bind(group_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(final_owner, owner_id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_creation_policy_gates_non_admins() {
     let _permit = harness::acquire().await;
@@ -2431,7 +2888,9 @@ async fn local_group_post_serializes_page_and_announces() {
     )
     .await;
     sqlx::query(
-        "INSERT INTO follows (account_id, target_account_id, inbox, shared_inbox)          VALUES ($1,$2,'https://remote-follower.example/users/watcher/inbox',                  'https://remote-follower.example/inbox')",
+        "INSERT INTO follows (account_id, target_account_id, inbox, shared_inbox) \
+         VALUES ($1,$2,'https://remote-follower.example/users/watcher/inbox',\
+                 'https://remote-follower.example/inbox')",
     )
     .bind(remote_follower)
     .bind(group_id)
@@ -2535,7 +2994,10 @@ async fn local_group_post_serializes_page_and_announces() {
         .await
         .unwrap();
     let delivered: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT a.activity_id) FROM deliveries d JOIN activities a ON a.id=d.activity_id          WHERE a.type='Announce' AND a.actor_id=$1            AND d.inbox_url IN ('https://remote-follower.example/inbox',                                'https://remote-follower.example/users/watcher/inbox')",
+        "SELECT COUNT(DISTINCT a.activity_id) FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.type='Announce' AND a.actor_id=$1 \
+           AND d.inbox_url IN ('https://remote-follower.example/inbox', \
+                               'https://remote-follower.example/users/watcher/inbox')",
     )
     .bind(&group_actor)
     .fetch_one(&env.state.db)
@@ -2665,7 +3127,8 @@ async fn local_group_post_serializes_page_and_announces() {
     // The CW post above is group content too, so Update/Delete counts
     // are relative rather than absolute.
     let announces_before_edit: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1",
     )
     .bind(group_id)
     .fetch_one(&env.state.db)
@@ -2707,7 +3170,8 @@ async fn local_group_post_serializes_page_and_announces() {
         "Edited thread title"
     );
     let announce_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1",
     )
     .bind(group_id)
     .fetch_one(&env.state.db)
@@ -2731,7 +3195,8 @@ async fn local_group_post_serializes_page_and_announces() {
     .await;
     assert_eq!(status, StatusCode::OK, "{delete}");
     let announce_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id          WHERE a.type='Announce' AND g.id=$1",
+        "SELECT COUNT(*) FROM activities a JOIN accounts g ON g.actor_id=a.actor_id \
+         WHERE a.type='Announce' AND g.id=$1",
     )
     .bind(group_id)
     .fetch_one(&env.state.db)
@@ -2936,7 +3401,8 @@ async fn private_group_post_is_visible_and_fanned_out_to_group_followers() {
     // inserted directly so this tests visibility rather than mention
     // fan-out (a real mention would independently widen visibility).
     sqlx::query(
-        "INSERT INTO notifications (account_id, from_account_id, type, status_id)          VALUES ($1,$2,'favourite',$3)",
+        "INSERT INTO notifications (account_id, from_account_id, type, status_id) \
+         VALUES ($1,$2,'favourite',$3)",
     )
     .bind(member_id)
     .bind(owner_id)

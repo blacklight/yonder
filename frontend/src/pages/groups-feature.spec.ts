@@ -107,6 +107,7 @@ function mockGroupApi(
     downvote?: boolean;
   } = {},
   groupOver: Partial<Account> = {},
+  searchAccounts: Account[] | null = null,
 ) {
   const g = group(groupOver);
   const spy = vi
@@ -138,6 +139,8 @@ function mockGroupApi(
       }
       if (path === "/api/v1/yonder/groups/20/moderators")
         return Promise.resolve(json([]));
+      if (path === "/api/v1/yonder/groups/20/transfer")
+        return Promise.resolve(json({ ok: true, transferred: true }));
       if (path === "/api/v1/accounts/lookup") {
         if (fail.lookup)
           return Promise.resolve(json({ error: "boom" }, fail.lookup));
@@ -154,7 +157,7 @@ function mockGroupApi(
       }
       if (path === "/api/v2/search")
         return Promise.resolve(
-          json({ accounts: [g], statuses: [], hashtags: [] }),
+          json({ accounts: searchAccounts ?? [g], statuses: [], hashtags: [] }),
         );
       if (path === "/api/v1/statuses" && init?.method === "POST")
         return Promise.resolve(json(status({ id: "99" })));
@@ -275,6 +278,184 @@ describe("groups feature", () => {
     expect(body.rules).toBe("Be kind");
     expect(body.posting_policy).toBe("anyone");
     expect(body.downvote_policy).toBe("all");
+  });
+
+  it("moderator autocomplete pick submits the account id", async () => {
+    const person = {
+      id: "42",
+      username: "fabio",
+      acct: "fabio@lemmy.example",
+      display_name: "Fabio",
+      avatar: "",
+      url: "https://lemmy.example/u/fabio",
+      emojis: [],
+    } as never;
+    const { spy } = mockGroupApi({}, {}, [person]);
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    const settingsButton = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Community settings");
+    await settingsButton!.trigger("click");
+    await flushPromises();
+    const panels = document.body.querySelectorAll(".modal__panel");
+    const panel = panels[panels.length - 1];
+    const input = panel.querySelector<HTMLInputElement>(
+      ".account-pick input",
+    );
+    expect(input).toBeTruthy();
+    input!.value = "fab";
+    input!.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 350));
+    await flushPromises();
+    // The autocomplete hits the accounts search in prefix mode and
+    // never resolves remotely per keystroke.
+    const search = spy.mock.calls.find(([input]) =>
+      String(input).includes("/api/v2/search"),
+    );
+    expect(search).toBeTruthy();
+    const url = new URL(String(search![0]), location.origin);
+    expect(url.searchParams.get("type")).toBe("accounts");
+    expect(url.searchParams.get("resolve")).not.toBe("true");
+    const option = panel.querySelector<HTMLElement>(
+      ".account-pick__suggestion",
+    );
+    expect(option?.textContent).toContain("@fabio@lemmy.example");
+    option!.click();
+    await flushPromises();
+    expect(input!.value).toBe("@fabio@lemmy.example");
+    const add = [...panel.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Add",
+    );
+    add!.click();
+    await flushPromises();
+    const post = spy.mock.calls.find(
+      ([input, init]) =>
+        String(input).includes("/api/v1/yonder/groups/20/moderators") &&
+        init?.method === "POST",
+    );
+    expect(post).toBeTruthy();
+    expect(JSON.parse(post![1]!.body as string)).toEqual({
+      account_id: "42",
+    });
+  });
+
+  it("free-text moderator input submits a server-resolved query", async () => {
+    const { spy } = mockGroupApi();
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    const settingsButton = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Community settings");
+    await settingsButton!.trigger("click");
+    await flushPromises();
+    const panels = document.body.querySelectorAll(".modal__panel");
+    const panel = panels[panels.length - 1];
+    const input = panel.querySelector<HTMLInputElement>(
+      ".account-pick input",
+    );
+    input!.value = "@newmod@lemmy.example";
+    input!.dispatchEvent(new Event("input"));
+    await flushPromises();
+    const add = [...panel.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === "Add",
+    );
+    add!.click();
+    await flushPromises();
+    const post = spy.mock.calls.find(
+      ([input, init]) =>
+        String(input).includes("/api/v1/yonder/groups/20/moderators") &&
+        init?.method === "POST",
+    );
+    expect(post).toBeTruthy();
+    expect(JSON.parse(post![1]!.body as string)).toEqual({
+      query: "@newmod@lemmy.example",
+    });
+  });
+
+  it("admins transfer ownership from the group page", async () => {
+    const auth = useAuthStore();
+    auth.role = "admin";
+    const person = {
+      id: "42",
+      username: "fabio",
+      acct: "fabio",
+      display_name: "Fabio",
+      avatar: "",
+      url: "https://x.test/@fabio",
+      emojis: [],
+    } as never;
+    const { spy } = mockGroupApi({}, {}, [person]);
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    await wrapper.get("[data-testid='transfer-ownership']").trigger("click");
+    await flushPromises();
+    const panels = document.body.querySelectorAll(".modal__panel");
+    const panel = panels[panels.length - 1];
+    const input = panel.querySelector<HTMLInputElement>(".account-pick input");
+    expect(input).toBeTruthy();
+    input!.value = "fab";
+    input!.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 350));
+    await flushPromises();
+    const option = panel.querySelector<HTMLElement>(
+      ".account-pick__suggestion",
+    );
+    expect(option?.textContent).toContain("@fabio");
+    option!.click();
+    await flushPromises();
+    const confirm = [
+      ...panel.querySelectorAll<HTMLButtonElement>("button"),
+    ].find((b) => b.textContent === "Transfer");
+    confirm!.click();
+    await flushPromises();
+    const post = spy.mock.calls.find(
+      ([input, init]) =>
+        String(input).includes("/api/v1/yonder/groups/20/transfer") &&
+        init?.method === "POST",
+    );
+    expect(post).toBeTruthy();
+    expect(JSON.parse(post![1]!.body as string)).toEqual({
+      account_id: "42",
+    });
+  });
+
+  it("hides ownership transfer from plain members but not the owner", async () => {
+    // The signed-in user is neither the owner nor an admin — no transfer.
+    mockGroupApi(
+      {},
+      {
+        yonder: {
+          group: {
+            is_local: true,
+            posting_policy: "anyone",
+            downvote_policy: "all",
+            rules: "Be kind",
+            owner: "99",
+            moderators: ["99"],
+          },
+        },
+      },
+    );
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    expect(wrapper.find("[data-testid='transfer-ownership']").exists()).toBe(
+      false,
+    );
+  });
+
+  it("shows ownership transfer to the owner without the admin role", async () => {
+    mockGroupApi();
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    expect(wrapper.find("[data-testid='transfer-ownership']").exists()).toBe(
+      true,
+    );
   });
 
   it("submits group_id and title from the composer", async () => {

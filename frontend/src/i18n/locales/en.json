@@ -1695,6 +1695,14 @@
       "local": "Local users",
       "subscribed": "Members",
       "disabled": "Disabled"
+    },
+    "transfer": {
+      "open": "Transfer ownership",
+      "title": "Transfer ownership",
+      "help": "Hand this community over to another local account. The current owner stays on as a moderator.",
+      "newOwner": "New owner",
+      "confirm": "Transfer",
+      "required": "Pick the new owner first."
     }
   },
   "threads": {

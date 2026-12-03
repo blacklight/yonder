@@ -1695,6 +1695,14 @@
       "local": "Usuarios locales",
       "subscribed": "Miembros",
       "disabled": "Desactivados"
+    },
+    "transfer": {
+      "open": "Transferir propiedad",
+      "title": "Transferir propiedad",
+      "help": "Entrega esta comunidad a otra cuenta local. El propietario actual permanece como moderador.",
+      "newOwner": "Nuevo propietario",
+      "confirm": "Transferir",
+      "required": "Elige primero al nuevo propietario."
     }
   },
   "threads": {

@@ -4,12 +4,14 @@ import { useI18n } from "vue-i18n";
 import { useRoute, useRouter } from "vue-router";
 import {
   addGroupModerator,
+  addGroupModeratorQuery,
   authorizeGroupFollowRequest,
   getGroup,
   groupFollowRequests,
   listGroupModerators,
   rejectGroupFollowRequest,
   removeGroupModerator,
+  transferGroupOwnership,
   updateGroup,
   uploadGroupImage,
 } from "@/api/groups";
@@ -25,6 +27,7 @@ import {
 import type { Account, Relationship, Status } from "@/api/entities";
 import { ApiError } from "@/api/errors";
 import { cursorMaxId } from "@/api/pagination";
+import AccountPickInput from "@/components/ui/AccountPickInput.vue";
 import Avatar from "@/components/ui/Avatar.vue";
 import Button from "@/components/ui/Button.vue";
 import EmojiText from "@/components/ui/EmojiText.vue";
@@ -35,6 +38,7 @@ import StatusCard from "@/components/status/StatusCard.vue";
 import { useAuthStore } from "@/stores/auth";
 import { useComposeStore } from "@/stores/compose";
 import { useInstanceStore } from "@/stores/instance";
+import { useSearchStore } from "@/stores/search";
 import { safeHttpUrl, sanitizeHtml } from "@/utils/sanitize";
 
 // `forum` marks the numeric `/groups/{id}` route; `/c/…` renders the
@@ -47,6 +51,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const compose = useComposeStore();
 const instance = useInstanceStore();
+const searchStore = useSearchStore();
 
 const group = ref<Account | null>(null);
 const rel = ref<Relationship | null>(null);
@@ -63,6 +68,7 @@ const settingsError = ref<string | null>(null);
 const moderators = ref<Account[]>([]);
 const requests = ref<Account[]>([]);
 const newModerator = ref("");
+const pickedModerator = ref<Account | null>(null);
 const edit = ref({
   displayName: "",
   note: "",
@@ -293,12 +299,20 @@ async function uploadImage(kind: "avatar" | "header", event: Event) {
 
 async function addModerator() {
   const g = group.value;
-  const acct = newModerator.value.trim().replace(/^@/, "");
-  if (!g || !acct) return;
+  const raw = newModerator.value.trim();
+  if (!g || !raw) return;
   try {
-    const account = await lookup(acct);
-    await addGroupModerator(g.id, account.id);
+    const picked = pickedModerator.value;
+    if (picked && raw.replace(/^@+/, "") === picked.acct) {
+      await addGroupModerator(g.id, picked.id);
+    } else {
+      // Free text — an acct or actor URL the server resolves (remote
+      // actors are fetched when the search resolution gates hold).
+      await addGroupModeratorQuery(g.id, raw);
+    }
     newModerator.value = "";
+    pickedModerator.value = null;
+    searchStore.clearSuggestions();
     await loadModerationData();
   } catch (e) {
     settingsError.value = e instanceof Error ? e.message : String(e);
@@ -313,6 +327,56 @@ async function removeModerator(account: Account) {
     await loadModerationData();
   } catch (e) {
     settingsError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+// Ownership transfer — the admin escape hatch for a group whose owner
+// is remote (or otherwise not locally actionable), and the owner's own
+// voluntary hand-off. Visible to admins even when they hold no
+// moderator role, because that frozen state is exactly what the
+// control exists to fix.
+const transferOpen = ref(false);
+const transferBusy = ref(false);
+const transferError = ref<string | null>(null);
+const transferText = ref("");
+const transferPicked = ref<Account | null>(null);
+const canTransfer = computed(
+  () =>
+    Boolean(group.value?.yonder?.group?.is_local) &&
+    (auth.isAdmin || isOwner.value),
+);
+
+function openTransfer() {
+  transferText.value = "";
+  transferPicked.value = null;
+  transferError.value = null;
+  transferOpen.value = true;
+}
+
+async function submitTransfer() {
+  const g = group.value;
+  if (!g) return;
+  transferBusy.value = true;
+  transferError.value = null;
+  try {
+    let account = transferPicked.value;
+    const handle = transferText.value.trim().replace(/^@+/, "");
+    if (!account || handle !== account.acct) {
+      // Free text — the target must be a local account, so a lookup
+      // always resolves without remote fetching.
+      account = handle ? await lookup(handle) : null;
+    }
+    if (!account) {
+      transferError.value = t("groups.transfer.required");
+      return;
+    }
+    await transferGroupOwnership(g.id, account.id);
+    transferOpen.value = false;
+    await load();
+  } catch (e) {
+    transferError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    transferBusy.value = false;
   }
 }
 
@@ -397,6 +461,15 @@ onMounted(async () => {
               @click="openSettings"
             >
               {{ t("groups.settings.open") }}
+            </Button>
+            <Button
+              v-if="canTransfer"
+              size="sm"
+              variant="secondary"
+              data-testid="transfer-ownership"
+              @click="openTransfer"
+            >
+              {{ t("groups.transfer.open") }}
             </Button>
           </div>
         </div>
@@ -520,10 +593,13 @@ onMounted(async () => {
             </li>
           </ul>
           <div class="group-settings__addmod">
-            <Input
+            <AccountPickInput
               v-model="newModerator"
+              v-model:picked="pickedModerator"
+              :exclude-ids="moderatorIds"
               :label="t('groups.settings.addModerator')"
-              placeholder="@user"
+              placeholder="@user@example.com or https://…"
+              @keydown.enter="addModerator"
             />
             <Button size="sm" variant="secondary" @click="addModerator">{{
               t("groups.settings.add")
@@ -552,6 +628,32 @@ onMounted(async () => {
           }}</Button>
           <Button :loading="settingsBusy" @click="saveSettings">{{
             t("common.save")
+          }}</Button>
+        </template>
+      </Modal>
+
+      <Modal
+        v-if="transferOpen"
+        :title="t('groups.transfer.title')"
+        @close="transferOpen = false"
+      >
+        <p class="group-transfer__help">{{ t("groups.transfer.help") }}</p>
+        <AccountPickInput
+          v-model="transferText"
+          v-model:picked="transferPicked"
+          :label="t('groups.transfer.newOwner')"
+          placeholder="@user"
+          @keydown.enter="submitTransfer"
+        />
+        <p v-if="transferError" class="group-page__error" role="alert">
+          {{ transferError }}
+        </p>
+        <template #footer>
+          <Button variant="secondary" @click="transferOpen = false">{{
+            t("common.cancel")
+          }}</Button>
+          <Button :loading="transferBusy" @click="submitTransfer">{{
+            t("groups.transfer.confirm")
           }}</Button>
         </template>
       </Modal>
@@ -665,5 +767,17 @@ onMounted(async () => {
 }
 .group-page__load-error p {
   margin: 0;
+}
+
+.group-settings__modsuggestion:hover {
+  background: var(--bg-hover, var(--bg-sunken));
+}
+.group-settings__modsuggestion:focus {
+  background: var(--accent-soft);
+}
+.group-transfer__help {
+  margin: 0 0 var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
 }
 </style>

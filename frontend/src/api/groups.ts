@@ -87,12 +87,38 @@ export function listGroupModerators(id: string): Promise<Account[]> {
   });
 }
 
+/** `POST …/moderators` with a known account id. */
 export function addGroupModerator(
   id: string,
   accountId: string,
 ): Promise<{ ok: boolean; added: boolean }> {
   return request({
     path: `/yonder/groups/${encodeURIComponent(id)}/moderators`,
+    method: "POST",
+    body: { account_id: accountId },
+  });
+}
+
+/** `POST …/moderators` with a free-text acct or actor URL the server
+ * resolves (remote actors are fetched when the search gates hold). */
+export function addGroupModeratorQuery(
+  id: string,
+  query: string,
+): Promise<{ ok: boolean; added: boolean }> {
+  return request({
+    path: `/yonder/groups/${encodeURIComponent(id)}/moderators`,
+    method: "POST",
+    body: { query },
+  });
+}
+
+/** `POST /yonder/groups/{id}/transfer` — admin ownership transfer. */
+export function transferGroupOwnership(
+  id: string,
+  accountId: string,
+): Promise<{ ok: boolean; transferred: boolean }> {
+  return request({
+    path: `/yonder/groups/${encodeURIComponent(id)}/transfer`,
     method: "POST",
     body: { account_id: accountId },
   });

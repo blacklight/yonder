@@ -571,7 +571,13 @@ pub async fn list_moderators(
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ModeratorBody {
-    pub account_id: crate::http::api::v1::EntityId,
+    /// Account id of a known (already materialized) account.
+    pub account_id: Option<crate::http::api::v1::EntityId>,
+    /// Free-text handle or actor URL — `user`, `@user@domain` or
+    /// `https://…` — resolved server-side, fetching the remote actor
+    /// when the search resolution gates hold. Ignored when
+    /// `account_id` is present.
+    pub query: Option<String>,
 }
 
 /// `POST /api/v1/yonder/groups/{id}/moderators` — owner adds a moderator.
@@ -594,8 +600,21 @@ pub async fn add_moderator(
     Json(body): Json<ModeratorBody>,
 ) -> Result<Json<Value>> {
     require_scope(&state.config(), &auth, "write:accounts")?;
-    let added =
-        groups::add_moderator(&state, id, auth.account_id, body.account_id.to_i64()?).await?;
+    let target = match &body.account_id {
+        Some(entity) => entity.to_i64()?,
+        None => {
+            let query = body
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .ok_or_else(|| {
+                    crate::Error::Validation("account_id or query is required".into())
+                })?;
+            groups::resolve_moderator_candidate(&state, query).await?
+        }
+    };
+    let added = groups::add_moderator(&state, id, auth.account_id, target).await?;
     Ok(Json(json!({"ok": true, "added": added})))
 }
 
@@ -619,6 +638,57 @@ pub async fn remove_moderator(
     require_scope(&state.config(), &auth, "write:accounts")?;
     groups::remove_moderator(&state, id, auth.account_id, account_id).await?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct TransferBody {
+    pub account_id: crate::http::api::v1::EntityId,
+}
+
+/// `POST /api/v1/yonder/groups/{id}/transfer` — ownership transfer to
+/// a live local person. Two callers: an admin (the escape hatch for a
+/// group whose owner is remote or otherwise not locally actionable)
+/// or the current owner themselves (a voluntary hand-off — they are
+/// demoted to plain moderator either way). The target must be local
+/// even for a voluntary hand-off: a deliberate transfer to a remote
+/// account would freeze the group irreversibly — nobody local could
+/// edit, moderate membership or even delete it — while an inherited
+/// remote ownership is an accident an admin can still repair. (The
+/// remote-moderator succession fallback exists to avoid tombstoning a
+/// live community, not as an ownership model worth choosing.)
+#[utoipa::path(
+    post,
+    path = "/api/v1/yonder/groups/{id}/transfer",
+    tag = "groups",
+    params(("id" = i64, Path)),
+    request_body = TransferBody,
+    responses(
+        (status = 200, description = "Ownership transferred (or already held)"),
+        (status = 403, description = "Admin role or current owner required", body = crate::error::ErrorBody),
+        (status = 404, description = "Group not found", body = crate::error::ErrorBody),
+        (status = 422, description = "Target is not a live local person", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn transfer_ownership(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<i64>,
+    Json(body): Json<TransferBody>,
+) -> Result<Json<Value>> {
+    require_scope(&state.config(), &auth, "write:accounts")?;
+    if auth.role != "admin"
+        && groups::role_of(&state.db, id, auth.account_id)
+            .await?
+            .as_deref()
+            != Some("owner")
+    {
+        return Err(Error::Forbidden(
+            "ownership transfer requires the admin role or the current owner",
+        ));
+    }
+    let transferred =
+        groups::transfer_ownership(&state, id, auth.account_id, body.account_id.to_i64()?).await?;
+    Ok(Json(json!({"ok": true, "transferred": transferred})))
 }
 
 /// `GET /api/v1/yonder/groups/{id}/follow_requests` — moderator queue.

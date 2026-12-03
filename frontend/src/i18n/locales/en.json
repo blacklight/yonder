@@ -452,6 +452,9 @@
     "verify-email": {
       "title": "Email verification"
     },
+    "password-reset": {
+      "title": "Reset password"
+    },
     "status-boosts": {
       "title": "Boosts"
     },
@@ -1257,6 +1260,18 @@
     "signIn": "Sign in",
     "failed": "This verification link is invalid or has expired.",
     "failedHint": "If the link has expired, ask an instance admin to verify your address, or sign up again."
+  },
+  "passwordReset": {
+    "title": "Reset password",
+    "hint": "Choose a new password for your account. This link can be used once.",
+    "password": "New password",
+    "confirmPassword": "Confirm new password",
+    "tooShort": "Password must be at least 8 characters.",
+    "passwordMismatch": "Passwords do not match.",
+    "submit": "Reset password",
+    "success": "Your password has been reset. Sign in with your new password.",
+    "signIn": "Sign in",
+    "failed": "This password reset link is invalid or has expired."
   },
   "footer": {
     "links": "Links",

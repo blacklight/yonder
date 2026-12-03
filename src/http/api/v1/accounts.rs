@@ -207,6 +207,44 @@ pub async fn verify_email(
     Ok(Json(json!({ "verified": true })))
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct ResetPasswordParams {
+    /// One-time token from the `/auth/password-reset/{token}` link.
+    pub token: String,
+    /// Replacement password (minimum 8 characters).
+    pub new_password: String,
+}
+
+/// `POST /api/v1/accounts/password_reset` — consume an emailed reset
+/// token. Anonymous by design: this is the account-recovery flow, so
+/// no bearer credential is required or trusted. A successful reset
+/// revokes every existing token and session for the account.
+#[utoipa::path(
+    post,
+    path = "/api/v1/accounts/password_reset",
+    tag = "accounts",
+    request_body = ResetPasswordParams,
+    responses(
+        (status = 200, description = "Password reset; all existing sessions revoked"),
+        (status = 422, description = "Invalid/expired token or invalid password", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn redeem_password_reset(
+    State(state): State<Arc<AppState>>,
+    Json(params): Json<ResetPasswordParams>,
+) -> Result<Json<Value>> {
+    if !crate::auth::password::reset_password_with_token(
+        &state,
+        &params.token,
+        &params.new_password,
+    )
+    .await?
+    {
+        return Err(Error::Validation("invalid or expired token".into()));
+    }
+    Ok(Json(json!({ "reset": true })))
+}
+
 // ---------------------------------------------------------------------------
 // Profile pages (epic 18)
 // ---------------------------------------------------------------------------

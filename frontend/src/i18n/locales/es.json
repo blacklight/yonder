@@ -452,6 +452,9 @@
     "verify-email": {
       "title": "Verificación de correo"
     },
+    "password-reset": {
+      "title": "Restablecer contraseña"
+    },
     "status-boosts": {
       "title": "Impulsos"
     },
@@ -1287,6 +1290,18 @@
     "signIn": "Iniciar sesión",
     "failed": "Este enlace de verificación no es válido o ha caducado.",
     "failedHint": "Si el enlace ha caducado, pide a un administrador de la instancia que verifique tu dirección, o regístrate de nuevo."
+  },
+  "passwordReset": {
+    "title": "Restablecer contraseña",
+    "hint": "Elige una nueva contraseña para tu cuenta. Este enlace solo puede usarse una vez.",
+    "password": "Nueva contraseña",
+    "confirmPassword": "Confirmar nueva contraseña",
+    "tooShort": "La contraseña debe tener al menos 8 caracteres.",
+    "passwordMismatch": "Las contraseñas no coinciden.",
+    "submit": "Restablecer contraseña",
+    "success": "Tu contraseña se ha restablecido. Inicia sesión con tu nueva contraseña.",
+    "signIn": "Iniciar sesión",
+    "failed": "Este enlace de restablecimiento no es válido o ha caducado."
   },
   "footer": {
     "links": "Enlaces",

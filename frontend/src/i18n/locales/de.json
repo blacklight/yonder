@@ -1631,6 +1631,8 @@
     "notificationsOn": "Benachrichtigungen an",
     "members": "{count} Mitglieder",
     "posts": "{count} Beiträge",
+    "actions": "Aktionen",
+    "notificationsOff": "Benachrichtigungen deaktivieren",
     "newThread": "Neuer Thread",
     "forum": "Threads",
     "forumEmpty": "Hier gibt es noch keine Threads.",

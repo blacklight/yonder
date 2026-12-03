@@ -825,14 +825,14 @@ describe("ProfilePage", () => {
     expect(
       wrapper.findAll(".profile__badge").some((b) => b.text() === "Limited"),
     ).toBe(true);
-    expect(wrapper.find(".profile__avatar--grayscale").exists()).toBe(false);
+    expect(wrapper.find(".actor-hero__media--grayscale").exists()).toBe(false);
 
     vi.mocked(lookup).mockResolvedValue(account({ suspended: true }));
     const wrapper2 = await openProfile("/@alice");
     expect(
       wrapper2.findAll(".profile__badge").some((b) => b.text() === "Suspended"),
     ).toBe(true);
-    expect(wrapper2.find(".profile__avatar--grayscale").exists()).toBe(true);
+    expect(wrapper2.find(".actor-hero__media--grayscale").exists()).toBe(true);
   });
 
   it("badges blocked and muted accounts, grayscale on blocked", async () => {
@@ -856,7 +856,7 @@ describe("ProfilePage", () => {
     const badges = wrapper.findAll(".profile__badge");
     expect(badges.some((b) => b.text() === "Blocked")).toBe(true);
     expect(badges.some((b) => b.text() === "Muted")).toBe(true);
-    expect(wrapper.find(".profile__avatar--grayscale").exists()).toBe(true);
+    expect(wrapper.find(".actor-hero__media--grayscale").exists()).toBe(true);
   });
 
   it("offers 'Unlimit account' on a limited account and reverses", async () => {
@@ -1040,7 +1040,7 @@ describe("ProfilePage", () => {
       }),
     );
     const wrapper = await openProfile("/@alice");
-    await wrapper.get(".profile__banner-btn").trigger("click");
+    await wrapper.get(".actor-hero__banner-btn").trigger("click");
     await flushPromises();
     const img = document.querySelector<HTMLImageElement>(
       "[data-testid='media-modal'] .media-modal__img",
@@ -1058,7 +1058,7 @@ describe("ProfilePage", () => {
       }),
     );
     const wrapper = await openProfile("/@alice");
-    await wrapper.get(".profile__avatar-btn").trigger("click");
+    await wrapper.get(".actor-hero__avatar-btn").trigger("click");
     await flushPromises();
     const img = document.querySelector<HTMLImageElement>(
       "[data-testid='media-modal'] .media-modal__img",
@@ -1076,7 +1076,7 @@ describe("ProfilePage", () => {
       }),
     );
     const wrapper = await openProfile("/@alice");
-    await wrapper.get(".profile__banner-btn").trigger("click");
+    await wrapper.get(".actor-hero__banner-btn").trigger("click");
     await flushPromises();
     const img = () =>
       document.querySelector<HTMLImageElement>(
@@ -1092,9 +1092,9 @@ describe("ProfilePage", () => {
   it("renders no image buttons when the account has no media", async () => {
     vi.mocked(lookup).mockResolvedValue(account({}));
     const wrapper = await openProfile("/@alice");
-    expect(wrapper.find(".profile__banner-btn").exists()).toBe(false);
-    expect(wrapper.find(".profile__avatar-btn").exists()).toBe(false);
-    expect(wrapper.find(".profile__avatar").exists()).toBe(true);
+    expect(wrapper.find(".actor-hero__banner-btn").exists()).toBe(false);
+    expect(wrapper.find(".actor-hero__avatar-btn").exists()).toBe(false);
+    expect(wrapper.find(".actor-hero__avatar").exists()).toBe(true);
   });
 
   describe("Events tab", () => {

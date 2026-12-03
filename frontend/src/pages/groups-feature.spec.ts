@@ -8,7 +8,7 @@ import GroupPage from "./GroupPage.vue";
 import ComposeBox from "@/components/compose/ComposeBox.vue";
 import StatusCard from "@/components/status/StatusCard.vue";
 import SearchPage from "./SearchPage.vue";
-import type { Account, Status } from "@/api/entities";
+import type { Account, Relationship, Status } from "@/api/entities";
 
 vi.mock("@/api/emojis", () => ({
   customEmojis: vi.fn().mockResolvedValue([]),
@@ -108,6 +108,7 @@ function mockGroupApi(
   } = {},
   groupOver: Partial<Account> = {},
   searchAccounts: Account[] | null = null,
+  relationship: Relationship | null = null,
 ) {
   const g = group(groupOver);
   const spy = vi
@@ -149,7 +150,19 @@ function mockGroupApi(
       if (path === "/api/v1/accounts/20/statuses")
         return Promise.resolve(json([]));
       if (path === "/api/v1/accounts/relationships")
-        return Promise.resolve(json([]));
+        return Promise.resolve(json(relationship ? [relationship] : []));
+      if (
+        path === "/api/v1/accounts/20/subscribe" ||
+        path === "/api/v1/accounts/20/unsubscribe"
+      )
+        return Promise.resolve(
+          json({
+            ...(relationship ?? {}),
+            id: "20",
+            following: true,
+            subscribing: path.endsWith("/subscribe"),
+          }),
+        );
       if (path === "/api/v1/yonder/threads") {
         if (fail.threads)
           return Promise.resolve(json({ error: "threads boom" }, 500));
@@ -171,6 +184,31 @@ function signIn() {
   auth.setToken("t");
   auth.account = { id: "1", acct: "mod", username: "mod" } as never;
   auth.role = "user";
+}
+
+async function openGroupMenu(
+  wrapper: ReturnType<typeof mountWith>["wrapper"],
+): Promise<HTMLElement[]> {
+  const trigger = wrapper.find(".menu__trigger");
+  expect(trigger.exists()).toBe(true);
+  await trigger.trigger("click");
+  await flushPromises();
+  const menus = document.querySelectorAll<HTMLElement>("[role='menu']");
+  const menu = menus[menus.length - 1];
+  expect(menu).toBeTruthy();
+  return [...menu.querySelectorAll<HTMLElement>("[role='menuitem']")];
+}
+
+async function clickGroupMenuItem(
+  wrapper: ReturnType<typeof mountWith>["wrapper"],
+  label: string,
+) {
+  const item = (await openGroupMenu(wrapper)).find(
+    (el) => el.textContent?.trim() === label,
+  );
+  expect(item, label).toBeTruthy();
+  item!.click();
+  await flushPromises();
 }
 
 describe("groups feature", () => {
@@ -221,6 +259,27 @@ describe("groups feature", () => {
     expect(useComposeStore().draft.groupAcct).toBe("rust");
   });
 
+  it("stacks identity below the hero row and moves secondary actions to a menu", async () => {
+    mockGroupApi();
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+
+    expect(wrapper.find(".actor-hero__top .group-hero__name").exists()).toBe(
+      false,
+    );
+    expect(wrapper.find(".actor-hero > .group-hero__name").exists()).toBe(true);
+    const directActions = wrapper
+      .findAll(".actor-hero__actions > button")
+      .map((b) => b.text());
+    expect(directActions).toEqual(["Follow", "New thread"]);
+
+    const items = await openGroupMenu(wrapper);
+    const labels = items.map((el) => el.textContent?.trim());
+    expect(labels).toContain("Community settings");
+    expect(labels).toContain("Transfer ownership");
+  });
+
   it("hides New thread when the posting policy excludes the viewer", async () => {
     mockGroupApi(
       {},
@@ -251,11 +310,7 @@ describe("groups feature", () => {
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    const settingsButton = wrapper
-      .findAll("button")
-      .find((b) => b.text() === "Community settings");
-    expect(settingsButton).toBeTruthy();
-    await settingsButton!.trigger("click");
+    await clickGroupMenuItem(wrapper, "Community settings");
     await flushPromises();
     const panels = document.body.querySelectorAll(".modal__panel");
     const panel = panels[panels.length - 1];
@@ -294,16 +349,11 @@ describe("groups feature", () => {
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    const settingsButton = wrapper
-      .findAll("button")
-      .find((b) => b.text() === "Community settings");
-    await settingsButton!.trigger("click");
+    await clickGroupMenuItem(wrapper, "Community settings");
     await flushPromises();
     const panels = document.body.querySelectorAll(".modal__panel");
     const panel = panels[panels.length - 1];
-    const input = panel.querySelector<HTMLInputElement>(
-      ".account-pick input",
-    );
+    const input = panel.querySelector<HTMLInputElement>(".account-pick input");
     expect(input).toBeTruthy();
     input!.value = "fab";
     input!.dispatchEvent(new Event("input"));
@@ -346,16 +396,11 @@ describe("groups feature", () => {
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    const settingsButton = wrapper
-      .findAll("button")
-      .find((b) => b.text() === "Community settings");
-    await settingsButton!.trigger("click");
+    await clickGroupMenuItem(wrapper, "Community settings");
     await flushPromises();
     const panels = document.body.querySelectorAll(".modal__panel");
     const panel = panels[panels.length - 1];
-    const input = panel.querySelector<HTMLInputElement>(
-      ".account-pick input",
-    );
+    const input = panel.querySelector<HTMLInputElement>(".account-pick input");
     input!.value = "@newmod@lemmy.example";
     input!.dispatchEvent(new Event("input"));
     await flushPromises();
@@ -391,7 +436,7 @@ describe("groups feature", () => {
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    await wrapper.get("[data-testid='transfer-ownership']").trigger("click");
+    await clickGroupMenuItem(wrapper, "Transfer ownership");
     await flushPromises();
     const panels = document.body.querySelectorAll(".modal__panel");
     const panel = panels[panels.length - 1];
@@ -439,13 +484,25 @@ describe("groups feature", () => {
           },
         },
       },
+      null,
+      {
+        id: "20",
+        following: true,
+        followed_by: false,
+        blocking: false,
+        muting: false,
+        requested: false,
+        note: "",
+        subscribing: false,
+      } as Relationship,
     );
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    expect(wrapper.find("[data-testid='transfer-ownership']").exists()).toBe(
-      false,
-    );
+    const items = await openGroupMenu(wrapper);
+    const labels = items.map((el) => el.textContent?.trim());
+    expect(labels).toContain("Notify");
+    expect(labels).not.toContain("Transfer ownership");
   });
 
   it("shows ownership transfer to the owner without the admin role", async () => {
@@ -453,9 +510,33 @@ describe("groups feature", () => {
     const { wrapper, router } = mountWith(GroupPage);
     await router.push("/c/rust");
     await flushPromises();
-    expect(wrapper.find("[data-testid='transfer-ownership']").exists()).toBe(
-      true,
+    const items = await openGroupMenu(wrapper);
+    expect(
+      items.some((el) => el.textContent?.trim() === "Transfer ownership"),
+    ).toBe(true);
+  });
+
+  it("toggles notifications from the overflow menu", async () => {
+    const { spy } = mockGroupApi({}, {}, null, {
+      id: "20",
+      following: true,
+      followed_by: false,
+      blocking: false,
+      muting: false,
+      requested: false,
+      note: "",
+      subscribing: false,
+    } as Relationship);
+    const { wrapper, router } = mountWith(GroupPage);
+    await router.push("/c/rust");
+    await flushPromises();
+    await clickGroupMenuItem(wrapper, "Notify");
+    const call = spy.mock.calls.find(
+      ([input, init]) =>
+        String(input).includes("/api/v1/accounts/20/subscribe") &&
+        init?.method === "POST",
     );
+    expect(call).toBeTruthy();
   });
 
   it("submits group_id and title from the composer", async () => {

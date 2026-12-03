@@ -89,8 +89,9 @@ by default).
   consumer count is `jobs.concurrency` unless a per-queue
   `jobs.*_concurrency` override is set (`remote` defaults to 2×).
   Jobs persist across restarts; delivery is at-least-once, so
-  **handlers must be idempotent**. Remote-queue enqueues are deduped
-  per `(kind, payload)` in Redis and gated per-domain
+  **handlers must be idempotent**. Remote-queue enqueues — plus
+  explicitly opted-in idempotent chain jobs — are deduped per
+  `(kind, payload)` in Redis; remote lanes are also gated per-domain
   (`jobs.remote_enqueue_per_domain_per_minute`,
   `jobs.remote_circuit_*`) so one broken remote can't flood the
   queues. Failures retry with exponential backoff (`jobs.backoff_*`)

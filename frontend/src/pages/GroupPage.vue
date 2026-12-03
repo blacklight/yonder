@@ -28,10 +28,11 @@ import type { Account, Relationship, Status } from "@/api/entities";
 import { ApiError } from "@/api/errors";
 import { cursorMaxId } from "@/api/pagination";
 import AccountPickInput from "@/components/ui/AccountPickInput.vue";
-import Avatar from "@/components/ui/Avatar.vue";
+import ActorHero from "@/components/ui/ActorHero.vue";
 import Button from "@/components/ui/Button.vue";
 import EmojiText from "@/components/ui/EmojiText.vue";
 import Input from "@/components/ui/Input.vue";
+import Menu, { type MenuItem } from "@/components/ui/Menu.vue";
 import Modal from "@/components/ui/Modal.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import StatusCard from "@/components/status/StatusCard.vue";
@@ -83,6 +84,7 @@ const noteHtml = computed(() =>
   sanitizeHtml(group.value?.note ?? "", { emojis: group.value?.emojis }),
 );
 const headerUrl = computed(() => safeHttpUrl(group.value?.header));
+const avatarUrl = computed(() => safeHttpUrl(group.value?.avatar));
 const moderatorIds = computed(
   () => new Set(group.value?.yonder?.group?.moderators ?? []),
 );
@@ -346,6 +348,37 @@ const canTransfer = computed(
     (auth.isAdmin || isOwner.value),
 );
 
+const groupMenuItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = [];
+  if (rel.value?.following)
+    items.push({
+      id: "notify",
+      label: rel.value.subscribing
+        ? t("groups.notificationsOff")
+        : t("groups.notify"),
+      icon: "bell",
+    });
+  if (canModerate.value)
+    items.push({
+      id: "settings",
+      label: t("groups.settings.open"),
+      icon: "gear",
+    });
+  if (canTransfer.value)
+    items.push({
+      id: "transfer",
+      label: t("groups.transfer.open"),
+      icon: "user-gear",
+    });
+  return items;
+});
+
+function onGroupMenu(item: MenuItem) {
+  if (item.id === "notify") void toggleNotify();
+  else if (item.id === "settings") openSettings();
+  else if (item.id === "transfer") openTransfer();
+}
+
 function openTransfer() {
   transferText.value = "";
   transferPicked.value = null;
@@ -402,91 +435,49 @@ onMounted(async () => {
 <template>
   <main class="page group-page">
     <template v-if="group">
-      <header class="group-hero">
-        <img
-          v-if="headerUrl"
-          :src="headerUrl"
-          class="group-hero__header"
-          alt=""
-        />
-        <div class="group-hero__row">
-          <Avatar
-            :src="group.avatar"
-            :name="group.display_name || group.acct"
-            size="lg"
+      <ActorHero
+        :header-url="headerUrl"
+        :avatar-url="avatarUrl"
+        :avatar-name="group.display_name || group.acct"
+      >
+        <template #actions>
+          <Button :loading="actionBusy" @click="toggleFollow">
+            {{
+              rel?.following
+                ? t("groups.unfollow")
+                : rel?.requested
+                  ? t("groups.requested")
+                  : t("groups.follow")
+            }}
+          </Button>
+          <Button v-if="canCreateThread" variant="secondary" @click="newThread">
+            {{ t("groups.newThread") }}
+          </Button>
+          <Menu
+            v-if="groupMenuItems.length"
+            :items="groupMenuItems"
+            :label="t('groups.actions')"
+            @select="onGroupMenu"
           />
-          <div class="group-hero__names">
-            <h1>
-              <EmojiText
-                :text="group.display_name || group.username"
-                :emojis="group.emojis"
-              />
-            </h1>
-            <p class="group-hero__acct">!{{ group.acct }}</p>
-          </div>
-          <div class="group-hero__actions">
-            <Button size="sm" :loading="actionBusy" @click="toggleFollow">
-              {{
-                rel?.following
-                  ? t("groups.unfollow")
-                  : rel?.requested
-                    ? t("groups.requested")
-                    : t("groups.follow")
-              }}
-            </Button>
-            <Button
-              v-if="rel?.following"
-              size="sm"
-              variant="secondary"
-              @click="toggleNotify"
-            >
-              {{
-                rel?.subscribing
-                  ? t("groups.notificationsOn")
-                  : t("groups.notify")
-              }}
-            </Button>
-            <Button
-              v-if="canCreateThread"
-              size="sm"
-              variant="secondary"
-              @click="newThread"
-            >
-              {{ t("groups.newThread") }}
-            </Button>
-            <Button
-              v-if="canModerate"
-              size="sm"
-              variant="secondary"
-              @click="openSettings"
-            >
-              {{ t("groups.settings.open") }}
-            </Button>
-            <Button
-              v-if="canTransfer"
-              size="sm"
-              variant="secondary"
-              data-testid="transfer-ownership"
-              @click="openTransfer"
-            >
-              {{ t("groups.transfer.open") }}
-            </Button>
-          </div>
-        </div>
-        <p v-if="actionError" class="group-page__error" role="alert">
-          {{ actionError }}
-        </p>
-      </header>
-
-      <section class="group-about">
-        <!-- Backend-supplied account HTML, sanitized like profile bios. -->
-        <!-- eslint-disable-next-line vue/no-v-html -- sanitized above -->
-        <div v-if="noteHtml" class="group-about__note" v-html="noteHtml" />
-        <p class="group-about__stats">
+        </template>
+        <h1 class="group-hero__name">
+          <EmojiText
+            :text="group.display_name || group.username"
+            :emojis="group.emojis"
+          />
+        </h1>
+        <p class="group-hero__acct">!{{ group.acct }}</p>
+        <p class="group-hero__stats">
           {{ t("groups.members", { count: group.followers_count ?? 0 }) }} ·
           {{ t("groups.posts", { count: group.statuses_count ?? 0 }) }}
         </p>
-      </section>
+        <p v-if="actionError" class="group-page__error" role="alert">
+          {{ actionError }}
+        </p>
+        <!-- Backend-supplied account HTML, sanitized like profile bios. -->
+        <!-- eslint-disable-next-line vue/no-v-html -- sanitized above -->
+        <div v-if="noteHtml" class="group-hero__note" v-html="noteHtml" />
+      </ActorHero>
 
       <section class="group-forum" aria-labelledby="group-forum-title">
         <h2 id="group-forum-title">{{ t("groups.forum") }}</h2>
@@ -670,43 +661,30 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.group-hero {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  background: var(--bg-raised);
+.group-hero__name {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-2xl);
+  line-height: var(--leading-tight);
+  overflow-wrap: anywhere;
 }
-.group-hero__header {
-  width: 100%;
-  height: 10rem;
-  object-fit: cover;
-  display: block;
-}
-.group-hero__row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3);
-}
-.group-hero__names {
-  min-width: 0;
-  flex: 1;
-}
-.group-hero__names h1 {
-  margin: 0;
+.group-hero__acct {
+  margin: var(--space-1) 0 0;
+  overflow-wrap: anywhere;
 }
 .group-hero__acct,
-.group-about__stats,
+.group-hero__stats,
 .group-page__empty {
   color: var(--text-muted);
 }
-.group-hero__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  justify-content: flex-end;
+.group-hero__stats {
+  margin: var(--space-3) 0 0;
+  font-size: var(--text-sm);
 }
-.group-about,
+.group-hero__note {
+  margin-top: var(--space-4);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
 .group-forum {
   margin-top: var(--space-4);
 }
@@ -756,10 +734,6 @@ onMounted(async () => {
 .group-page__error {
   color: var(--danger);
 }
-.group-hero .group-page__error {
-  margin: 0;
-  padding: 0 var(--space-3) var(--space-3);
-}
 .group-page__load-error {
   display: flex;
   align-items: center;
@@ -769,12 +743,6 @@ onMounted(async () => {
   margin: 0;
 }
 
-.group-settings__modsuggestion:hover {
-  background: var(--bg-hover, var(--bg-sunken));
-}
-.group-settings__modsuggestion:focus {
-  background: var(--accent-soft);
-}
 .group-transfer__help {
   margin: 0 0 var(--space-3);
   color: var(--text-muted);

@@ -56,6 +56,14 @@ pub enum JobCommand {
     /// Payload: `{}` — enqueued by the scheduler and recovery paths.
     #[command(name = "federation_delivery_sweep")]
     FederationDeliverySweep(JobArgs),
+    /// Retransmit one unanswered outbound remote `Follow` with a fresh
+    /// activity id.
+    ///
+    /// Internal kind — `{"account_id", "target_account_id",
+    /// "expected_activity_id", "retry_activity_id", "send_number"}`;
+    /// normally self-scheduled by the follow path and startup recovery.
+    #[command(name = "outbound_follow_retry")]
+    OutboundFollowRetry(JobArgs),
     /// Fetch a remote media attachment into the local cache.
     ///
     /// Payload: `{"media_id": <media row id>}`.
@@ -313,6 +321,7 @@ impl JobCommand {
             Self::FederationDelivery(a) => (JobKind::FederationDelivery, a),
             Self::FederationIncoming(a) => (JobKind::FederationIncoming, a),
             Self::FederationDeliverySweep(a) => (JobKind::FederationDeliverySweep, a),
+            Self::OutboundFollowRetry(a) => (JobKind::OutboundFollowRetry, a),
             Self::RemoteMediaFetch(a) => (JobKind::RemoteMediaFetch, a),
             Self::RemoteActorFetch(a) => (JobKind::RemoteActorFetch, a),
             Self::RemoteActorResolve(a) => (JobKind::RemoteActorResolve, a),

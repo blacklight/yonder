@@ -1631,6 +1631,8 @@
     "notificationsOn": "التنبيهات مفعّلة",
     "members": "{count} أعضاء",
     "posts": "{count} منشورات",
+    "actions": "إجراءات",
+    "notificationsOff": "إيقاف الإشعارات",
     "newThread": "موضوع جديد",
     "forum": "المواضيع",
     "forumEmpty": "لا توجد مواضيع هنا بعد.",

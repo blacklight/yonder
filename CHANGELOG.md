@@ -43,6 +43,13 @@
 
 ### Fixed
 
+- `federation`: Retransmit unanswered outbound remote `Follow` activities
+  every two minutes, up to five total wire sends, and recover still-pending
+  rows at worker startup. This repairs first-contact federation loss (notably
+  Lemmy initializing a newly discovered instance's queue cursor after already
+  queued `Accept{Follow}` activities) without retrying manual-approval
+  servers indefinitely. Withdrawing a pending remote follow also cancels
+  still-queued `Follow` deliveries before publishing `Undo{Follow}`.
 - `federation`: Give user-visible status fetches their own remote-gate
   budget and circuit, and negative-cache failed signature actor
   lookups — bulk remote churn no longer starves quote/pin resolution,

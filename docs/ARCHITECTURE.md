@@ -240,7 +240,8 @@ module provides:
   `timeline` / `notifications` / `remote_status` / `remote` /
   `remote_bulk`) mirroring the latency-vs-bulk trade-off; remote-fetch
   work is isolated from `default` so slow federation remotes can't
-  starve interactive work, and remote enqueues are deduped and
+  starve interactive work, and remote enqueues (plus explicitly
+  opted-in idempotent chain jobs) are deduped; remote lanes are
   rate-limited per domain;
 - the worker loop (claim → execute → ack, with retry and dead-letter
   semantics);

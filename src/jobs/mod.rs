@@ -154,6 +154,12 @@ pub enum JobKind {
     FederationIncoming,
     /// Re-enqueue delivery-ledger rows whose queue entry was lost.
     FederationDeliverySweep,
+    /// Retransmit one unanswered outbound remote `Follow` with a fresh
+    /// activity id (`{"account_id": …, "target_account_id": …}` plus the
+    /// expected/retry activity ids and wire-send number). Self-chaining,
+    /// bounded to the first-contact loss window of newly discovered
+    /// instances.
+    OutboundFollowRetry,
     /// Fetch and cache a remote media attachment.
     RemoteMediaFetch,
     /// Fetch and cache a remote actor document (`{"actor_url": …}`),
@@ -294,6 +300,7 @@ impl JobKind {
         JobKind::FederationDelivery,
         JobKind::FederationIncoming,
         JobKind::FederationDeliverySweep,
+        JobKind::OutboundFollowRetry,
         JobKind::RemoteMediaFetch,
         JobKind::RemoteActorFetch,
         JobKind::RemoteActorResolve,
@@ -341,6 +348,7 @@ impl JobKind {
             JobKind::FederationDelivery => "federation_delivery",
             JobKind::FederationIncoming => "federation_incoming",
             JobKind::FederationDeliverySweep => "federation_delivery_sweep",
+            JobKind::OutboundFollowRetry => "outbound_follow_retry",
             JobKind::RemoteMediaFetch => "remote_media_fetch",
             JobKind::RemoteActorFetch => "remote_actor_fetch",
             JobKind::RemoteActorResolve => "remote_actor_resolve",
@@ -383,12 +391,20 @@ impl JobKind {
         }
     }
 
+    /// Whether identical payloads of this kind should dedupe even on a
+    /// non-remote queue. Reserved for state-deriving, idempotent chain
+    /// jobs whose payload fully identifies one unit of work.
+    fn dedupe_by_payload(&self) -> bool {
+        matches!(self, JobKind::OutboundFollowRetry)
+    }
+
     /// The queue this kind routes to by default.
     pub fn queue(&self) -> Queue {
         match self {
             JobKind::FederationDelivery
             | JobKind::FederationIncoming
             | JobKind::FederationDeliverySweep
+            | JobKind::OutboundFollowRetry
             | JobKind::PublishMove => Queue::Federation,
             JobKind::ScheduledStatusPublish | JobKind::QuoteAuthorization => Queue::Publish,
             JobKind::RemoteStatusFetch => Queue::RemoteStatus,
@@ -450,7 +466,7 @@ pub struct JobEnvelope {
     /// Error from the last failed attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Redis dedupe key claimed at enqueue time for remote queues —
+    /// Redis dedupe key claimed at enqueue time for eligible jobs —
     /// released when the job acks or dead-letters, retained across
     /// retries so a queued/retrying job can't be duplicated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,10 +537,10 @@ impl Registry {
     }
 }
 
-/// How long a remote-job dedupe claim lives. It must outlast the
+/// How long a payload-dedupe claim lives. It must outlast the
 /// worst-case queue delay plus the retry budget; expiry only matters
 /// if the job vanished without ack/dead-letter (a lost stream), where
-/// a duplicate is safer than a permanently suppressed fetch.
+/// a duplicate is safer than a permanently suppressed job.
 ///
 /// Trade-off: if the process dies between a successful ack and the
 /// best-effort `release_dedupe`, the claim survives until this TTL
@@ -532,7 +548,7 @@ impl Registry {
 /// `RemoteStatusFetch{uri}` that means a legitimate re-fetch waits up
 /// to a day. The window is small (one Redis round-trip) and the
 /// alternative (no dedupe) reintroduces the retry storms this fixes.
-const REMOTE_JOB_DEDUPE_TTL_SECONDS: u64 = 24 * 3600;
+const JOB_DEDUPE_TTL_SECONDS: u64 = 24 * 3600;
 
 /// Canonical JSON for dedupe hashing — `serde_json`'s
 /// `preserve_order` feature keeps insertion order, so sort object keys
@@ -553,11 +569,11 @@ fn canonical_json(value: &Value) -> Value {
     }
 }
 
-/// Stable dedupe key for a remote job: kind + canonical payload. Two
-/// enqueues of the same work collide; different payloads (e.g. a
-/// `RemoteStatusFetch` resolve vs `refresh`, or a `ThreadExpand` round)
-/// stay distinct.
-fn remote_dedupe_key(kind: JobKind, payload: &Value) -> String {
+/// Stable dedupe key for a job: kind + canonical payload. Two enqueues
+/// of the same work collide; different payloads (e.g. a
+/// `RemoteStatusFetch` resolve vs `refresh`, or a follow-retry chain
+/// link) stay distinct.
+fn payload_dedupe_key(kind: JobKind, payload: &Value) -> String {
     let canonical = canonical_json(payload);
     let body = serde_json::to_vec(&canonical).unwrap_or_default();
     let mut hasher = Sha256::new();
@@ -567,7 +583,7 @@ fn remote_dedupe_key(kind: JobKind, payload: &Value) -> String {
     hex::encode(hasher.finalize())[..32].to_string()
 }
 
-/// Outcome of claiming a remote-job dedupe slot.
+/// Outcome of claiming a job dedupe slot.
 enum DedupeClaim {
     /// This caller owns the slot and may enqueue.
     Claimed,
@@ -606,7 +622,7 @@ impl Dispatcher {
         self.dispatch(kind.queue(), kind, payload, None, true).await
     }
 
-    /// Enqueue `kind` on its default queue, skipping the remote dedupe
+    /// Enqueue `kind` on its default queue, skipping the payload dedupe
     /// claim — for job kinds that re-derive their effect from current
     /// state at execution time. Suppressing such an enqueue as a
     /// duplicate loses the state transition it represents: the
@@ -636,8 +652,8 @@ impl Dispatcher {
             .await
     }
 
-    /// Shared claim → push path for every enqueue variant. Remote
-    /// queues first claim a dedupe slot for `(kind, payload)`; a held
+    /// Shared claim → push path for every enqueue variant. Eligible
+    /// kinds first claim a dedupe slot for `(kind, payload)`; a held
     /// slot short-circuits to the existing job id. The claim is
     /// released if the push itself fails. `dedupe` opts out of the
     /// claim for state-deriving jobs (see [`Self::enqueue_no_dedupe`]).
@@ -650,8 +666,8 @@ impl Dispatcher {
         dedupe: bool,
     ) -> Result<String> {
         let mut envelope = JobEnvelope::new(kind, queue, payload, self.max_attempts);
-        let dedupe_key =
-            (dedupe && queue.is_remote()).then(|| remote_dedupe_key(kind, &envelope.payload));
+        let dedupe_key = (dedupe && (queue.is_remote() || kind.dedupe_by_payload()))
+            .then(|| payload_dedupe_key(kind, &envelope.payload));
         if let Some(key) = dedupe_key {
             match self.claim_dedupe(&key, &envelope.id).await? {
                 DedupeClaim::Duplicate(id) => return Ok(id),
@@ -694,7 +710,7 @@ impl Dispatcher {
                 .arg(job_id)
                 .arg("NX")
                 .arg("EX")
-                .arg(REMOTE_JOB_DEDUPE_TTL_SECONDS)
+                .arg(JOB_DEDUPE_TTL_SECONDS)
                 .query_async(&mut *conn)
                 .await?;
             if claimed.is_some() {
@@ -792,23 +808,23 @@ mod tests {
     }
 
     #[test]
-    fn remote_dedupe_key_is_payload_sensitive() {
-        let resolve = remote_dedupe_key(
+    fn payload_dedupe_key_is_payload_sensitive() {
+        let resolve = payload_dedupe_key(
             JobKind::RemoteStatusFetch,
             &serde_json::json!({"uri": "https://example.com/1"}),
         );
-        let refresh = remote_dedupe_key(
+        let refresh = payload_dedupe_key(
             JobKind::RemoteStatusFetch,
             &serde_json::json!({"uri": "https://example.com/1", "refresh": true}),
         );
-        let other_uri = remote_dedupe_key(
+        let other_uri = payload_dedupe_key(
             JobKind::RemoteStatusFetch,
             &serde_json::json!({"uri": "https://example.com/2"}),
         );
         assert_ne!(resolve, refresh);
         assert_ne!(resolve, other_uri);
         // Object key order must not change the key.
-        let reordered = remote_dedupe_key(
+        let reordered = payload_dedupe_key(
             JobKind::RemoteStatusFetch,
             &serde_json::json!({"refresh": true, "uri": "https://example.com/1"}),
         );

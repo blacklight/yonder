@@ -33,7 +33,23 @@ Remote accounts' counts come from their actor documents:
 
 - Outbound follows are real AP: `Follow` through `delivery::publish`,
   `Undo(Follow)` on unfollow. Remote `Accept`/`Reject` settle via
-  pubby's `on_follow_response`.
+  pubby's `on_follow_response` (with a shared-inbox fallback in
+  `interactions::inbound`).
+- An unanswered outbound remote `Follow` is retransmitted after two
+  minutes with a fresh activity id, then every two minutes up to five
+  total wire sends. The self-chaining `outbound_follow_retry` job is
+  conditional on the pending row's current activity id, so `Accept`,
+  `Reject`, unfollow or a user re-follow stops the chain. Retry ids are
+  deterministic per chain link; duplicate or retried jobs converge
+  through the delivery ledger instead of posting twice. This covers
+  first-contact federation loss (Lemmy initializes new-instance
+  federation cursors after already-queued activities). Worker startup
+  also scans still-pending remote rows, recovering rows that predate
+  the mechanism or whose delayed chain was lost; payload dedupe keeps
+  live chains singular. Locked **local** follow requests never use this
+  path. Withdrawing a pending remote follow terminally cancels its
+  still-queued `Follow` deliveries before publishing `Undo{Follow}`, so
+  a slow copy or retransmission cannot resurrect the withdrawal.
 - Inbound `Follow` is pubby-native (auto-accept, or stored request for
   locked accounts). The `on_activity` hook enqueues a delayed
   `FollowEvent` job that reads which row landed and emits `follow` or

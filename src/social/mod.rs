@@ -43,5 +43,9 @@ pub fn register_jobs(
             crate::jobs::JobKind::RemoteNetworkSync,
             jobs::RemoteNetworkSyncJob::new(ap.clone()),
         );
+        registry.register(
+            crate::jobs::JobKind::OutboundFollowRetry,
+            jobs::OutboundFollowRetryJob::new(ap.clone()),
+        );
     }
 }

@@ -371,6 +371,20 @@ async fn start_worker(
         let ap = crate::activitypub::build(config, &pool, &redis, &dispatcher, bus).await?;
         ap_ctx = Some(ap);
     }
+    if ap_ctx.is_some() {
+        match crate::users::relationships::schedule_pending_outbound_follow_retries(
+            &pool,
+            &dispatcher,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "scheduled pending outbound follow retries"),
+            Err(e) => {
+                tracing::warn!(error = %e, "pending outbound follow retry recovery failed")
+            }
+        }
+    }
     let registry = build_registry(ap_ctx.as_ref());
     let ctx = crate::jobs::JobContext {
         db: pool,

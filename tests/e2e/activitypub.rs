@@ -24,7 +24,8 @@ use yonder::activitypub::{self, actors};
 use yonder::cache::Redis;
 use yonder::config::Config;
 use yonder::http::AppState;
-use yonder::jobs::{Dispatcher, JobContext, JobHandler};
+use yonder::jobs::{Dispatcher, JobContext, JobEnvelope, JobHandler, JobKind};
+use yonder::social;
 
 use crate::harness;
 
@@ -74,6 +75,25 @@ async fn seed_remote(pool: &PgPool, actor_id: &str, username: &str) {
     )
     .bind(username)
     .bind(actor_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Cache the actor document pubby's recipient collector reads when fanning
+/// out a directed activity. Without it the collector would try live HTTP.
+async fn seed_remote_document(pool: &PgPool, actor_id: &str) {
+    sqlx::query(
+        "INSERT INTO actor_cache (actor_id, actor_data) VALUES ($1, $2) \
+         ON CONFLICT (actor_id) DO UPDATE SET actor_data = EXCLUDED.actor_data",
+    )
+    .bind(actor_id)
+    .bind(json!({
+        "id": actor_id,
+        "type": "Person",
+        "preferredUsername": actor_id.rsplit('/').next().unwrap_or("remote"),
+        "inbox": "https://remote.example/inbox",
+    }))
     .execute(pool)
     .await
     .unwrap();
@@ -651,6 +671,498 @@ async fn stream_len(redis: &Redis, queue: &str) -> usize {
     conn.xlen(redis.key(&format!("queue:{queue}")))
         .await
         .unwrap()
+}
+
+async fn delayed_envelopes(redis: &Redis) -> Vec<JobEnvelope> {
+    let mut conn = redis.conn().await.unwrap();
+    let bodies: Vec<String> = conn.zrange(redis.key("jobs:delayed"), 0, -1).await.unwrap();
+    bodies
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect()
+}
+
+fn retry_envelope_for(
+    envelopes: &[JobEnvelope],
+    account_id: i64,
+    target_account_id: i64,
+    send_number: i64,
+) -> Option<JobEnvelope> {
+    envelopes
+        .iter()
+        .filter(|envelope| envelope.kind == JobKind::OutboundFollowRetry)
+        .find(|envelope| {
+            envelope.payload.get("account_id").and_then(Value::as_i64) == Some(account_id)
+                && envelope
+                    .payload
+                    .get("target_account_id")
+                    .and_then(Value::as_i64)
+                    == Some(target_account_id)
+                && envelope.payload.get("send_number").and_then(Value::as_i64) == Some(send_number)
+        })
+        .cloned()
+}
+
+fn retry_envelope_count(
+    envelopes: &[JobEnvelope],
+    account_id: i64,
+    target_account_id: i64,
+    send_number: i64,
+) -> usize {
+    envelopes
+        .iter()
+        .filter(|envelope| envelope.kind == JobKind::OutboundFollowRetry)
+        .filter(|envelope| {
+            envelope.payload.get("account_id").and_then(Value::as_i64) == Some(account_id)
+                && envelope
+                    .payload
+                    .get("target_account_id")
+                    .and_then(Value::as_i64)
+                    == Some(target_account_id)
+                && envelope.payload.get("send_number").and_then(Value::as_i64) == Some(send_number)
+        })
+        .count()
+}
+
+async fn remove_retry_envelopes(
+    redis: &Redis,
+    account_id: i64,
+    target_account_id: i64,
+    send_number: i64,
+) {
+    let mut conn = redis.conn().await.unwrap();
+    let bodies: Vec<String> = conn.zrange(redis.key("jobs:delayed"), 0, -1).await.unwrap();
+    for body in bodies {
+        let envelope: JobEnvelope = serde_json::from_str(&body).unwrap();
+        if envelope.kind == JobKind::OutboundFollowRetry
+            && envelope.payload.get("account_id").and_then(Value::as_i64) == Some(account_id)
+            && envelope
+                .payload
+                .get("target_account_id")
+                .and_then(Value::as_i64)
+                == Some(target_account_id)
+            && envelope.payload.get("send_number").and_then(Value::as_i64) == Some(send_number)
+        {
+            if let Some(key) = &envelope.dedupe_key {
+                let _: i64 = conn
+                    .del(redis.key(&format!("jobs:dedupe:{key}")))
+                    .await
+                    .unwrap();
+            }
+            let removed: i64 = conn.zrem(redis.key("jobs:delayed"), &body).await.unwrap();
+            assert_eq!(removed, 1);
+        }
+    }
+}
+
+async fn pending_follow_activity(pool: &PgPool, account_id: i64, target_account_id: i64) -> Value {
+    sqlx::query_scalar(
+        "SELECT activity FROM follow_requests \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(account_id)
+    .bind(target_account_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn local_follow_activity_count(pool: &PgPool, actor: &str, object: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM activities \
+         WHERE local AND type = 'Follow' \
+           AND object->>'actor' = $1 AND object->>'object' = $2",
+    )
+    .bind(actor)
+    .bind(object)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_follow_retry_retransmits_fresh_follow_and_stops_after_accept() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let alice = seed_actor(&state.db, "alice").await;
+    let target = "https://remote.example/users/community";
+    seed_remote(&state.db, target, "community").await;
+    seed_remote_document(&state.db, target).await;
+    let target_account_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM accounts WHERE actor_id = $1 AND domain IS NOT NULL",
+    )
+    .bind(target)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+
+    let config = state.config();
+    let rel_ctx =
+        yonder::users::relationships::Ctx::for_parts(&state.db, &config, state.ap.as_ref());
+    let outcome = yonder::users::relationships::follow(
+        rel_ctx,
+        alice.id,
+        target_account_id,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        yonder::users::relationships::FollowOutcome::Requested
+    );
+
+    let original = pending_follow_activity(&state.db, alice.id, target_account_id).await;
+    let original_id = original.get("id").and_then(Value::as_str).unwrap();
+    let first = retry_envelope_for(
+        &delayed_envelopes(&state.redis).await,
+        alice.id,
+        target_account_id,
+        2,
+    )
+    .expect("initial follow should schedule retry send 2");
+    assert_eq!(
+        first
+            .payload
+            .get("expected_activity_id")
+            .and_then(Value::as_str),
+        Some(original_id)
+    );
+
+    // Startup recovery rediscovers the same pending row, but payload
+    // dedupe suppresses the already-live chain link instead of stacking
+    // a duplicate delayed job.
+    yonder::users::relationships::schedule_pending_outbound_follow_retries(
+        &state.db,
+        &state.ap.as_ref().unwrap().core.dispatcher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry_envelope_count(
+            &delayed_envelopes(&state.redis).await,
+            alice.id,
+            target_account_id,
+            2,
+        ),
+        1
+    );
+
+    let job = social::jobs::OutboundFollowRetryJob::new(state.ap.as_ref().unwrap().clone());
+    job.run(&job_ctx(&state), &first.payload).await.unwrap();
+
+    let retry = pending_follow_activity(&state.db, alice.id, target_account_id).await;
+    let retry_id = retry.get("id").and_then(Value::as_str).unwrap();
+    assert_ne!(retry_id, original_id);
+    assert_eq!(
+        Some(retry_id),
+        first
+            .payload
+            .get("retry_activity_id")
+            .and_then(Value::as_str)
+    );
+    assert_eq!(retry.get("type").and_then(Value::as_str), Some("Follow"));
+    assert_eq!(
+        retry.get("actor").and_then(Value::as_str),
+        Some(&*alice.actor_id)
+    );
+    assert_eq!(retry.get("object").and_then(Value::as_str), Some(target));
+
+    // The retry is a real outbound activity with its own durable delivery.
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1 AND local AND type = 'Follow')",
+    )
+    .bind(retry_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(stored);
+    let delivery_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id \
+         WHERE a.activity_id = $1",
+    )
+    .bind(retry_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(delivery_rows, 1);
+
+    // A worker retry of the same envelope must not republish the retry:
+    // the row already carries this payload's activity id, so the rerun
+    // only ensures the next chain link exists.
+    let before_rerun = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    job.run(&job_ctx(&state), &first.payload).await.unwrap();
+    let after_rerun = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    assert_eq!(before_rerun, after_rerun);
+
+    // If the process died after committing the retry but before its
+    // chain enqueue, the worker retry must heal that missing link
+    // without publishing another copy of the same wire Follow.
+    remove_retry_envelopes(&state.redis, alice.id, target_account_id, 3).await;
+    job.run(&job_ctx(&state), &first.payload).await.unwrap();
+    assert_eq!(
+        before_rerun,
+        local_follow_activity_count(&state.db, &alice.actor_id, target).await
+    );
+
+    let next = retry_envelope_for(
+        &delayed_envelopes(&state.redis).await,
+        alice.id,
+        target_account_id,
+        3,
+    )
+    .expect("successful retry should chain send 3");
+    assert_eq!(
+        next.payload
+            .get("expected_activity_id")
+            .and_then(Value::as_str),
+        Some(retry_id)
+    );
+
+    // An Accept for any of the pair's Follow activities settles the
+    // handshake. Once the pending row is gone, the already-scheduled
+    // next retry is a no-op rather than resurrecting the request.
+    let accept = json!({
+        "id": format!("{target}#accepts/follows/retry-test"),
+        "type": "Accept",
+        "actor": target,
+        "object": original,
+    });
+    let activity = Activity::from_json(&accept);
+    let disposition =
+        yonder::interactions::inbound::handle(&state.ap.as_ref().unwrap().core, &activity, &accept)
+            .unwrap();
+    assert!(matches!(disposition, ActivityDisposition::Handled));
+    let following: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(alice.id)
+    .bind(target_account_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(following);
+
+    let before = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    job.run(&job_ctx(&state), &next.payload).await.unwrap();
+    let after = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    assert_eq!(before, after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_follow_retry_is_bounded_and_remote_only() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let alice = seed_actor(&state.db, "alice").await;
+    let locked = seed_actor(&state.db, "locked").await;
+    sqlx::query("UPDATE accounts SET locked = true WHERE id = $1")
+        .bind(locked.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let config = state.config();
+    let rel_ctx =
+        yonder::users::relationships::Ctx::for_parts(&state.db, &config, state.ap.as_ref());
+    let outcome =
+        yonder::users::relationships::follow(rel_ctx, alice.id, locked.id, Default::default())
+            .await
+            .unwrap();
+    assert_eq!(
+        outcome,
+        yonder::users::relationships::FollowOutcome::Requested
+    );
+    assert!(retry_envelope_for(
+        &delayed_envelopes(&state.redis).await,
+        alice.id,
+        locked.id,
+        2,
+    )
+    .is_none());
+
+    let target = "https://remote.example/users/bounded";
+    seed_remote(&state.db, target, "bounded").await;
+    seed_remote_document(&state.db, target).await;
+    let target_account_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM accounts WHERE actor_id = $1 AND domain IS NOT NULL",
+    )
+    .bind(target)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let outcome = yonder::users::relationships::follow(
+        rel_ctx,
+        alice.id,
+        target_account_id,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        yonder::users::relationships::FollowOutcome::Requested
+    );
+
+    let current = pending_follow_activity(&state.db, alice.id, target_account_id).await;
+    let current_id = current.get("id").and_then(Value::as_str).unwrap();
+    let final_retry_id = format!("{}#follows/retry-5-final-test", alice.actor_id);
+    let final_payload = json!({
+        "account_id": alice.id,
+        "target_account_id": target_account_id,
+        "expected_activity_id": current_id,
+        "retry_activity_id": final_retry_id,
+        "send_number": yonder::users::relationships::OUTBOUND_FOLLOW_MAX_SENDS,
+    });
+    let job = social::jobs::OutboundFollowRetryJob::new(state.ap.as_ref().unwrap().clone());
+    job.run(&job_ctx(&state), &final_payload).await.unwrap();
+
+    assert!(retry_envelope_for(
+        &delayed_envelopes(&state.redis).await,
+        alice.id,
+        target_account_id,
+        yonder::users::relationships::OUTBOUND_FOLLOW_MAX_SENDS + 1,
+    )
+    .is_none());
+
+    // Startup recovery parses the retry ordinal too: a row already at
+    // the final send is left in `requested` state without a new chain.
+    yonder::users::relationships::schedule_pending_outbound_follow_retries(
+        &state.db,
+        &state.ap.as_ref().unwrap().core.dispatcher,
+    )
+    .await
+    .unwrap();
+    assert!(retry_envelope_for(
+        &delayed_envelopes(&state.redis).await,
+        alice.id,
+        target_account_id,
+        yonder::users::relationships::OUTBOUND_FOLLOW_MAX_SENDS + 1,
+    )
+    .is_none());
+
+    let before = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    let beyond_payload = json!({
+        "account_id": alice.id,
+        "target_account_id": target_account_id,
+        "expected_activity_id": final_retry_id,
+        "retry_activity_id": format!("{}#follows/beyond-test", alice.actor_id),
+        "send_number": yonder::users::relationships::OUTBOUND_FOLLOW_MAX_SENDS + 1,
+    });
+    job.run(&job_ctx(&state), &beyond_payload).await.unwrap();
+    let after = local_follow_activity_count(&state.db, &alice.actor_id, target).await;
+    assert_eq!(before, after);
+
+    // A pending row written before this mechanism existed has no live
+    // delayed job. Startup recovery adopts it exactly once (payload
+    // dedupe makes a repeated scan return the existing chain link).
+    let legacy = "https://remote.example/users/legacy";
+    seed_remote(&state.db, legacy, "legacy").await;
+    let legacy_target_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM accounts WHERE actor_id = $1 AND domain IS NOT NULL",
+    )
+    .bind(legacy)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let legacy_follow = json!({
+        "id": format!("{}#follows/legacy-original", alice.actor_id),
+        "type": "Follow",
+        "actor": alice.actor_id,
+        "object": legacy,
+    });
+    sqlx::query(
+        "INSERT INTO follow_requests (account_id, target_account_id, activity) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(alice.id)
+    .bind(legacy_target_id)
+    .bind(&legacy_follow)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        yonder::users::relationships::schedule_pending_outbound_follow_retries(
+            &state.db,
+            &state.ap.as_ref().unwrap().core.dispatcher,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        retry_envelope_count(
+            &delayed_envelopes(&state.redis).await,
+            alice.id,
+            legacy_target_id,
+            2,
+        ),
+        1
+    );
+
+    // Withdrawing a pending remote follow terminally cancels its queued
+    // Follow deliveries before the Undo is published. Otherwise a slow
+    // first delivery — or one of these retries — could arrive after the
+    // Undo and resurrect the relationship on the remote.
+    let withdrawn = "https://remote.example/users/withdrawn";
+    seed_remote(&state.db, withdrawn, "withdrawn").await;
+    seed_remote_document(&state.db, withdrawn).await;
+    let withdrawn_target_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM accounts WHERE actor_id = $1 AND domain IS NOT NULL",
+    )
+    .bind(withdrawn)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let outcome = yonder::users::relationships::follow(
+        rel_ctx,
+        alice.id,
+        withdrawn_target_id,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        yonder::users::relationships::FollowOutcome::Requested
+    );
+    let pending_before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id          WHERE d.state = 'pending' AND a.type = 'Follow' \
+           AND a.actor_id = $1 AND a.object_id = $2",
+    )
+    .bind(&alice.actor_id)
+    .bind(withdrawn)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(pending_before, 1);
+
+    let removed = yonder::users::relationships::unfollow(rel_ctx, alice.id, withdrawn_target_id)
+        .await
+        .unwrap();
+    assert!(removed);
+    let pending_after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id          WHERE d.state = 'pending' AND a.type = 'Follow' \
+           AND a.actor_id = $1 AND a.object_id = $2",
+    )
+    .bind(&alice.actor_id)
+    .bind(withdrawn)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(pending_after, 0);
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM deliveries d JOIN activities a ON a.id = d.activity_id          WHERE d.state = 'failed' AND d.last_error = 'superseded by Undo(Follow)' \
+           AND a.type = 'Follow' AND a.actor_id = $1 AND a.object_id = $2)",
+    )
+    .bind(&alice.actor_id)
+    .bind(withdrawn)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(cancelled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

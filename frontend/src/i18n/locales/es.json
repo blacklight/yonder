@@ -1631,6 +1631,8 @@
     "notificationsOn": "Notificaciones activadas",
     "members": "{count} miembros",
     "posts": "{count} publicaciones",
+    "actions": "Acciones",
+    "notificationsOff": "Desactivar notificaciones",
     "newThread": "Nuevo hilo",
     "forum": "Hilos",
     "forumEmpty": "Todavía no hay hilos aquí.",

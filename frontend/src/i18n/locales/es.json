@@ -1178,6 +1178,8 @@
     "type": {
       "follow": "{name} te siguió",
       "follow_request": "{name} solicitó seguirte",
+      "group_follow": "{name} empezó a seguir a {group}",
+      "group_follow_request": "{name} solicitó seguir a {group}",
       "mention": "{name} te mencionó",
       "favourite": "A {name} le gustó tu publicación",
       "reblog": "{name} impulsó tu publicación",

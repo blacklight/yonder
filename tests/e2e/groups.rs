@@ -169,8 +169,8 @@ fn job_ctx(state: &AppState) -> JobContext {
     }
 }
 
-/// `(type, recipient account)` pairs queued for notification fan-out.
-async fn fanout_events(env: &Env) -> Vec<(String, i64)> {
+/// `(type, recipient account, target account)` triples queued for notification fan-out.
+async fn fanout_events(env: &Env) -> Vec<(String, i64, Option<i64>)> {
     let mut conn = env
         .state
         .redis
@@ -203,6 +203,7 @@ async fn fanout_events(env: &Env) -> Vec<(String, i64)> {
                     Some((
                         env["payload"]["type"].as_str()?.to_string(),
                         env["payload"]["account_id"].as_i64()?,
+                        env["payload"]["target_account_id"].as_i64(),
                     ))
                 }),
         );
@@ -607,12 +608,16 @@ async fn locked_group_queues_follow_requests_for_moderator_decisions() {
     let events = fanout_events(&env).await;
     let recipients: std::collections::HashSet<i64> = events
         .iter()
-        .filter(|(kind, _)| kind == "follow_request")
-        .map(|(_, account)| *account)
+        .filter(|(kind, _, target)| kind == "group_follow_request" && *target == Some(group_id))
+        .map(|(_, account, _)| *account)
         .collect();
     assert!(recipients.contains(&owner_id), "{events:?}");
     assert!(recipients.contains(&moderator_id), "{events:?}");
     assert!(!recipients.contains(&group_id), "{events:?}");
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "follow_request"),
+        "group requests must not use the personal follow-request type: {events:?}"
+    );
 
     let (status, list) = request(
         &env.app,
@@ -752,6 +757,17 @@ async fn unlocked_group_autoaccepts_and_owner_loss_reassigns_oldest_moderator() 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["following"], true);
     assert_eq!(body["requested"], false);
+    let events = fanout_events(&env).await;
+    assert!(
+        events.iter().any(|(kind, account, target)| {
+            kind == "group_follow" && *account == owner_id && *target == Some(group_id)
+        }),
+        "accepted group follows must notify moderators with the group as target: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "follow"),
+        "group follows must not use the personal follow type: {events:?}"
+    );
 
     // A second owned group without any remaining moderator is deleted
     // instead of reassigned.

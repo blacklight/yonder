@@ -56,6 +56,17 @@ impl JobHandler for NotificationFanoutJob {
         if suppressed(&ctx.db, &ev).await? {
             return Ok(());
         }
+        if matches!(
+            ev.kind,
+            NotificationType::GroupFollow | NotificationType::GroupFollowRequest
+        ) && ev.target_account_id.is_none()
+        {
+            tracing::warn!(
+                kind = ev.kind.as_str(),
+                "group notification lacks its target group"
+            );
+            return Ok(());
+        }
         // `None` = dedupe hit: no row, no events, no email.
         let id = match (ev.kind, ev.migration_event_id, ev.target_account_id) {
             (NotificationType::Move, Some(event_id), Some(target)) => {
@@ -69,7 +80,16 @@ impl JobHandler for NotificationFanoutJob {
                 return Ok(());
             }
             _ => {
-                super::insert(&ctx.db, ev.to, ev.from, ev.kind, ev.status_id, ev.report_id).await?
+                super::insert(
+                    &ctx.db,
+                    ev.to,
+                    ev.from,
+                    ev.kind,
+                    ev.status_id,
+                    ev.report_id,
+                    ev.target_account_id,
+                )
+                .await?
             }
         };
         let Some(id) = id else {
@@ -176,6 +196,24 @@ async fn resolve(db: &PgPool, payload: &Value) -> Result<Option<Target>> {
 async fn suppressed(db: &PgPool, ev: &Target) -> Result<bool> {
     if ev.from == ev.to {
         return Ok(true);
+    }
+    if matches!(
+        ev.kind,
+        NotificationType::GroupFollow | NotificationType::GroupFollowRequest
+    ) {
+        let still_actionable: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+             SELECT 1 FROM accounts g \
+             JOIN group_moderators gm ON gm.group_account_id = g.id \
+             WHERE g.id = $1 AND g.actor_type = 'Group' AND gm.account_id = $2)",
+        )
+        .bind(ev.target_account_id)
+        .bind(ev.to)
+        .fetch_one(db)
+        .await?;
+        if !still_actionable {
+            return Ok(true);
+        }
     }
     match is_local_account(db, ev.to).await {
         // A recipient without an accounts row was deleted between
@@ -364,6 +402,7 @@ async fn enqueue_email(ctx: &JobContext, ev: &Target) {
                 "account_id": ev.to,
                 "from_account_id": ev.from,
                 "status_id": ev.status_id,
+                "target_account_id": ev.target_account_id,
             }),
         )
         .await

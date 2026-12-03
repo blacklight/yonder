@@ -412,7 +412,8 @@ export interface Notification {
   status?: Status | null;
   /** `admin.report` rows carry the referenced Report object. */
   report?: Report | null;
-  /** `move` rows (Yonder/Akkoma extension) carry the destination. */
+  /** Contextual target: the destination for `move`, or the moderated
+   * group for `group_follow`/`group_follow_request`. */
   target?: Account | null;
 }
 

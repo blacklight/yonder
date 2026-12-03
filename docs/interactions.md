@@ -86,8 +86,10 @@ target's author drop silently. `Undo` arms inspect the inner type —
 
 Interactions *emit events*, never write `notifications` rows: local
 actions enqueue `NotificationFanout` with
-`{type, from_account_id, status_id, account_id}` (suppressed for
-self-interactions, remote recipients and blocked actors); inbound
+`{type, from_account_id, status_id, account_id}` plus an optional
+`target_account_id` for contextual targets such as moderated groups
+(suppressed for self-interactions, remote recipients and blocked actors);
+inbound
 Like/Announce/quote Creates flow through pubby's
 `on_interaction_received`; `EmojiReact` enqueues the same payload
 explicitly. Epic 16 owns the job. Bookmarks emit nothing.

@@ -151,7 +151,14 @@ async fn subscriptions(db: &sqlx::PgPool, account_id: i64) -> Result<Vec<Subscri
 /// API validates against).
 fn alert_enabled(data: &Value, kind: super::NotificationType) -> bool {
     let alerts = data.get("alerts");
-    let key = alerts.and_then(|a| a.get(kind.as_str())).or_else(|| {
+    // Group relationship notices share the ordinary follow/follow-request
+    // subscription switches rather than growing client-specific alert keys.
+    let alert_key = match kind {
+        super::NotificationType::GroupFollow => "follow",
+        super::NotificationType::GroupFollowRequest => "follow_request",
+        _ => kind.as_str(),
+    };
+    let key = alerts.and_then(|a| a.get(alert_key)).or_else(|| {
         (kind == super::NotificationType::EmojiReaction)
             .then(|| alerts.and_then(|a| a.get("reaction")))
             .flatten()
@@ -207,7 +214,7 @@ async fn policy_allowed(
 
 /// One-line event text per notification type — post content is never
 /// included: push services and lock screens shouldn't carry DM text.
-fn event_text(kind: super::NotificationType, actor: &str) -> String {
+fn event_text(kind: super::NotificationType, actor: &str, group: Option<&str>) -> String {
     match kind {
         super::NotificationType::Mention => format!("{actor} mentioned you"),
         super::NotificationType::Favourite => format!("{actor} favourited your post"),
@@ -217,6 +224,14 @@ fn event_text(kind: super::NotificationType, actor: &str) -> String {
         super::NotificationType::FollowRequest => {
             format!("{actor} requested to follow you")
         }
+        super::NotificationType::GroupFollow => match group {
+            Some(group) => format!("{actor} followed {group}"),
+            None => format!("{actor} followed a group you moderate"),
+        },
+        super::NotificationType::GroupFollowRequest => match group {
+            Some(group) => format!("{actor} requested to follow {group}"),
+            None => format!("{actor} requested to follow a group you moderate"),
+        },
         super::NotificationType::Poll => "A poll you voted in has ended".to_string(),
         super::NotificationType::Status => format!("{actor} just posted"),
         super::NotificationType::Update => format!("{actor} edited a post"),
@@ -243,6 +258,13 @@ fn event_text(kind: super::NotificationType, actor: &str) -> String {
 /// The encrypted JSON document the service worker receives.
 async fn build_payload(ctx: &JobContext, row: &super::NotificationRow) -> Result<Value> {
     let (actor_name, icon) = sender_identity(ctx, row.from_account_id).await;
+    let group_name = match (row.kind, row.target_account_id) {
+        (
+            super::NotificationType::GroupFollow | super::NotificationType::GroupFollowRequest,
+            Some(target),
+        ) => target_group_name(ctx, target).await,
+        _ => None,
+    };
     let locale: Option<String> =
         sqlx::query_scalar("SELECT locale FROM users WHERE account_id = $1")
             .bind(row.account_id)
@@ -252,7 +274,7 @@ async fn build_payload(ctx: &JobContext, row: &super::NotificationRow) -> Result
     Ok(json!({
         "notification_id": row.id.to_string(),
         "notification_type": row.kind.as_str(),
-        "title": event_text(row.kind, &actor_name),
+        "title": event_text(row.kind, &actor_name, group_name.as_deref()),
         "body": "",
         "icon": icon,
         "badge": "/icons/maskable-192.png",
@@ -265,6 +287,27 @@ async fn build_payload(ctx: &JobContext, row: &super::NotificationRow) -> Result
                 .unwrap_or_else(|| "/notifications".to_string()),
         },
     }))
+}
+
+/// Display label of the group targeted by a group relationship row.
+async fn target_group_name(ctx: &JobContext, account_id: i64) -> Option<String> {
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT username, domain, display_name FROM accounts \
+         WHERE id = $1 AND actor_type = 'Group'",
+    )
+    .bind(account_id)
+    .fetch_optional(&ctx.db)
+    .await
+    .ok()??;
+    let (username, domain, display) = row;
+    Some(
+        display
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| match domain {
+                Some(domain) => format!("{username}@{domain}"),
+                None => username,
+            }),
+    )
 }
 
 /// Sender display label + avatar URL for the payload — falls back to
@@ -577,5 +620,38 @@ mod tests {
             &json!({}),
             super::super::NotificationType::EmojiReaction
         ));
+    }
+
+    #[test]
+    fn group_notices_use_the_relationship_alert_switches_and_name_the_group() {
+        let disabled = json!({"alerts": {"follow": false, "follow_request": false}});
+        assert!(!alert_enabled(
+            &disabled,
+            super::super::NotificationType::GroupFollow
+        ));
+        assert!(!alert_enabled(
+            &disabled,
+            super::super::NotificationType::GroupFollowRequest
+        ));
+        assert!(alert_enabled(
+            &json!({}),
+            super::super::NotificationType::GroupFollow
+        ));
+        assert_eq!(
+            event_text(
+                super::super::NotificationType::GroupFollow,
+                "Alice",
+                Some("Rustaceans"),
+            ),
+            "Alice followed Rustaceans"
+        );
+        assert_eq!(
+            event_text(
+                super::super::NotificationType::GroupFollowRequest,
+                "Alice",
+                Some("Rustaceans"),
+            ),
+            "Alice requested to follow Rustaceans"
+        );
     }
 }

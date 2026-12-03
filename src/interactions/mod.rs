@@ -155,6 +155,33 @@ pub async fn emit_notification_event_ext(
     report_id: Option<i64>,
     to_account_id: i64,
 ) -> Result<()> {
+    emit_notification_event_inner(
+        db,
+        dispatcher,
+        kind,
+        from_account_id,
+        status_id,
+        report_id,
+        None,
+        to_account_id,
+    )
+    .await
+}
+
+/// [`emit_notification_event_ext`] plus the contextual account the
+/// notification is about. That context is currently the moderated group
+/// behind `group_follow`/`group_follow_request` events.
+#[allow(clippy::too_many_arguments)]
+async fn emit_notification_event_inner(
+    db: &PgPool,
+    dispatcher: &Dispatcher,
+    kind: &str,
+    from_account_id: i64,
+    status_id: Option<i64>,
+    report_id: Option<i64>,
+    target_account_id: Option<i64>,
+    to_account_id: i64,
+) -> Result<()> {
     if from_account_id == to_account_id {
         return Ok(());
     }
@@ -175,30 +202,37 @@ pub async fn emit_notification_event_ext(
     }
     // A group has no `users` row, so it cannot receive notifications.
     // Relationship events mean "the people running the group": fan them
-    // out to the owner/moderators instead. Mention/status-type events
-    // addressed to the group itself are dropped here; group-content
-    // routing is a later section's concern.
+    // out to the owner/moderators as group-targeted types, keeping the
+    // group account as context. Mention/status-type events addressed to
+    // the group itself are dropped here; group-content routing is a
+    // later section's concern.
     if target.1 == "Group" {
-        if !matches!(kind, "follow" | "follow_request") {
+        let Some(moderator_kind) = (match kind {
+            "follow" => Some("group_follow"),
+            "follow_request" => Some("group_follow_request"),
+            _ => None,
+        }) else {
             return Ok(());
-        }
+        };
+        let group_account_id = to_account_id;
         let moderators = sqlx::query_scalar::<_, i64>(
             "SELECT gm.account_id FROM group_moderators gm \
              JOIN accounts a ON a.id = gm.account_id \
              WHERE gm.group_account_id = $1 \
                AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
         )
-        .bind(to_account_id)
+        .bind(group_account_id)
         .fetch_all(db)
         .await?;
         for moderator in moderators {
-            Box::pin(emit_notification_event_ext(
+            Box::pin(emit_notification_event_inner(
                 db,
                 dispatcher,
-                kind,
+                moderator_kind,
                 from_account_id,
                 status_id,
                 report_id,
+                Some(group_account_id),
                 moderator,
             ))
             .await?;
@@ -213,6 +247,7 @@ pub async fn emit_notification_event_ext(
                 "from_account_id": from_account_id,
                 "status_id": status_id,
                 "report_id": report_id,
+                "target_account_id": target_account_id,
                 "account_id": to_account_id,
             }),
         )

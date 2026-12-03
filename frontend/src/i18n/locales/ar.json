@@ -1178,6 +1178,8 @@
     "type": {
       "follow": "تابعك {name}",
       "follow_request": "طلب {name} متابعتك",
+      "group_follow": "بدأ {name} متابعة {group}",
+      "group_follow_request": "طلب {name} متابعة {group}",
       "mention": "أشار {name} إليك",
       "favourite": "أعجب {name} بمنشورك",
       "reblog": "عزّز {name} منشورك",

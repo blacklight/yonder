@@ -25,8 +25,8 @@ export const FILTERS = {
   boosts: ["reblog"],
   quotes: ["quote"],
   mentions: ["mention"],
-  followers: ["follow"],
-  follow_requests: ["follow_request"],
+  followers: ["follow", "group_follow"],
+  follow_requests: ["follow_request", "group_follow_request"],
   reports: ["admin.report"],
   events: [
     "pleroma:participation_request",
@@ -47,6 +47,8 @@ export function notificationTypeKey(n: Notification): string {
 const TYPE_ICONS: Record<string, IconProp> = {
   follow: "user-plus",
   follow_request: "user-plus",
+  group_follow: "user-plus",
+  group_follow_request: "user-plus",
   mention: "at",
   favourite: "star",
   reblog: "retweet",
@@ -74,6 +76,7 @@ export function notificationIcon(n: Notification): IconProp {
 function notificationLabel(n: Notification): string {
   return i18n.global.t(notificationTypeKey(n), {
     name: n.account?.display_name || n.account?.acct || "",
+    group: n.target?.display_name || n.target?.acct || "",
   });
 }
 
@@ -82,6 +85,11 @@ function notificationTarget(n: Notification): string {
   if (n.status?.id) return `/statuses/${n.status.id}`;
   if (n.type === "admin.report" && n.report?.id)
     return `/moderation/reports/${n.report.id}`;
+  if (
+    (n.type === "group_follow" || n.type === "group_follow_request") &&
+    n.target?.acct
+  )
+    return `/c/${encodeURIComponent(n.target.acct)}`;
   if (n.account?.acct) return `/@${n.account.acct}`;
   return "/notifications";
 }

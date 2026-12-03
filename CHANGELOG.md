@@ -43,6 +43,12 @@
 
 ### Fixed
 
+- `groups`: Notify community owners and moderators with group-targeted
+  `group_follow`/`group_follow_request` notification types instead of
+  person-centric follow notices. The notification entity's `target` names
+  the community, follow-request actions use the group moderation endpoints,
+  and notification dedupe distinguishes multiple communities managed by the
+  same moderator.
 - `federation`: Retransmit unanswered outbound remote `Follow` activities
   every two minutes, up to five total wire sends, and recover still-pending
   rows at worker startup. This repairs first-contact federation loss (notably

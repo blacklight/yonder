@@ -591,6 +591,114 @@ async fn dedupe_collapses_repeats() {
     assert_eq!(notification_count(&env.state.db, a).await, 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_follow_notifications_keep_the_group_target_and_dedupe_per_group() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner", "owner@x.com").await;
+    let _applicant = register(&env.app, "applicant", "applicant@x.com").await;
+    let (owner_id, applicant_id) = (
+        account_id(&env.state.db, "owner").await,
+        account_id(&env.state.db, "applicant").await,
+    );
+    let mut groups = Vec::new();
+    for username in ["rustaceans", "art"] {
+        let group_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO accounts (username, actor_id, actor_type, display_name, locked) \
+             VALUES ($1, $2, 'Group', $3, true) RETURNING id",
+        )
+        .bind(username)
+        .bind(format!("{BASE}/ap/groups/{username}"))
+        .bind(match username {
+            "rustaceans" => "Rustaceans",
+            _ => "Art",
+        })
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO groups (account_id) VALUES ($1)")
+            .bind(group_id)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO group_moderators (group_account_id, account_id, role) \
+             VALUES ($1, $2, 'owner')",
+        )
+        .bind(group_id)
+        .bind(owner_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+        groups.push(group_id);
+    }
+
+    let payload = |kind: &str, group_id: i64| {
+        json!({
+            "type": kind,
+            "from_account_id": applicant_id,
+            "target_account_id": group_id,
+            "account_id": owner_id,
+        })
+    };
+    // At-least-once delivery of the same group event collapses, while the
+    // same requester following another moderated group is a distinct row.
+    run_fanout(&env, payload("group_follow_request", groups[0])).await;
+    run_fanout(&env, payload("group_follow_request", groups[0])).await;
+    run_fanout(&env, payload("group_follow_request", groups[1])).await;
+    run_fanout(&env, payload("group_follow", groups[0])).await;
+
+    let rows = sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT type, target_account_id FROM notifications \
+         WHERE account_id = $1 ORDER BY id",
+    )
+    .bind(owner_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("group_follow_request".to_string(), Some(groups[0])),
+            ("group_follow_request".to_string(), Some(groups[1])),
+            ("group_follow".to_string(), Some(groups[0])),
+        ]
+    );
+
+    let (status, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v1/notifications?types[]=group_follow_request",
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["type"], "group_follow_request");
+    assert_eq!(items[0]["account"]["id"], applicant_id.to_string());
+    assert_eq!(items[0]["target"]["id"], groups[1].to_string());
+    assert_eq!(items[0]["target"]["display_name"], "Art");
+    assert_eq!(items[0]["target"]["group"], true);
+
+    // A malformed group event without a group target is dropped rather
+    // than rendered as a person-centric follow notification.
+    let before = notification_count(&env.state.db, owner_id).await;
+    run_fanout(
+        &env,
+        json!({
+            "type": "group_follow",
+            "from_account_id": applicant_id,
+            "account_id": owner_id,
+        }),
+    )
+    .await;
+    assert_eq!(notification_count(&env.state.db, owner_id).await, before);
+}
+
 // ---------------------------------------------------------------------------
 // Suppression filters
 // ---------------------------------------------------------------------------
@@ -929,7 +1037,7 @@ async fn endpoints_list_filters_paginate_clear_dismiss() {
     assert_eq!(body.as_array().unwrap().len(), 1);
 
     // Yonder aliases.
-    for (alias, len) in [("likes", 1), ("boosts", 1), ("all", 3)] {
+    for (alias, len) in [("likes", 1), ("boosts", 1), ("followers", 1), ("all", 3)] {
         let (_, _, body) = request(
             &env.app,
             "GET",
@@ -1508,6 +1616,7 @@ async fn status_notifications_respect_visibility() {
         a,
         notifications::NotificationType::Status,
         Some(dm_id),
+        None,
         None,
     )
     .await

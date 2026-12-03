@@ -1178,6 +1178,8 @@
     "type": {
       "follow": "{name} folgt dir",
       "follow_request": "{name} möchte dir folgen",
+      "group_follow": "{name} folgt jetzt {group}",
+      "group_follow_request": "{name} möchte {group} folgen",
       "mention": "{name} hat dich erwähnt",
       "favourite": "{name} gefällt dein Beitrag",
       "reblog": "{name} hat deinen Beitrag geteilt",

@@ -54,7 +54,13 @@ Remote accounts' counts come from their actor documents:
   locked accounts). The `on_activity` hook enqueues a delayed
   `FollowEvent` job that reads which row landed and emits `follow` or
   `follow_request` — the hook runs before pubby stores, so the event
-  can't be decided inline.
+  can't be decided inline. When the target is a local Group actor the
+  event fans out to its live local owner/moderators as the Yonder
+  extension types `group_follow`/`group_follow_request`, with the group
+  in the notification entity's `target`; the fan-out job revalidates
+  that the recipient still moderates that group. Dedupe includes the
+  target, so one requester following two groups moderated by the same
+  person produces one notification per group.
 - `Block`/`Undo(Block)` are hand-built (pubby has no builder) and
   published to remote targets. An inbound `Block` severs the
   relationship between the blocked local account and the remote

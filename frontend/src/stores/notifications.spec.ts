@@ -165,6 +165,24 @@ describe("notifications store", () => {
     expect(toasts.items[0].to).toBe("/@bob@remote.example");
   });
 
+  it("group notifications toast with the group name and community target", () => {
+    start();
+    latest().emit({
+      stream: ["user:notification"],
+      event: "notification",
+      payload: notif("4", "group_follow", {
+        target: {
+          id: "20",
+          acct: "rust",
+          display_name: "Rustaceans",
+        },
+      }),
+    });
+    const toasts = useToastsStore();
+    expect(toasts.items[0].text).toBe("Bob Loblaw followed Rustaceans");
+    expect(toasts.items[0].to).toBe("/c/rust");
+  });
+
   it("status notifications toast-link to the post", () => {
     start();
     latest().emit({
@@ -202,7 +220,12 @@ describe("notifications store", () => {
       event: "notification",
       payload: notif("11", "follow_request"),
     });
-    expect(store.items.map((n) => n.id)).toEqual(["10"]);
+    latest().emit({
+      stream: ["user:notification"],
+      event: "notification",
+      payload: notif("14", "group_follow"),
+    });
+    expect(store.items.map((n) => n.id)).toEqual(["14", "10"]);
 
     store.activeFilter = "follow_requests";
     latest().emit({
@@ -215,7 +238,12 @@ describe("notifications store", () => {
       event: "notification",
       payload: notif("13", "follow"),
     });
-    expect(store.items.map((n) => n.id)).toEqual(["12", "10"]);
+    latest().emit({
+      stream: ["user:notification"],
+      event: "notification",
+      payload: notif("15", "group_follow_request"),
+    });
+    expect(store.items.map((n) => n.id)).toEqual(["15", "12", "14", "10"]);
   });
 
   it("maps follow filters to backend notification types", async () => {
@@ -231,7 +259,9 @@ describe("notifications store", () => {
     expect(
       urls.some(
         (u) =>
-          u.includes("/notifications?") && u.endsWith("types%5B%5D=follow"),
+          u.includes("/notifications?") &&
+          u.includes("types%5B%5D=follow") &&
+          u.includes("types%5B%5D=group_follow"),
       ),
     ).toBe(true);
 
@@ -242,7 +272,8 @@ describe("notifications store", () => {
       urls.some(
         (u) =>
           u.includes("/notifications?") &&
-          u.endsWith("types%5B%5D=follow_request"),
+          u.includes("types%5B%5D=follow_request") &&
+          u.includes("types%5B%5D=group_follow_request"),
       ),
     ).toBe(true);
   });

@@ -41,10 +41,14 @@ const tabs = computed(
       { key: "threads", label: t("groups.tabs.threads") },
     ] as const,
 );
-const scope = ref<GroupScope>("all");
+const scope = ref<GroupScope>(auth.isLoggedIn ? "subscribed" : "all");
+let initialScopeFallback = auth.isLoggedIn;
 const scopes = computed(
   () =>
     [
+      ...(auth.isLoggedIn
+        ? [{ key: "subscribed", label: t("groups.filters.subscribed") }]
+        : []),
       { key: "all", label: t("groups.filters.all") },
       { key: "local", label: t("groups.filters.local") },
       ...(auth.isLoggedIn
@@ -90,10 +94,22 @@ async function loadGroups(more = false) {
   try {
     const page = await listGroups({
       scope: scope.value,
+      include_requested: scope.value === "subscribed" ? true : undefined,
       q: q.value.trim() || undefined,
       max_id: more ? cursorMaxId(nextCursor.value) : undefined,
     });
     if (seq !== groupsRequestSeq) return;
+    const fallbackToAll =
+      initialScopeFallback &&
+      !more &&
+      scope.value === "subscribed" &&
+      !q.value.trim() &&
+      page.items.length === 0;
+    if (!more) initialScopeFallback = false;
+    if (fallbackToAll) {
+      scope.value = "all";
+      return;
+    }
     groups.value = more ? [...groups.value, ...page.items] : page.items;
     nextCursor.value = page.next;
     await loadRelationships(page.items);
@@ -252,7 +268,8 @@ watch(scope, () => {
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
-    if (!loggedIn && scope.value === "mine") scope.value = "all";
+    if (!loggedIn && (scope.value === "mine" || scope.value === "subscribed"))
+      scope.value = "all";
   },
 );
 watch(q, () => {

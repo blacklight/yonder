@@ -48,6 +48,7 @@ async fn entity(state: &AppState, account: &AccountRow) -> Result<Value> {
     tag = "groups",
     params(
         ("scope" = Option<String>, Query, description = "subscribed | all | local | mine"),
+        ("include_requested" = Option<bool>, Query, description = "For scope=subscribed, also include groups with a pending outbound follow request"),
         ("q" = Option<String>, Query, description = "Case-insensitive filter: username/display-name (all scopes) plus domain for all/subscribed"),
         ("max_id" = Option<i64>, Query), ("min_id" = Option<i64>, Query), ("limit" = Option<i64>, Query),
     ),
@@ -71,6 +72,9 @@ pub async fn list_groups(
         .get("q")
         .map(|q| q.trim().to_lowercase())
         .filter(|q| !q.is_empty());
+    let include_requested = params
+        .get("include_requested")
+        .is_some_and(|v| matches!(v.as_str(), "true" | "1"));
     if matches!(scope, "subscribed" | "mine") && viewer.is_none() {
         return Err(Error::Unauthorized);
     }
@@ -96,8 +100,12 @@ pub async fn list_groups(
             }
             "subscribed" => {
                 sqlx::query(
-                    "SELECT a.id FROM accounts a JOIN follows f ON f.target_account_id=a.id \
-             WHERE a.actor_type='Group' AND f.account_id=$4 \
+                    "SELECT a.id FROM accounts a \
+             WHERE a.actor_type='Group' \
+               AND (EXISTS(SELECT 1 FROM follows f \
+                            WHERE f.target_account_id=a.id AND f.account_id=$4) \
+                    OR ($6::boolean AND EXISTS(SELECT 1 FROM follow_requests fr \
+                               WHERE fr.target_account_id=a.id AND fr.account_id=$4))) \
                AND a.suspended_at IS NULL AND a.deleted_at IS NULL \
                AND ($1::bigint IS NULL OR a.id < $1) AND ($2::bigint IS NULL OR a.id > $2) \
                AND ($5::text IS NULL OR strpos(lower(a.username), $5) > 0 \
@@ -110,6 +118,7 @@ pub async fn list_groups(
                 .bind(page.limit)
                 .bind(viewer.unwrap())
                 .bind(q.as_deref())
+                .bind(include_requested)
                 .fetch_all(&state.db)
                 .await?
             }

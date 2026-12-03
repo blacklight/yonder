@@ -1824,6 +1824,61 @@ async fn undiscoverable_group_hidden_from_public_directory() {
     .await;
     assert_eq!(status, StatusCode::OK, "{subscribed}");
     assert_eq!(subscribed.as_array().unwrap().len(), 1);
+
+    let (status, pending_body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/groups",
+        Some(&owner),
+        Some(json!({
+            "username": "pendingquiet",
+            "discoverable": false,
+            "locked": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending_body}");
+    let pending_group_id: i64 = pending_body["id"].as_str().unwrap().parse().unwrap();
+    let (status, follow) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{pending_group_id}/follow"),
+        Some(&follower),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{follow}");
+    assert_eq!(follow["requested"], true);
+
+    let (status, accepted_only) = request(
+        &env.app,
+        "GET",
+        "/api/v1/yonder/groups?scope=subscribed",
+        Some(&follower),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted_only}");
+    assert_eq!(accepted_only.as_array().unwrap().len(), 1);
+
+    let (status, subscribed) = request(
+        &env.app,
+        "GET",
+        "/api/v1/yonder/groups?scope=subscribed&include_requested=true",
+        Some(&follower),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{subscribed}");
+    let ids: Vec<i64> = subscribed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{subscribed}");
+    assert!(ids.contains(&group_id), "{subscribed}");
+    assert!(ids.contains(&pending_group_id), "{subscribed}");
 }
 
 /// W4 regression: a suspended moderator disappears from every

@@ -38,6 +38,7 @@ async function groupPage(
 export function listGroups(
   query: {
     scope?: GroupScope;
+    include_requested?: boolean;
     q?: string;
     max_id?: string;
     min_id?: string;

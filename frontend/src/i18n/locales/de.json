@@ -1647,6 +1647,7 @@
     },
     "filters": {
       "all": "Alle",
+      "subscribed": "Abonniert",
       "local": "Diese Instanz",
       "mine": "Meine",
       "label": "Community-Filter"

@@ -1647,6 +1647,7 @@
     },
     "filters": {
       "all": "All",
+      "subscribed": "Subscribed",
       "local": "This instance",
       "mine": "Mine",
       "label": "Community filters"

@@ -105,6 +105,7 @@ function mockGroupApi(
     lookup?: number;
     follow?: boolean;
     downvote?: boolean;
+    emptySubscribed?: boolean;
   } = {},
   groupOver: Partial<Account> = {},
   searchAccounts: Account[] | null = null,
@@ -118,8 +119,17 @@ function mockGroupApi(
       const path = url.pathname;
       if (path === "/api/v2/instance")
         return Promise.resolve(json({ yonder: { groups_enabled: true } }));
-      if (path === "/api/v1/yonder/groups" && (init?.method ?? "GET") === "GET")
+      if (
+        path === "/api/v1/yonder/groups" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        if (
+          fail.emptySubscribed &&
+          url.searchParams.get("scope") === "subscribed"
+        )
+          return Promise.resolve(json([]));
         return Promise.resolve(json([g]));
+      }
       if (path === "/api/v1/yonder/groups" && init?.method === "POST")
         return Promise.resolve(json(g));
       if (path === "/api/v1/yonder/groups/20") return Promise.resolve(json(g));
@@ -225,6 +235,53 @@ describe("groups feature", () => {
     expect(wrapper.text()).toContain("Rust");
     expect(wrapper.text()).toContain("!rust");
     expect(wrapper.text()).toContain("Follow");
+  });
+
+  it("defaults to subscribed communities when the viewer has memberships", async () => {
+    const { spy } = mockGroupApi();
+    const { wrapper } = mountWith(GroupsPage);
+    await flushPromises();
+    const directory = spy.mock.calls
+      .map(([input]) => decodeURIComponent(String(input)))
+      .find((input) => input.includes("/api/v1/yonder/groups?"));
+    expect(directory).toContain("scope=subscribed");
+    expect(directory).toContain("include_requested=true");
+    const tab = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Subscribed");
+    expect(tab?.attributes("aria-pressed")).toBe("true");
+  });
+
+  it("falls back to all communities when nothing is subscribed or requested", async () => {
+    const { spy } = mockGroupApi({ emptySubscribed: true });
+    const { wrapper } = mountWith(GroupsPage);
+    await flushPromises();
+    await flushPromises();
+    const directories = spy.mock.calls
+      .map(([input]) => decodeURIComponent(String(input)))
+      .filter((input) => input.includes("/api/v1/yonder/groups?"));
+    expect(directories[0]).toContain("scope=subscribed");
+    expect(directories.at(-1)).toContain("scope=all");
+    const tab = wrapper.findAll("button").find((b) => b.text() === "All");
+    expect(tab?.attributes("aria-pressed")).toBe("true");
+  });
+
+  it("does not fall back after subscribed is selected manually", async () => {
+    const { spy } = mockGroupApi({ emptySubscribed: true });
+    const { wrapper } = mountWith(GroupsPage);
+    await flushPromises();
+    await flushPromises();
+    const tab = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Subscribed");
+    expect(tab).toBeTruthy();
+    await tab!.trigger("click");
+    await flushPromises();
+    expect(tab!.attributes("aria-pressed")).toBe("true");
+    const directories = spy.mock.calls
+      .map(([input]) => decodeURIComponent(String(input)))
+      .filter((input) => input.includes("/api/v1/yonder/groups?"));
+    expect(directories.at(-1)).toContain("scope=subscribed");
   });
 
   it("validates the create dialog username client-side", async () => {

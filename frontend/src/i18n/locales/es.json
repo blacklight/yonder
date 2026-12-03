@@ -1647,6 +1647,7 @@
     },
     "filters": {
       "all": "Todas",
+      "subscribed": "Suscritas",
       "local": "Esta instancia",
       "mine": "Mías",
       "label": "Filtros de comunidades"

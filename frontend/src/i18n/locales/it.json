@@ -1647,6 +1647,7 @@
     },
     "filters": {
       "all": "Tutte",
+      "subscribed": "Iscritte",
       "local": "Questa istanza",
       "mine": "Mie",
       "label": "Filtri delle comunità"

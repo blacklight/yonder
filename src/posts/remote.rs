@@ -1481,12 +1481,15 @@ async fn upsert(
     if let Some(group) = &group_context {
         if !group.local {
             let followers_addressed = crate::groups::context::followers_addressed(group, object);
+            let audience_scope = matches!(visibility, "followers_only" | "private")
+                .then(|| crate::groups::context::infer_audience_scope(group, object, &author));
             crate::groups::context::write_status_group(
                 &mut tx,
                 status_id,
                 group,
                 "audience",
                 followers_addressed,
+                audience_scope,
                 false,
             )
             .await?;

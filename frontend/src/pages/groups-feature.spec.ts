@@ -789,16 +789,27 @@ describe("groups feature", () => {
     );
   });
 
-  it("switching to direct visibility drops the channel and omits group_id", async () => {
+  it("hides direct visibility for a channel until the channel is cleared", async () => {
     const { spy } = mockGroupApi();
     useComposeStore().openGroup({ id: "20", acct: "rust" });
     const { wrapper } = mountWith(ComposeBox);
     await flushPromises();
     expect(wrapper.find("[data-testid='channel-chip']").exists()).toBe(true);
-    await wrapper.get("[data-testid='visibility']").setValue("direct");
+    const groupedValues = wrapper
+      .get("[data-testid='visibility']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(groupedValues).not.toContain("direct");
+    await wrapper.get("[data-testid='channel-chip'] button").trigger("click");
     await flushPromises();
     expect(useComposeStore().draft.groupId).toBeNull();
     expect(wrapper.find("[data-testid='channel-chip']").exists()).toBe(false);
+    const ungroupedValues = wrapper
+      .get("[data-testid='visibility']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(ungroupedValues).toContain("direct");
+    await wrapper.get("[data-testid='visibility']").setValue("direct");
     await wrapper.get("[data-testid='compose-text']").setValue("body");
     await wrapper.get("[data-testid='post']").trigger("click");
     await flushPromises();

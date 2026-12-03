@@ -250,7 +250,10 @@ fn scope_clauses(b: &mut Builder, scope: &TimelineScope, filters: &Filters) {
             // `local`-visibility posts are instance-only — they join
             // the local timeline for authenticated viewers only.
             if filters.viewer.is_some() {
-                b.clause("s.visibility IN ('public', 'local')");
+                b.clause(format!(
+                    "(s.visibility = 'public' OR {})",
+                    crate::posts::local_predicate("s")
+                ));
             } else {
                 b.clause("s.visibility = 'public'");
             }
@@ -290,9 +293,11 @@ fn account_clauses(b: &mut Builder, account_id: i64, filters: &Filters) {
     b.clause(format!("s.account_id = {ap}"));
     if filters.viewer.is_some() {
         b.clause(format!(
-            "(s.visibility IN ('public', 'unlisted', 'local') \
+            "(s.visibility IN ('public', 'unlisted') \
+             OR {} \
              OR (s.account_id = $1 AND s.visibility <> 'direct') \
              OR {})",
+            crate::posts::local_predicate("s"),
             crate::posts::followers_only_predicate("s")
         ));
     } else {
@@ -335,8 +340,7 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
     // viewer follows (epic 20 — followed hashtags land in home).
     b.clause(format!(
         "(s.account_id = $1 \
-         OR s.account_id = ANY(SELECT target_account_id FROM follows \
-                               WHERE account_id = $1) \
+         OR {} \
          OR (s.visibility = 'public' \
              AND s.id = ANY(SELECT st.status_id FROM status_tags st \
                             JOIN tag_follows tf ON tf.tag_id = st.tag_id \
@@ -345,17 +349,22 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
                     JOIN follows gf ON gf.target_account_id = sg.group_id AND gf.account_id = $1 \
                     JOIN accounts ga ON ga.id = sg.group_id \
                       AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
-                    WHERE sg.status_id = s.id AND sg.source IN ('local','announce')) \
-             AND (s.visibility IN ('public','unlisted') \
-                  OR (s.visibility IN ('followers_only','private') AND {}))) \
+                    WHERE sg.status_id = s.id AND sg.source IN ('local','announce') \
+                      AND (s.visibility IN ('public','unlisted') \
+                           OR (s.visibility IN ('followers_only','private') \
+                               AND sg.followers_addressed \
+                               AND sg.audience_scope IN ('community','combined')) \
+                           OR (s.visibility = 'local' AND sg.audience_scope = 'community')))) \
          OR ((s.in_reply_to_id IS NOT NULL OR s.in_reply_to_uri IS NOT NULL) \
              AND {thread_match} \
-             AND (s.visibility IN ('public','unlisted','local') \
+             AND (s.visibility IN ('public','unlisted') \
                   OR s.account_id = $1 \
                   OR {} \
+                  OR {} \
                   OR s.id = ANY(SELECT status_id FROM status_mentions WHERE account_id = $1))))",
-        crate::posts::followers_only_gate("s", "$1"),
+        crate::posts::author_follow_gate("s", "$1"),
         crate::posts::followers_only_predicate("s"),
+        crate::posts::local_predicate("s"),
     ));
     // `direct` needs a mention; the rest pass through the author gate.
     b.clause(

@@ -74,6 +74,8 @@ export function emptyEventDraft(): EventDraft {
   };
 }
 
+export type GroupAudience = "author" | "community" | "combined";
+
 export interface ComposeDraft {
   text: string;
   /** Text an `open*` action seeded (mention/recipient line). When
@@ -113,6 +115,12 @@ export interface ComposeDraft {
   groupId: string | null;
   /** Acct shown on the channel chip (`!name@domain`). */
   groupAcct: string | null;
+  /** Restricted group audience anchor (`group_audience` on submission). */
+  groupAudience: GroupAudience | null;
+  /** Restricted group thread visibility inherited through `openReply`;
+   * while present, the reply cannot change visibility/audience. */
+  groupThreadVisibility: StatusVisibility | null;
+  groupThreadAudience: GroupAudience | null;
   scheduledAt: string | null;
   /** Saved-draft entry this working draft was loaded from. */
   refId: string | null;
@@ -149,6 +157,9 @@ function emptyDraft(): ComposeDraft {
     quotedAcct: null,
     groupId: null,
     groupAcct: null,
+    groupAudience: null,
+    groupThreadVisibility: null,
+    groupThreadAudience: null,
     scheduledAt: null,
     refId: null,
   };
@@ -162,6 +173,33 @@ function normalizeDraft<T extends ComposeDraft>(draft: T): T {
   if (draft.visibility === "direct" && (draft.groupId || draft.groupAcct)) {
     draft.groupId = null;
     draft.groupAcct = null;
+  }
+  if (!draft.inReplyToId || !(draft.groupId || draft.groupAcct)) {
+    draft.groupThreadVisibility = null;
+    draft.groupThreadAudience = null;
+  }
+  if (draft.groupId || draft.groupAcct) {
+    // Groups accept the note wire shape only; polls and event/article
+    // mode are microblogging features the group contract rejects.
+    if (draft.postType === "article" || draft.postType === "event") {
+      draft.postType = "note";
+    }
+    draft.event = null;
+    draft.poll = null;
+    if (draft.visibility === "public" || draft.visibility === "unlisted") {
+      draft.groupAudience = null;
+    } else {
+      if (draft.visibility === "local" && draft.groupAudience === "combined") {
+        draft.groupAudience = null;
+      }
+      draft.groupAudience ??= "community";
+    }
+    if (draft.groupThreadVisibility) {
+      draft.visibility = draft.groupThreadVisibility;
+      draft.groupAudience = draft.groupThreadAudience ?? "community";
+    }
+  } else {
+    draft.groupAudience = null;
   }
   return draft;
 }
@@ -352,6 +390,14 @@ export const useComposeStore = defineStore("compose", {
      * the card (`replyTargetId`). */
     openReply(status: Status) {
       const target = status.reblog ?? status;
+      const targetGroup = target.yonder?.group;
+      const restrictedGroupThread = Boolean(
+        targetGroup &&
+        (target.visibility === "private" || target.visibility === "local"),
+      );
+      const threadAudience = restrictedGroupThread
+        ? ((targetGroup?.audience_scope ?? "community") as GroupAudience)
+        : null;
       const seed = replySeed(target, useAuthStore().account?.acct);
       this.reset();
       this.update({
@@ -364,6 +410,26 @@ export const useComposeStore = defineStore("compose", {
         cwEnabled: Boolean(target.spoiler_text),
         spoilerText: target.spoiler_text || "",
         seededSpoiler: target.spoiler_text || "",
+        ...(targetGroup
+          ? {
+              groupId: targetGroup.id,
+              groupAcct: targetGroup.acct,
+              groupAudience:
+                targetGroup.audience_scope ??
+                (target.visibility === "private" ||
+                target.visibility === "local"
+                  ? "community"
+                  : null),
+              groupThreadVisibility: restrictedGroupThread
+                ? target.visibility
+                : null,
+              groupThreadAudience: threadAudience,
+              ...(target.visibility === "private" ||
+              target.visibility === "local"
+                ? { visibility: target.visibility }
+                : {}),
+            }
+          : {}),
       });
       this.replyTargetId = target.id;
       this.contextIsLive = true;
@@ -397,14 +463,21 @@ export const useComposeStore = defineStore("compose", {
      * The explicit `group_id` means no `!mention` text seed is needed. */
     openGroup(group: { id: string; acct: string }) {
       this.reset();
-      this.update({ groupId: group.id, groupAcct: group.acct });
+      this.update({
+        groupId: group.id,
+        groupAcct: group.acct,
+        // Community-followers-only is the safe default for a new
+        // thread; public remains an explicit choice in the composer.
+        visibility: "private",
+        groupAudience: "community",
+      });
       this.contextIsLive = true;
       this.openSignal++;
     },
 
     /** Clear only the channel target — the channel chip's remove action. */
     clearGroup() {
-      this.update({ groupId: null, groupAcct: null });
+      this.update({ groupId: null, groupAcct: null, groupAudience: null });
     },
 
     /** Direct-message mode; seeds `@a @b ` for one or more recipients. */

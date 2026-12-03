@@ -70,6 +70,22 @@ conversation: an omitted `visibility` inherits `direct`, an explicit
 wider audience is a 422, and the same guard applies to edits via the
 stored parent.
 
+Group-targeted restricted posts carry a separate `group_audience`
+dimension (`author`, `community` or `combined`). For
+`followers_only`/`private`, `author` means the author's followers,
+`community` means followers of the verified target community, and
+`combined` is the explicit union; unscoped legacy rows keep their
+community-follower wire behavior. For `local`, `community` narrows the
+ordinary instance audience to local community followers, while `author`
+retains the whole-local-instance meaning. New restricted group posts
+default to `community`; public/unlisted posts do not use the dimension.
+Explicit mentions still grant access, locked communities require
+`community`, and replies in restricted community threads must preserve
+the thread audience. The same anchor is reflected in AP addressing:
+community-only objects name the community followers collection instead
+of the author's, combined objects name both, and author-scoped posts do
+not trigger redistribution through the community Announce.
+
 `local` posts are instance-only (Akkoma/Songhive semantics): any
 authenticated *local* account (`accounts.domain IS NULL`) can read
 them — anonymous and remote-account viewers cannot — and they never

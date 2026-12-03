@@ -21,13 +21,15 @@ pub(crate) fn visibility_clause(viewer: Option<i64>) -> String {
     match viewer {
         None => "s.visibility IN ('public', 'unlisted')".to_string(),
         Some(_) => format!(
-            "(s.visibility IN ('public', 'unlisted', 'local') \
+            "(s.visibility IN ('public', 'unlisted') \
+            OR {} \
             OR s.account_id = $1 \
             OR {} \
             OR (s.visibility = 'direct' \
                 AND EXISTS (SELECT 1 FROM status_mentions sm \
                             WHERE sm.status_id = s.id \
                               AND sm.account_id = $1)))",
+            crate::posts::local_predicate("s"),
             crate::posts::followers_only_predicate("s")
         ),
     }

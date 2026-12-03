@@ -269,12 +269,21 @@ pub(crate) async fn insert_boost(
             .bind(target.id)
             .execute(&mut *tx)
             .await?;
+        let audience_scope: Option<String> = sqlx::query_scalar(
+            "SELECT audience_scope FROM status_groups WHERE status_id=$1 AND group_id=$2",
+        )
+        .bind(target.id)
+        .bind(group.group_account_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
         context::write_status_group(
             &mut tx,
             boost_id,
             group,
             if local_group { "local" } else { "announce" },
             followers_addressed,
+            audience_scope.as_deref(),
             false,
         )
         .await?;
@@ -1036,6 +1045,8 @@ pub async fn ingest_announce(core: &ApCore, activity: &pubby_sdk::Activity) -> R
     if target.tombstone {
         return Ok(true);
     }
+    let audience_scope = matches!(target.visibility.as_str(), "followers_only" | "private")
+        .then(|| context::infer_audience_scope(&group, &object, &author));
     let mut tx = core.db.begin().await?;
     let written = if target.local {
         // A remote community may upgrade the author's pre-existing
@@ -1047,6 +1058,7 @@ pub async fn ingest_announce(core: &ApCore, activity: &pubby_sdk::Activity) -> R
             &group,
             "announce",
             followers_addressed,
+            audience_scope,
             true,
         )
         .await?
@@ -1057,6 +1069,7 @@ pub async fn ingest_announce(core: &ApCore, activity: &pubby_sdk::Activity) -> R
             &group,
             "announce",
             followers_addressed,
+            audience_scope,
             true,
         )
         .await?
@@ -1141,6 +1154,27 @@ async fn build_group_announce(
         return Ok(None);
     };
     if target.uri.is_none() {
+        return Ok(None);
+    }
+    // An author-scoped restricted post deliberately does not fan out
+    // through the community. It is still admitted/targeted, but the
+    // group neither publishes an Announce nor materializes a boost row
+    // that group followers could receive. Legacy NULL scopes retain the
+    // pre-existing community redistribution behavior.
+    let author_scoped: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups \
+         WHERE status_id=$1 AND group_id=$2 AND audience_scope='author')",
+    )
+    .bind(target.id)
+    .bind(group_account_id)
+    .fetch_one(&core.db)
+    .await?;
+    if author_scoped
+        && matches!(
+            target.visibility.as_str(),
+            "followers_only" | "private" | "local"
+        )
+    {
         return Ok(None);
     }
     let followers = context::local_group_followers_url(&actor_id);
@@ -1306,6 +1340,22 @@ async fn build_group_lifecycle_announce(
     let Some((username, actor_id)) = row else {
         return Ok(None);
     };
+    let author_scoped: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM status_groups \
+         WHERE status_id=$1 AND group_id=$2 AND audience_scope='author')",
+    )
+    .bind(target.id)
+    .bind(group_account_id)
+    .fetch_one(&core.db)
+    .await?;
+    if author_scoped
+        && matches!(
+            target.visibility.as_str(),
+            "followers_only" | "private" | "local"
+        )
+    {
+        return Ok(None);
+    }
     let followers = context::local_group_followers_url(&actor_id);
     let (to, cc) = group_announce_addressing(&target.visibility, &actor_id, &followers);
     let now = chrono::Utc::now();
@@ -1328,6 +1378,61 @@ async fn build_group_lifecycle_announce(
     Ok(Some(BuiltLifecycleAnnounce { username, activity }))
 }
 
+async fn insert_lifecycle_boost_if_needed(
+    core: &ApCore,
+    group_account_id: i64,
+    target: &posts::StatusRow,
+    built: &BuiltLifecycleAnnounce,
+    kind: &str,
+) -> Result<()> {
+    if kind != "Update" {
+        return Ok(());
+    }
+    let row = sqlx::query(
+        "SELECT sg.followers_addressed, sg.audience_scope FROM status_groups sg
+         WHERE sg.status_id=$1 AND sg.group_id=$2",
+    )
+    .bind(target.id)
+    .bind(group_account_id)
+    .fetch_optional(&core.db)
+    .await?;
+    let Some(row) = row else { return Ok(()) };
+    use sqlx::Row;
+    let scope: Option<String> = row.get("audience_scope");
+    let followers_addressed: bool = row.get("followers_addressed");
+    if matches!(target.visibility.as_str(), "followers_only" | "private")
+        && (!followers_addressed || scope.as_deref() == Some("author"))
+    {
+        return Ok(());
+    }
+    if target.visibility == "local" && scope.as_deref() == Some("author") {
+        return Ok(());
+    }
+    let Some(announce_id) = built.activity.get("id").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    insert_boost(
+        core,
+        &GroupContext {
+            group_account_id,
+            group_actor_id: built.activity["actor"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            via_announce: true,
+            followers_url: None,
+            local: true,
+        },
+        target,
+        announce_id,
+        row.get("followers_addressed"),
+        &target.visibility,
+        Some(chrono::Utc::now()),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Core-only lifecycle publisher used when no multi-actor handler is
 /// available. It uses the same durable activity/ledger primitives as
 /// `delivery::publish`.
@@ -1344,6 +1449,7 @@ pub async fn publish_group_lifecycle_announce_core(
     else {
         return Ok(());
     };
+    insert_lifecycle_boost_if_needed(core, group_account_id, target, &built, kind).await?;
     if target.visibility == "local" {
         return Ok(());
     }
@@ -1367,6 +1473,7 @@ pub async fn publish_group_lifecycle_announce(
     else {
         return Ok(());
     };
+    insert_lifecycle_boost_if_needed(core, group_account_id, target, &built, kind).await?;
     if target.visibility == "local" {
         return Ok(());
     }

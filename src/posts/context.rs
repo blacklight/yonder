@@ -59,9 +59,18 @@ fn visible_sql(viewer: Option<i64>) -> String {
                              WHERE sm2.status_id = s.id AND sm2.account_id = $1)))",
         crate::posts::followers_only_gate("s", "$1")
     );
+    let local = format!(
+        "(s.visibility = 'local' \
+             AND ({} \
+                  OR (EXISTS (SELECT 1 FROM accounts va \
+                              WHERE va.id = $1 AND va.domain IS NULL) \
+                      AND EXISTS (SELECT 1 FROM status_mentions sm3 \
+                                  WHERE sm3.status_id = s.id AND sm3.account_id = $1))))",
+        crate::posts::local_gate("s", "$1")
+    );
     let mut p = format!(
         "(s.account_id = $1 OR s.visibility IN ('public', 'unlisted') \
-         OR (s.visibility = 'local' AND $1 IS NOT NULL) \
+         OR {local} \
          OR {followers_only} \
          OR (s.visibility = 'direct' \
              AND EXISTS (SELECT 1 FROM status_mentions sm \

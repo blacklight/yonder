@@ -260,11 +260,12 @@ fn article_summary_html(status: &StatusRow) -> Option<String> {
 struct ObjectGroup {
     actor_id: String,
     followers_url: Option<String>,
+    audience_scope: Option<String>,
 }
 
 async fn object_group(ctx: &PostContext, status_id: i64) -> Result<Option<ObjectGroup>> {
     let row = sqlx::query(
-        "SELECT a.actor_id, a.domain, a.actor_data FROM status_groups sg \
+        "SELECT a.actor_id, a.domain, a.actor_data, sg.audience_scope FROM status_groups sg \
          JOIN accounts a ON a.id=sg.group_id \
          WHERE sg.status_id=$1 AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
     )
@@ -284,6 +285,7 @@ async fn object_group(ctx: &PostContext, status_id: i64) -> Result<Option<Object
     Ok(Some(ObjectGroup {
         actor_id,
         followers_url,
+        audience_scope: row.get("audience_scope"),
     }))
 }
 
@@ -306,17 +308,30 @@ async fn status_addressing(
     group: Option<&ObjectGroup>,
 ) -> Result<StatusAddressing> {
     let author_followers = format!("{actor_id}/followers");
-    let followers = if matches!(status.visibility.as_str(), "followers_only" | "private") {
-        group
-            .and_then(|g| g.followers_url.clone())
-            .unwrap_or_else(|| author_followers.clone())
+    let restricted = matches!(status.visibility.as_str(), "followers_only" | "private");
+    let scope = group.and_then(|g| g.audience_scope.as_deref());
+    let group_followers = group.and_then(|g| g.followers_url.as_deref());
+    let community_anchored = restricted
+        && group_followers.is_some()
+        // Legacy rows predate the dimension and used community-follower
+        // addressing, so NULL intentionally retains that safer default.
+        && matches!(scope, None | Some("community") | Some("combined"));
+    let followers = if community_anchored && scope != Some("combined") {
+        group_followers.unwrap_or(&author_followers)
     } else {
-        author_followers
+        &author_followers
     };
     let mentions = mention_audience(ctx, status.id).await?;
     let mention_urls = posts::mentions::mention_actor_urls(&mentions);
     let audience = group.map(|g| g.actor_id.as_str());
-    let (to, cc) = posts::addressing(&status.visibility, &followers, &mention_urls, audience);
+    let (mut to, cc) = posts::addressing(&status.visibility, followers, &mention_urls, audience);
+    if community_anchored && scope == Some("combined") {
+        if let Some(group_followers) = group_followers {
+            if !to.iter().any(|item| item == group_followers) {
+                to.push(group_followers.to_string());
+            }
+        }
+    }
     Ok(StatusAddressing { to, cc, mentions })
 }
 

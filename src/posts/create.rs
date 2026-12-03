@@ -52,6 +52,10 @@ pub struct StatusParams {
     /// Group/community target. Explicit API parameter; mention and
     /// reply carry-over are resolved during validation.
     pub group_id: Option<i64>,
+    /// Restricted-audience anchor for a group post:
+    /// `author|community|combined`. Meaningful only with
+    /// `followers_only`/`private` or `local` visibility.
+    pub group_audience: Option<String>,
     /// Future time → schedule instead of publishing.
     pub scheduled_at: Option<DateTime<Utc>>,
     /// `note`/`article` (case-insensitive; `Note`/`Article` also
@@ -105,6 +109,10 @@ pub struct ValidatedStatus {
     /// Resolved group/community target (`accounts.id`).
     #[serde(default)]
     pub group_id: Option<i64>,
+    /// Resolved restricted-audience anchor for the group post. `None`
+    /// for non-group and public/unlisted posts.
+    #[serde(default)]
+    pub group_audience: Option<String>,
     /// Wire object type selected for a top-level group post (`Page` or
     /// `Note`). Resolved during validation because the NodeInfo lookup
     /// must not run inside the insert transaction.
@@ -157,6 +165,7 @@ struct GroupTarget {
     id: i64,
     domain: Option<String>,
     locked: bool,
+    followers_url: Option<String>,
 }
 
 async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<GroupTarget>> {
@@ -169,6 +178,7 @@ async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<Gr
     .await?;
     let Some(row) = row else { return Ok(None) };
     let domain: Option<String> = row.get("domain");
+    let actor_id: String = row.get("actor_id");
     let actor_data: Value = row.get("actor_data");
     // Remote rows do not consistently mirror manuallyApprovesFollowers
     // into `accounts.locked`; the actor document is authoritative.
@@ -176,11 +186,28 @@ async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<Gr
         .get("manuallyApprovesFollowers")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let followers_url = crate::activitypub::lookup::actor_collection_uri(&actor_data, "followers")
+        .or_else(|| {
+            domain
+                .is_none()
+                .then(|| crate::groups::context::local_group_followers_url(&actor_id))
+        });
     Ok(Some(GroupTarget {
         id: row.get("id"),
         domain,
         locked: row.get::<bool, _>("locked") || manually_approves,
+        followers_url,
     }))
+}
+
+/// The restricted audience of a verified community thread root. Replies
+/// inherit it so a community-only thread cannot be widened accidentally
+/// by the author's account default.
+#[derive(Debug, Clone)]
+struct ThreadGroup {
+    id: i64,
+    visibility: String,
+    audience_scope: Option<String>,
 }
 
 /// The verified (`local`/`announce`-sourced) group of the thread
@@ -194,7 +221,7 @@ async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<Gr
 /// Unverified `audience` claims never satisfy this check: replying
 /// into a community requires evidence the community itself vouched
 /// for the thread.
-async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Option<i64>> {
+async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Option<ThreadGroup>> {
     let cap = ctx.config.remote_context.path_max;
     let Some(root) = crate::groups::threads::root_of(&ctx.db, parent_id, cap).await? else {
         return Ok(None);
@@ -210,21 +237,26 @@ async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Opti
     if !complete_head {
         return Ok(None);
     }
-    sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT group_id FROM status_groups WHERE status_id=$1 AND source IN ('local','announce')",
+    let row = sqlx::query(
+        "SELECT sg.group_id, s.visibility, sg.audience_scope \
+         FROM status_groups sg JOIN statuses s ON s.id = sg.status_id \
+         WHERE sg.status_id=$1 AND sg.source IN ('local','announce')",
     )
     .bind(root)
     .fetch_optional(&ctx.db)
-    .await
-    .map(|row| row.flatten())
-    .map_err(Into::into)
+    .await?;
+    Ok(row.map(|row| ThreadGroup {
+        id: row.get("group_id"),
+        visibility: row.get("visibility"),
+        audience_scope: row.get("audience_scope"),
+    }))
 }
 
 async fn explicit_or_parent_group(
     ctx: &PostContext,
     params: &StatusParams,
     parent_id: Option<i64>,
-) -> Result<Option<i64>> {
+) -> Result<(Option<i64>, Option<ThreadGroup>)> {
     if let Some(group_id) = params.group_id {
         if load_group_target(ctx, group_id).await?.is_none() {
             return Err(Error::Validation("group_id is not a visible group".into()));
@@ -238,8 +270,9 @@ async fn explicit_or_parent_group(
         // can't verify at all, because silently dropping an explicit
         // community choice could mis-scope a locked-community reply.
         if let Some(parent_id) = parent_id {
-            return match thread_verified_group(ctx, parent_id).await? {
-                Some(root_group) if root_group == group_id => Ok(Some(group_id)),
+            let thread = thread_verified_group(ctx, parent_id).await?;
+            return match thread {
+                Some(ref root_group) if root_group.id == group_id => Ok((Some(group_id), thread)),
                 Some(_) => Err(Error::Validation(
                     "post belongs to another community's thread".to_string(),
                 )),
@@ -248,7 +281,7 @@ async fn explicit_or_parent_group(
                 )),
             };
         }
-        return Ok(Some(group_id));
+        return Ok((Some(group_id), None));
     }
     // On a reply a Group mention never derives a target: when it
     // matches the thread's community the parent inheritance below
@@ -291,7 +324,7 @@ async fn explicit_or_parent_group(
                 }
             };
             if row.is_some() {
-                return Ok(row);
+                return Ok((row, None));
             }
         }
     }
@@ -303,9 +336,10 @@ async fn explicit_or_parent_group(
         // nothing about the true head. Until the group's own Announce
         // verifies the association, the reply stays ordinary here just
         // as explicit targeting fails closed above.
-        return thread_verified_group(ctx, parent_id).await;
+        let thread = thread_verified_group(ctx, parent_id).await?;
+        return Ok((thread.as_ref().map(|thread| thread.id), thread));
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 async fn enforce_local_group_posting(
@@ -666,19 +700,25 @@ pub async fn validate(
         }
     }
     let quote_of_id = quote_target.map(|t| t.id);
-    let mut group_id = explicit_or_parent_group(ctx, params, effective_parent).await?;
+    let (mut group_id, thread_group) =
+        explicit_or_parent_group(ctx, params, effective_parent).await?;
     // Edits preserve the stored association when the client does not
     // resubmit targeting information; otherwise every ordinary edit of
-    // a top-level group post would silently revert it to a Note.
+    // a top-level group post would silently revert it to a Note. The
+    // audience anchor rides the same preservation rule.
+    let mut stored_group_audience: Option<String> = None;
     if group_id.is_none() {
         if let Some(editing) = editing_status_id {
-            group_id = sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT group_id FROM status_groups WHERE status_id=$1",
+            let stored = sqlx::query(
+                "SELECT group_id, audience_scope FROM status_groups WHERE status_id=$1",
             )
             .bind(editing)
             .fetch_optional(&ctx.db)
-            .await?
-            .flatten();
+            .await?;
+            if let Some(stored) = stored {
+                group_id = stored.get("group_id");
+                stored_group_audience = stored.get("audience_scope");
+            }
         }
     }
     let group = match group_id {
@@ -689,6 +729,7 @@ pub async fn validate(
     // the parent was written. Normalize it away rather than serializing
     // a Page with no corresponding verified audience.
     let group_id = group.as_ref().map(|group| group.id);
+    let mut group_audience: Option<String> = None;
     if let Some(group) = &group {
         if visibility == "direct" {
             return Err(Error::Validation(
@@ -711,9 +752,113 @@ pub async fn validate(
                 "an instance-only status cannot target a locked group".to_string(),
             ));
         }
-        if group.locked && visibility != "followers_only" {
-            visibility = "followers_only".to_string();
+
+        let requested_scope = match params.group_audience.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "author" => Some("author".to_string()),
+                "community" => Some("community".to_string()),
+                "combined" => Some("combined".to_string()),
+                other => {
+                    return Err(Error::Validation(format!(
+                        "group_audience must be one of: author, community, combined (got {other:?})"
+                    )))
+                }
+            },
+        };
+        if matches!(visibility.as_str(), "public" | "unlisted") && requested_scope.is_some() {
+            return Err(Error::Validation(
+                "group_audience applies only to followers-only or local group posts".to_string(),
+            ));
         }
+        if visibility == "local" && requested_scope.as_deref() == Some("combined") {
+            return Err(Error::Validation(
+                "group_audience=combined is not meaningful for a local group post".to_string(),
+            ));
+        }
+
+        let inherited_scope = thread_group
+            .as_ref()
+            .and_then(|thread| thread.audience_scope.clone());
+        let mut scope = requested_scope
+            .clone()
+            .or(inherited_scope)
+            .or_else(|| stored_group_audience.clone());
+        if matches!(visibility.as_str(), "followers_only" | "private" | "local") && scope.is_none()
+        {
+            // New restricted group posts are community-anchored unless
+            // the author explicitly chooses the author or combined
+            // scope. Public/unlisted posts leave the dimension NULL.
+            scope = Some("community".to_string());
+        }
+
+        // Restricted community threads keep one audience for the whole
+        // thread. Omitting visibility/audience inherits the root; an
+        // explicit mismatch is a validation error rather than a silent
+        // widening of other participants' replies.
+        if let Some(thread) = &thread_group {
+            if matches!(thread.visibility.as_str(), "followers_only" | "private") {
+                let thread_visibility = super::normalize_visibility(&thread.visibility)?;
+                let thread_scope = thread
+                    .audience_scope
+                    .clone()
+                    .unwrap_or_else(|| "community".to_string());
+                if params.visibility.is_none() {
+                    visibility = thread_visibility.clone();
+                    scope = Some(thread_scope.clone());
+                }
+                if visibility != thread_visibility
+                    || scope.as_deref() != Some(thread_scope.as_str())
+                {
+                    return Err(Error::Validation(
+                        "a reply in a restricted community thread must keep the thread audience"
+                            .to_string(),
+                    ));
+                }
+            } else if thread.visibility == "local" {
+                let thread_scope = thread
+                    .audience_scope
+                    .clone()
+                    .unwrap_or_else(|| "author".to_string());
+                if visibility == "local" && scope.as_deref() != Some(thread_scope.as_str()) {
+                    return Err(Error::Validation(
+                        "a reply in a local community thread must keep the thread audience"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        if group.locked && matches!(visibility.as_str(), "public" | "unlisted") {
+            // Preserve the established locked-group coercion, now with
+            // the only audience compatible with a private community.
+            visibility = "followers_only".to_string();
+            scope = Some("community".to_string());
+        }
+        if group.locked
+            && matches!(visibility.as_str(), "followers_only" | "private" | "local")
+            && scope.as_deref() != Some("community")
+        {
+            return Err(Error::Validation(
+                "a locked group requires group_audience=community".to_string(),
+            ));
+        }
+        if matches!(visibility.as_str(), "followers_only" | "private")
+            && matches!(scope.as_deref(), Some("community" | "combined"))
+            && group.followers_url.is_none()
+        {
+            return Err(Error::Validation(
+                "the target group does not expose a followers collection".to_string(),
+            ));
+        }
+        group_audience = match visibility.as_str() {
+            "followers_only" | "private" | "local" => scope,
+            _ => None,
+        };
+    } else if params.group_audience.is_some() {
+        return Err(Error::Validation(
+            "group_audience requires a group target".to_string(),
+        ));
     }
     if let Some(poll) = &params.poll {
         polls::validate(ctx, poll)?;
@@ -984,6 +1129,7 @@ pub async fn validate(
         poll: params.poll.clone(),
         quote_of_id,
         group_id,
+        group_audience,
         group_object_type,
         post_type,
         title: if article || is_event || group_top_level {
@@ -1133,6 +1279,7 @@ fn fingerprint(validated: &ValidatedStatus, scheduled: bool) -> String {
         "poll": validated.poll,
         "quote_of_id": validated.quote_of_id,
         "group_id": validated.group_id,
+        "group_audience": validated.group_audience,
         "post_type": validated.post_type,
         "title": validated.title,
         "summary": validated.summary,
@@ -1378,6 +1525,7 @@ pub async fn insert_status_tx(
     if let Some(group_id) = v.group_id {
         if let Some(group) = crate::groups::context::group_context_for_id(tx, group_id).await? {
             let followers_addressed = matches!(v.visibility.as_str(), "followers_only" | "private")
+                && matches!(v.group_audience.as_deref(), Some("community" | "combined"))
                 && group.followers_url.is_some();
             crate::groups::context::write_status_group(
                 tx,
@@ -1385,6 +1533,7 @@ pub async fn insert_status_tx(
                 &group,
                 if group.local { "local" } else { "audience" },
                 followers_addressed,
+                v.group_audience.as_deref(),
                 false,
             )
             .await?;
@@ -2003,6 +2152,10 @@ pub async fn edit_status(
         {
             let followers_addressed =
                 matches!(validated.visibility.as_str(), "followers_only" | "private")
+                    && matches!(
+                        validated.group_audience.as_deref(),
+                        Some("community" | "combined")
+                    )
                     && group.followers_url.is_some();
             crate::groups::context::write_status_group(
                 &mut tx,
@@ -2010,9 +2163,39 @@ pub async fn edit_status(
                 &group,
                 if group.local { "local" } else { "audience" },
                 followers_addressed,
+                validated.group_audience.as_deref(),
                 false,
             )
             .await?;
+            if matches!(
+                validated.visibility.as_str(),
+                "followers_only" | "private" | "local"
+            ) && validated.group_audience.as_deref() == Some("author")
+            {
+                // Narrowing an edit to the author audience retracts the
+                // community amplification locally. The original object's
+                // gate is authoritative, but leaving a live boost row
+                // would still leak the thread's existence through group
+                // home/forum fan-out.
+                let retracted: Option<i64> = sqlx::query_scalar(
+                    "UPDATE statuses SET tombstone=true, updated_at=now() \
+                     WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone \
+                     RETURNING reblog_of_id",
+                )
+                .bind(group_id)
+                .bind(status_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if retracted.is_some() {
+                    sqlx::query(
+                        "UPDATE statuses SET reblogs_count = GREATEST(reblogs_count - 1, 0) \
+                         WHERE id=$1",
+                    )
+                    .bind(status_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
     }
     // `media_ids` supplied (even empty) replaces the attachment set;

@@ -500,7 +500,19 @@ pub async fn can_see(
     match status.visibility.as_str() {
         "public" | "unlisted" => Ok(true),
         "local" => match viewer_account_id {
-            Some(viewer) => local_viewer(db, viewer).await,
+            Some(viewer) => Ok(sqlx::query_scalar::<_, bool>(&format!(
+                "SELECT EXISTS(SELECT 1 FROM statuses s \
+                     WHERE s.id = $2 AND {}) \
+                 OR (EXISTS(SELECT 1 FROM accounts va \
+                     WHERE va.id = $1 AND va.domain IS NULL) \
+                     AND EXISTS(SELECT 1 FROM status_mentions \
+                     WHERE status_id = $2 AND account_id = $1))",
+                local_gate("s", "$1")
+            ))
+            .bind(viewer)
+            .bind(status.id)
+            .fetch_one(db)
+            .await?),
             None => Ok(false),
         },
         "direct" => match viewer_account_id {
@@ -570,10 +582,18 @@ pub async fn viewers_who_can_see(
                 .filter(|viewer| !visible.contains(viewer))
                 .collect();
             if !candidates.is_empty() {
-                let local: std::collections::HashSet<i64> = sqlx::query_scalar(
-                    "SELECT id FROM accounts WHERE id = ANY($1) AND domain IS NULL",
-                )
+                let local: std::collections::HashSet<i64> = sqlx::query_scalar(&format!(
+                    "SELECT v.viewer_id FROM unnest($1::bigint[]) AS v(viewer_id) \
+                     WHERE EXISTS(SELECT 1 FROM statuses s \
+                         WHERE s.id = $2 AND {}) \
+                        OR (EXISTS(SELECT 1 FROM accounts va \
+                            WHERE va.id = v.viewer_id AND va.domain IS NULL) \
+                            AND EXISTS(SELECT 1 FROM status_mentions sm \
+                            WHERE sm.status_id = $2 AND sm.account_id = v.viewer_id))",
+                    local_gate("s", "v.viewer_id")
+                ))
                 .bind(&candidates)
+                .bind(status.id)
                 .fetch_all(db)
                 .await?
                 .into_iter()
@@ -620,18 +640,78 @@ pub async fn viewers_who_can_see(
 /// This is the single copy of the private-community audience rule —
 /// timelines, context, notifications, search, direct reads and the
 /// group fan-out all compose it so the privacy semantics cannot drift.
-pub(crate) fn followers_only_gate(alias: &str, viewer: &str) -> String {
+/// Author-follow branch of the restricted group audience. A
+/// community-only row deliberately does not widen to the author's
+/// followers; author and combined scopes do. Ungrouped rows (NULL)
+/// keep ordinary Mastodon followers-only semantics. Even an unverified
+/// author-claimed community row narrows this branch fail-closed; only
+/// verified rows widen through the community branch below.
+pub(crate) fn author_follow_gate(alias: &str, viewer: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM follows f \
                  WHERE f.account_id = {viewer} AND f.target_account_id = {alias}.account_id) \
-         OR EXISTS (SELECT 1 FROM status_groups sg \
-                    JOIN follows gf ON gf.target_account_id = sg.group_id \
-                      AND gf.account_id = {viewer} \
-                    JOIN accounts ga ON ga.id = sg.group_id \
-                      AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
-                    WHERE sg.status_id = {alias}.id \
-                      AND sg.source IN ('local','announce') \
-                      AND sg.followers_addressed))"
+         AND NOT EXISTS (SELECT 1 FROM status_groups sg \
+                         WHERE sg.status_id = {alias}.id \
+                           AND sg.audience_scope = 'community'))"
+    )
+}
+
+/// Verified-community branch of the restricted group audience. An
+/// author claim never widens visibility: the association must be
+/// verified by the local group or its Announce, and the author-signed
+/// object must really have addressed the community collection.
+pub(crate) fn group_follow_gate(alias: &str, viewer: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM status_groups sg \
+                JOIN follows gf ON gf.target_account_id = sg.group_id \
+                  AND gf.account_id = {viewer} \
+                JOIN accounts ga ON ga.id = sg.group_id \
+                  AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
+                WHERE sg.status_id = {alias}.id \
+                  AND sg.source IN ('local','announce') \
+                  AND sg.followers_addressed \
+                  AND sg.audience_scope IN ('community','combined'))"
+    )
+}
+
+/// SQL gate for follower-only audiences. `viewer` is a SQL expression
+/// that yields the viewer's account id (usually the `$1` bind; the
+/// fan-out passes a column), and the status row sits under `alias`.
+pub(crate) fn followers_only_gate(alias: &str, viewer: &str) -> String {
+    format!(
+        "({} OR {})",
+        author_follow_gate(alias, viewer),
+        group_follow_gate(alias, viewer)
+    )
+}
+
+/// `local` visibility's audience gate. Ordinarily any account local to
+/// this instance passes. A community-scoped local group post narrows
+/// that to local followers of the verified community; mentions are
+/// composed by callers as a separate explicit-mention exception.
+pub(crate) fn local_gate(alias: &str, viewer: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM accounts va \
+                 WHERE va.id = {viewer} AND va.domain IS NULL) \
+         AND (NOT EXISTS (SELECT 1 FROM status_groups sg \
+                          WHERE sg.status_id = {alias}.id \
+                            AND sg.audience_scope = 'community') \
+              OR EXISTS (SELECT 1 FROM status_groups sg \
+                         JOIN follows gf ON gf.target_account_id = sg.group_id \
+                           AND gf.account_id = {viewer} \
+                         JOIN accounts ga ON ga.id = sg.group_id \
+                           AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
+                         WHERE sg.status_id = {alias}.id \
+                           AND sg.source IN ('local','announce') \
+                           AND sg.audience_scope = 'community')))"
+    )
+}
+
+/// Full stored-`local` predicate for status alias `alias`; viewer is `$1`.
+pub(crate) fn local_predicate(alias: &str) -> String {
+    format!(
+        "({alias}.visibility = 'local' AND {})",
+        local_gate(alias, "$1")
     )
 }
 
@@ -681,14 +761,13 @@ pub async fn visible_ids(
         _ => false,
     };
     for s in statuses {
-        if Some(s.account_id) == viewer
-            || matches!(s.visibility.as_str(), "public" | "unlisted")
-            || (s.visibility == "local" && viewer_local)
-        {
+        if Some(s.account_id) == viewer || matches!(s.visibility.as_str(), "public" | "unlisted") {
             visible.insert(s.id);
-        } else if viewer.is_some() && s.visibility != "local" {
+        } else if viewer.is_some() && (s.visibility != "local" || viewer_local) {
             // `local` rows a non-local viewer can't see never enter
-            // the gated path — a mention or follow must not leak them.
+            // the gated path — a mention or community relationship must
+            // not leak them. Local rows still need SQL evaluation because
+            // community-scoped local posts narrow the ordinary local gate.
             gated_ids.push(s.id);
             gated.push(s);
         }
@@ -728,8 +807,11 @@ pub async fn visible_ids(
     // follow must not drop out of the batch.
     let gated_visible: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(&format!(
         "SELECT s.id FROM statuses s \
-         WHERE s.id = ANY($2) AND s.visibility <> 'direct' AND {}",
-        followers_only_gate("s", "$1")
+         WHERE s.id = ANY($2) AND s.visibility <> 'direct' \
+           AND ((s.visibility IN ('followers_only','private') AND {}) \
+                OR (s.visibility = 'local' AND {}))",
+        followers_only_gate("s", "$1"),
+        local_gate("s", "$1")
     ))
     .bind(v)
     .bind(&gated_ids)

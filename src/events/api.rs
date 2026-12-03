@@ -550,6 +550,7 @@ pub async fn dm_invites(
         quote_id: None,
         scheduled_at: None,
         group_id: None,
+        group_audience: None,
         post_type: Some("note".to_string()),
         title: None,
         summary: None,

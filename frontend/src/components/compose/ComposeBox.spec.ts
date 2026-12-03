@@ -1089,4 +1089,38 @@ describe("ComposeBox", () => {
     ).toEqual(["note", "article"]);
     expect(wrapper.find("[data-testid='event-toggle']").exists()).toBe(false);
   });
+
+  it("adapts group drafts and submits the selected audience scope", async () => {
+    const spy = mockPost();
+    const compose = useComposeStore();
+    compose.openGroup({ id: "20", acct: "rust@x.test" });
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    const visValues = wrapper
+      .get("[data-testid='visibility']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(visValues).not.toContain("direct");
+    const typeValues = wrapper
+      .get("[data-testid='post-type']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(typeValues).toEqual(["note"]);
+    expect(
+      wrapper.get("[data-testid='poll-toggle']").attributes("disabled"),
+    ).toBeDefined();
+
+    await wrapper.get("[data-testid='compose-text']").setValue("group post");
+    await wrapper.get("[data-testid='group-audience']").setValue("combined");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.group_id).toBe("20");
+    expect(body.visibility).toBe("private");
+    expect(body.group_audience).toBe("combined");
+    expect(body.post_type).toBe("note");
+  });
 });

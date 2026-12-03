@@ -321,6 +321,29 @@ pub fn followers_addressed(group: &GroupContext, object: &Value) -> bool {
         || object_refs(object, "cc").iter().any(|u| u == followers)
 }
 
+/// Infer the restricted-audience anchor from author-signed object
+/// addressing. The community collection alone means `community`, the
+/// author's collection alone means `author`, and both mean the explicit
+/// federated union (`combined`). Objects naming neither collection are
+/// author-scoped: that is the conservative Mastodon-compatible reading
+/// and never widens the community branch by accident.
+pub fn infer_audience_scope(
+    group: &GroupContext,
+    object: &Value,
+    author_actor_id: &str,
+) -> &'static str {
+    let author_followers = format!("{}/followers", author_actor_id.trim_end_matches('/'));
+    let author_addressed = object_refs(object, "to")
+        .iter()
+        .chain(object_refs(object, "cc").iter())
+        .any(|u| *u == author_followers);
+    match (author_addressed, followers_addressed(group, object)) {
+        (true, true) => "combined",
+        (false, true) => "community",
+        _ => "author",
+    }
+}
+
 /// Load a stored group account as a [`GroupContext`] inside the
 /// caller's transaction. Used by local post insertion/editing; inbound
 /// detection uses the richer `ensure_group_account` path because it may
@@ -362,6 +385,7 @@ pub async fn write_status_group(
     group: &GroupContext,
     source: &str,
     followers_addressed: bool,
+    audience_scope: Option<&str>,
     preserve_followers_addressed: bool,
 ) -> Result<u64> {
     write_status_group_inner(
@@ -370,6 +394,7 @@ pub async fn write_status_group(
         group,
         source,
         followers_addressed,
+        audience_scope,
         preserve_followers_addressed,
         true,
     )
@@ -386,6 +411,7 @@ pub async fn upgrade_status_group(
     group: &GroupContext,
     source: &str,
     followers_addressed: bool,
+    audience_scope: Option<&str>,
     preserve_followers_addressed: bool,
 ) -> Result<u64> {
     write_status_group_inner(
@@ -394,6 +420,7 @@ pub async fn upgrade_status_group(
         group,
         source,
         followers_addressed,
+        audience_scope,
         preserve_followers_addressed,
         false,
     )
@@ -407,13 +434,14 @@ async fn write_status_group_inner(
     group: &GroupContext,
     source: &str,
     followers_addressed: bool,
+    audience_scope: Option<&str>,
     preserve_followers_addressed: bool,
     insert_missing: bool,
 ) -> Result<u64> {
     let result = if insert_missing {
         sqlx::query(
-            "INSERT INTO status_groups (status_id, group_id, source, followers_addressed) \
-             VALUES ($1,$2,$3,$4) \
+            "INSERT INTO status_groups (status_id, group_id, source, followers_addressed, audience_scope) \
+             VALUES ($1,$2,$3,$4,$6) \
              ON CONFLICT (status_id) DO UPDATE SET \
                  source = CASE \
                      WHEN status_groups.group_id = EXCLUDED.group_id \
@@ -422,7 +450,10 @@ async fn write_status_group_inner(
                      THEN EXCLUDED.source ELSE status_groups.source END, \
                  followers_addressed = CASE WHEN $5::bool \
                      THEN status_groups.followers_addressed \
-                     ELSE EXCLUDED.followers_addressed END \
+                     ELSE EXCLUDED.followers_addressed END, \
+                 audience_scope = CASE WHEN $5::bool \
+                     THEN status_groups.audience_scope \
+                     ELSE EXCLUDED.audience_scope END \
              WHERE status_groups.group_id = EXCLUDED.group_id",
         )
         .bind(status_id)
@@ -430,6 +461,7 @@ async fn write_status_group_inner(
         .bind(source)
         .bind(followers_addressed)
         .bind(preserve_followers_addressed)
+        .bind(audience_scope)
         .execute(&mut *conn)
         .await?
     } else {
@@ -440,7 +472,10 @@ async fn write_status_group_inner(
                      THEN $3 ELSE status_groups.source END, \
                  followers_addressed = CASE WHEN $5::bool \
                      THEN status_groups.followers_addressed \
-                     ELSE $4 END \
+                     ELSE $4 END, \
+                 audience_scope = CASE WHEN $5::bool \
+                     THEN status_groups.audience_scope \
+                     ELSE $6 END \
              WHERE status_id=$1 AND group_id=$2",
         )
         .bind(status_id)
@@ -448,6 +483,7 @@ async fn write_status_group_inner(
         .bind(source)
         .bind(followers_addressed)
         .bind(preserve_followers_addressed)
+        .bind(audience_scope)
         .execute(&mut *conn)
         .await?
     };

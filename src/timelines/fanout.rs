@@ -150,11 +150,9 @@ async fn local_follower_ids(db: &PgPool, author_id: i64, batch_size: i64) -> Res
 
 /// Local followers of the verified group associated with a status,
 /// batched like author followers. One group row is supported per
-/// status; an absent/unverified/audience-only row yields nobody. The
-/// visibility condition composes the shared [`posts::followers_only_gate`]
-/// with the follows row as the viewer expression — the author-follow
-/// branch it adds only re-selects accounts the author fan-out already
-/// covers, so the union in `add` is unchanged.
+/// status; an absent/unverified/audience-only row yields nobody. This
+/// helper is strictly the community-audience branch — author-scoped
+/// rows never expand through it.
 async fn local_group_follower_ids(
     db: &PgPool,
     status_id: i64,
@@ -163,21 +161,23 @@ async fn local_group_follower_ids(
     let mut ids = Vec::new();
     let mut after = 0i64;
     loop {
-        let batch: Vec<i64> = sqlx::query_scalar(&format!(
-            "SELECT DISTINCT fl.account_id FROM status_groups sg \
-             JOIN statuses s ON s.id = sg.status_id \
-             JOIN follows fl ON fl.target_account_id = sg.group_id \
-             JOIN accounts a ON a.id = fl.account_id \
-             JOIN accounts ga ON ga.id = sg.group_id \
-               AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
-             WHERE sg.status_id = $1 AND a.domain IS NULL \
-               AND sg.source IN ('local','announce') \
-               AND (s.visibility IN ('public','unlisted') \
-                    OR (s.visibility IN ('followers_only','private') AND {})) \
-               AND fl.account_id > $2 \
+        let batch: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT fl.account_id FROM status_groups sg
+             JOIN statuses s ON s.id = sg.status_id
+             JOIN follows fl ON fl.target_account_id = sg.group_id
+             JOIN accounts a ON a.id = fl.account_id
+             JOIN accounts ga ON ga.id = sg.group_id
+               AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL
+             WHERE sg.status_id = $1 AND a.domain IS NULL
+               AND sg.source IN ('local','announce')
+               AND (s.visibility IN ('public','unlisted')
+                    OR (s.visibility IN ('followers_only','private')
+                        AND sg.followers_addressed
+                        AND sg.audience_scope IN ('community','combined'))
+                    OR (s.visibility = 'local' AND sg.audience_scope = 'community'))
+               AND fl.account_id > $2
              ORDER BY fl.account_id LIMIT $3",
-            crate::posts::followers_only_gate("s", "fl.account_id")
-        ))
+        )
         .bind(status_id)
         .bind(after)
         .bind(batch_size)
@@ -208,6 +208,27 @@ pub async fn add(
     author_id: i64,
 ) -> Result<()> {
     let mut followers = local_follower_ids(db, author_id, config.fanout_batch_size as i64).await?;
+    let audience: Option<(String, Option<String>)> = sqlx::query(
+        "SELECT s.visibility, sg.audience_scope FROM statuses s
+         LEFT JOIN status_groups sg ON sg.status_id = s.id
+         WHERE s.id = $1",
+    )
+    .bind(status_id)
+    .fetch_optional(db)
+    .await?
+    .map(|row| {
+        use sqlx::Row;
+        (row.get("visibility"), row.get("audience_scope"))
+    });
+    if let Some((visibility, scope)) = &audience {
+        let community_only = scope.as_deref() == Some("community");
+        if matches!(visibility.as_str(), "followers_only" | "private" | "local") && community_only {
+            // Community-scoped posts do not fan out to the author's
+            // followers as such. Overlapping author+community followers
+            // return through the group expansion below.
+            followers.clear();
+        }
+    }
     // Epic-20 tag followers: local accounts following any tag on this
     // status. Bounded — a viral tag never blows the job up.
     let tag_followers: Vec<i64> = sqlx::query_scalar(

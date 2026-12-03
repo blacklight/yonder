@@ -174,6 +174,7 @@ struct GroupRef {
     display_name: String,
     url: String,
     is_local: bool,
+    audience_scope: Option<String>,
 }
 
 impl GroupRef {
@@ -186,6 +187,7 @@ impl GroupRef {
             // the same stored-XSS guard as the full Account entity.
             "url": crate::urls::safe_url_json(&self.url),
             "is_local": self.is_local,
+            "audience_scope": self.audience_scope,
         })
     }
 }
@@ -604,7 +606,7 @@ impl StatusBatch {
         // document supplies Lemmy's policy extension when the cache has
         // not been populated yet; rendering never writes that cache.
         let group_rows = sqlx::query(
-            "SELECT sg.status_id, sg.group_id, sg.source, a.username, a.domain, a.actor_id, a.url, \
+            "SELECT sg.status_id, sg.group_id, sg.source, sg.audience_scope, a.username, a.domain, a.actor_id, a.url, \
                      a.display_name, a.actor_data, \
                      g.downvote_policy AS local_policy, \
                      rgs.downvote_policy AS cached_policy \
@@ -666,6 +668,7 @@ impl StatusBatch {
                         .unwrap_or_else(|| username.clone()),
                     url: row.get::<Option<String>, _>("url").unwrap_or(actor_id),
                     is_local,
+                    audience_scope: row.get("audience_scope"),
                 },
             );
             if !matches!(
@@ -840,77 +843,11 @@ impl StatusBatch {
                 _ => Ok(Vec::new()),
             }
         };
-        // `posts::can_see` on the originals, batched: the cheap cases
-        // (own, public/unlisted, anonymous) resolve in memory; all
-        // gated rows share one `status_mentions` lookup (a mention
-        // grants audience even on follower-gated posts), and
-        // follower-gated authors one `follows` lookup.
-        let mut gated_ids = Vec::new();
-        let mut follow_targets = Vec::new();
-        if viewer.is_some() {
-            for o in originals.values() {
-                if Some(o.account_id) == viewer
-                    || matches!(o.visibility.as_str(), "public" | "unlisted")
-                {
-                    continue;
-                }
-                gated_ids.push(o.id);
-                if o.visibility != "direct" {
-                    follow_targets.push(o.account_id);
-                }
-            }
-        }
-        let mention_f = async {
-            match (viewer, gated_ids.is_empty()) {
-                (Some(v), false) => sqlx::query_scalar::<_, i64>(
-                    "SELECT status_id FROM status_mentions \
-                     WHERE status_id = ANY($1) AND account_id = $2",
-                )
-                .bind(&gated_ids)
-                .bind(v)
-                .fetch_all(db)
-                .await
-                .map_err(to_err),
-                _ => Ok(Vec::new()),
-            }
-        };
-        let follows_f = async {
-            match (viewer, follow_targets.is_empty()) {
-                (Some(v), false) => sqlx::query_scalar::<_, i64>(
-                    "SELECT target_account_id FROM follows \
-                     WHERE account_id = $1 AND target_account_id = ANY($2)",
-                )
-                .bind(v)
-                .bind(&follow_targets)
-                .fetch_all(db)
-                .await
-                .map_err(to_err),
-                _ => Ok(Vec::new()),
-            }
-        };
-        // Reblog/quote originals authored by an account the viewer
-        // blocks (either direction) or domain-blocks never render —
-        // the batched [`can_see`] block check.
-        let hidden_f = async {
-            match viewer {
-                Some(v) => crate::social::visibility::hidden_authors(db, v, &author_ids).await,
-                None => Ok(std::collections::HashSet::new()),
-            }
-        };
-        // `local` originals render for any viewer account local to
-        // this instance — the batched [`can_see`] locality check.
-        let viewer_local_f = async {
-            match viewer {
-                Some(v) => sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND domain IS NULL)",
-                )
-                .bind(v)
-                .fetch_one(db)
-                .await
-                .map_err(to_err),
-                None => Ok(false),
-            }
-        };
+        // Embedded originals use the shared batched access predicate —
+        // hand-rolled author-follow checks here would reintroduce the
+        // group-audience widening the shared gate exists to prevent.
+        let original_rows: Vec<StatusRow> = originals.values().cloned().collect();
+        let original_visibility_f = super::visible_ids(db, &original_rows, viewer);
         // Conversation mutes: one recursive root-resolution over every
         // rendered id, intersected with the viewer's muted roots.
         let mutes_f = interactions::mutes::muted_status_ids(db, viewer, &all_ids);
@@ -922,10 +859,7 @@ impl StatusBatch {
             voter_rows,
             own_rows,
             events,
-            mention_seen_ids,
-            followed,
-            hidden_accounts,
-            viewer_local,
+            visible,
             muted,
         ) = tokio::try_join!(
             accounts_f,
@@ -935,10 +869,7 @@ impl StatusBatch {
             voters_f,
             own_f,
             events_f,
-            mention_f,
-            follows_f,
-            hidden_f,
-            viewer_local_f,
+            original_visibility_f,
             mutes_f
         )?;
 
@@ -1046,28 +977,6 @@ impl StatusBatch {
                     })).collect::<Vec<_>>(),
                 }),
             );
-        }
-
-        let mention_seen: HashSet<i64> = mention_seen_ids.into_iter().collect();
-        let followed: HashSet<i64> = followed.into_iter().collect();
-        let mut visible = HashSet::new();
-        for o in originals.values() {
-            let ok = if Some(o.account_id) == viewer
-                || matches!(o.visibility.as_str(), "public" | "unlisted")
-            {
-                true
-            } else if viewer.is_none() {
-                false
-            } else if o.visibility == "local" {
-                viewer_local
-            } else if o.visibility == "direct" {
-                mention_seen.contains(&o.id)
-            } else {
-                followed.contains(&o.account_id) || mention_seen.contains(&o.id)
-            };
-            if ok && !hidden_accounts.contains(&o.account_id) {
-                visible.insert(o.id);
-            }
         }
 
         let mut flags: HashMap<i64, (bool, bool, bool)> = HashMap::new();

@@ -268,6 +268,8 @@ export interface Status {
       display_name: string;
       url: string;
       is_local: boolean;
+      /** Restricted-audience anchor: author, community or combined. */
+      audience_scope?: "author" | "community" | "combined" | null;
     } | null;
     /** Thread root/subscription state for threadlike statuses. */
     thread?: {

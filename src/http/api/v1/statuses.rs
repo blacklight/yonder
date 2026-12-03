@@ -959,6 +959,10 @@ fn params_from_json(body: &Value) -> Result<StatusParams> {
         poll: poll_from_json(body.get("poll"))?,
         quote_id: opt_i64(body.get("quote_id"), "quote_id")?,
         group_id: opt_i64(body.get("group_id"), "group_id")?,
+        group_audience: body
+            .get("group_audience")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         scheduled_at: opt_time(body.get("scheduled_at"), "scheduled_at")?,
         post_type: body
             .get("post_type")
@@ -1048,6 +1052,7 @@ fn params_from_pairs(pairs: &[(String, String)]) -> Result<StatusParams> {
                     .map_err(|_| Error::Validation("group_id must be an integer".into()))
             })
             .transpose()?,
+        group_audience: get("group_audience").map(str::to_string),
         scheduled_at: match get("scheduled_at") {
             Some(s) => Some(
                 chrono::DateTime::parse_from_rfc3339(s)

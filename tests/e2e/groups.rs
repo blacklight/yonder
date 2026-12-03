@@ -5821,6 +5821,7 @@ async fn remote_group_post_update_replaces_followers_addressed_bit() {
         &group_context,
         "announce",
         true,
+        None,
         true,
     )
     .await
@@ -8405,4 +8406,253 @@ async fn report_on_group_thread_notifies_staff_not_group_moderators() {
             .any(|n| n["type"] == "admin.report"),
         "the non-staff group owner received a staff report: {owner_notifs}"
     );
+}
+
+/// Explicit restricted-audience matrix for a non-locked community:
+/// author, community and combined scopes select disjoint follower
+/// anchors instead of reusing the legacy either/or followers-only leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_audience_scopes_select_author_community_or_combined_followers() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "scopeauthor").await;
+    register(&env.app, "authoronly").await;
+    register(&env.app, "grouponly").await;
+    register(&env.app, "bothscopes").await;
+    register(&env.app, "scopeoutsider").await;
+    let group = create_group(&env.app, &author, "scoperust", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let author_id = account_id(&env.state.db, "scopeauthor").await;
+    let author_only = account_id(&env.state.db, "authoronly").await;
+    let group_only = account_id(&env.state.db, "grouponly").await;
+    let both = account_id(&env.state.db, "bothscopes").await;
+    let outsider = account_id(&env.state.db, "scopeoutsider").await;
+    for (viewer, target) in [
+        (author_only, author_id),
+        (both, author_id),
+        (group_only, group_id),
+        (both, group_id),
+    ] {
+        sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+            .bind(viewer)
+            .bind(target)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+    }
+
+    let mut ids = std::collections::HashMap::new();
+    for scope in ["author", "community", "combined"] {
+        let (status, body) = post_status(
+            &env.app,
+            &author,
+            json!({
+                "status": format!("{scope} scoped"),
+                "visibility": "private",
+                "group_id": group_id,
+                "group_audience": scope,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{scope}: {body}");
+        ids.insert(scope, body["id"].as_str().unwrap().parse::<i64>().unwrap());
+    }
+    for (scope, expected) in [
+        ("author", [true, false, true, false]),
+        ("community", [false, true, true, false]),
+        ("combined", [true, true, true, false]),
+    ] {
+        let stored = yonder::posts::load(&env.state.db, ids[scope])
+            .await
+            .unwrap()
+            .unwrap();
+        for (viewer, expected) in [author_only, group_only, both, outsider]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                yonder::posts::can_see(&env.state.db, &stored, Some(viewer))
+                    .await
+                    .unwrap(),
+                expected,
+                "{scope} scope misclassified viewer {viewer}"
+            );
+        }
+        yonder::timelines::fanout::add(
+            &env.state.db,
+            &env.state.redis,
+            &env.state.config().timelines,
+            ids[scope],
+            author_id,
+        )
+        .await
+        .unwrap();
+        let mut conn = env.state.redis.conn().await.unwrap();
+        for (viewer, expected) in [author_only, group_only, both, outsider]
+            .into_iter()
+            .zip(expected)
+        {
+            let score: Option<f64> = conn
+                .zscore(
+                    yonder::timelines::fanout::home_key(&env.state.redis, viewer),
+                    ids[scope],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                score.is_some(),
+                expected,
+                "{scope} fan-out misclassified viewer {viewer}"
+            );
+        }
+        let stored_scope: String =
+            sqlx::query_scalar("SELECT audience_scope FROM status_groups WHERE status_id=$1")
+                .bind(ids[scope])
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(stored_scope, scope);
+    }
+
+    // The same anchor is reflected in author-signed AP object
+    // addressing and in whether the community amplifies the post.
+    let author_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(author_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let group_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id=$1")
+        .bind(group_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let author_followers = format!("{author_actor}/followers");
+    let group_followers = format!("{group_actor}/followers");
+    for scope in ["author", "community", "combined"] {
+        let create_object: Value = sqlx::query_scalar(
+            "SELECT object FROM activities \
+             WHERE type='Create' AND object_id=(SELECT uri FROM statuses WHERE id=$1) \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(ids[scope])
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        let to = create_object["object"]["to"].as_array().unwrap();
+        let author_addressed = to.contains(&json!(author_followers));
+        let group_addressed = to.contains(&json!(group_followers));
+        assert_eq!(
+            (author_addressed, group_addressed),
+            match scope {
+                "author" => (true, false),
+                "community" => (false, true),
+                _ => (true, true),
+            },
+            "{scope} object addressing: {create_object}"
+        );
+        let boosted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM statuses \
+             WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+        )
+        .bind(group_id)
+        .bind(ids[scope])
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            boosted,
+            scope != "author",
+            "{scope} redistribution through the community boost"
+        );
+    }
+
+    let edit_path = format!("/api/v1/statuses/{}", ids["author"]);
+    for (scope, expected_boost) in [("combined", true), ("author", false)] {
+        let (status, body) = request(
+            &env.app,
+            "PUT",
+            &edit_path,
+            Some(&author),
+            Some(json!({
+                "status": format!("edited into {scope}"),
+                "visibility": "private",
+                "group_audience": scope,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored_scope: String =
+            sqlx::query_scalar("SELECT audience_scope FROM status_groups WHERE status_id=$1")
+                .bind(ids["author"])
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(stored_scope, scope);
+        let boosted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM statuses \
+             WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone)",
+        )
+        .bind(group_id)
+        .bind(ids["author"])
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert_eq!(boosted, expected_boost, "{scope} edit redistribution");
+        let stored = yonder::posts::load(&env.state.db, ids["author"])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            yonder::posts::can_see(&env.state.db, &stored, Some(author_only))
+                .await
+                .unwrap(),
+            expected_boost || scope == "author"
+        );
+        assert_eq!(
+            yonder::posts::can_see(&env.state.db, &stored, Some(group_only))
+                .await
+                .unwrap(),
+            expected_boost
+        );
+    }
+
+    // `local` reuses the same anchor: community means local community
+    // followers, while author is the instance-wide local audience.
+    for (scope, author_expected, group_expected, outsider_expected) in [
+        ("author", true, true, true),
+        ("community", false, true, false),
+    ] {
+        let (status, body) = post_status(
+            &env.app,
+            &author,
+            json!({
+                "status": format!("local {scope}"),
+                "visibility": "local",
+                "group_id": group_id,
+                "group_audience": scope,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["id"].as_str().unwrap().parse::<i64>().unwrap();
+        let stored = yonder::posts::load(&env.state.db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        for (viewer, expected) in [
+            (author_only, author_expected),
+            (group_only, group_expected),
+            (outsider, outsider_expected),
+        ] {
+            assert_eq!(
+                yonder::posts::can_see(&env.state.db, &stored, Some(viewer))
+                    .await
+                    .unwrap(),
+                expected,
+                "local/{scope} misclassified viewer {viewer}"
+            );
+        }
+    }
 }

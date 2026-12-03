@@ -23,6 +23,7 @@ import { composeLimits } from "@/api/instance";
 import { search } from "@/api/search";
 import { listGroups } from "@/api/groups";
 import { useComposeStore, emptyEventDraft } from "@/stores/compose";
+import type { GroupAudience } from "@/stores/compose";
 import { useInstanceStore } from "@/stores/instance";
 import { useToastsStore } from "@/stores/toasts";
 import { useSettingsStore } from "@/stores/settings";
@@ -238,8 +239,43 @@ const VISIBILITIES: StatusVisibility[] = [
 ];
 const CONTENT_TYPES = ["text/plain", "text/markdown"];
 const POST_TYPES = ["note", "article", "event"];
+const isGroup = computed(() => Boolean(d.value.groupId || d.value.groupAcct));
 const postTypeOptions = computed(() =>
-  POST_TYPES.filter((pt) => pt !== "event" || eventsEnabled.value),
+  POST_TYPES.filter(
+    (pt) =>
+      (!isGroup.value || pt === "note") &&
+      (pt !== "event" || eventsEnabled.value),
+  ),
+);
+const visibilityOptions = computed(() =>
+  VISIBILITIES.filter(
+    (v) =>
+      (!isGroup.value || v !== "direct") &&
+      (!d.value.groupThreadVisibility || v === d.value.groupThreadVisibility),
+  ),
+);
+const GROUP_AUDIENCES: GroupAudience[] = ["community", "author", "combined"];
+const groupAudienceOptions = computed(() =>
+  GROUP_AUDIENCES.filter(
+    (a) =>
+      (d.value.visibility !== "local" || a !== "combined") &&
+      (!d.value.groupThreadAudience || a === d.value.groupAudience),
+  ),
+);
+
+function groupAudienceLabel(audience: GroupAudience): string {
+  if (d.value.visibility === "local") {
+    return audience === "community"
+      ? "compose.groupAudience_localCommunity"
+      : "compose.groupAudience_localInstance";
+  }
+  return `compose.groupAudience_${audience}`;
+}
+
+const groupAudienceVisible = computed(
+  () =>
+    isGroup.value &&
+    (d.value.visibility === "private" || d.value.visibility === "local"),
 );
 // `<option>` can't carry SVG icons — emoji glyphs stand in so the
 // choices are still visually distinguished inside the native picker.
@@ -319,6 +355,7 @@ onMounted(async () => {
         mediaIds: s.media_attachments.map((m) => m.id),
         groupId: group?.id ?? null,
         groupAcct: group?.acct ?? null,
+        groupAudience: group?.audience_scope ?? null,
         // An edit never carries reply/quote context.
         inReplyToId: null,
         replyToAcct: null,
@@ -583,7 +620,13 @@ function onChannelQuery(value: string) {
 }
 
 function pickChannel(group: Account) {
-  compose.update({ groupId: group.id, groupAcct: group.acct });
+  compose.update({
+    groupId: group.id,
+    groupAcct: group.acct,
+    visibility: "private",
+    groupAudience: "community",
+    postType: "note",
+  });
   channelOpen.value = false;
 }
 
@@ -880,9 +923,23 @@ function pickAc(item: AcItem) {
   const tk = acToken.value;
   if (!tk) return;
   const end = tk.start + tk.token.length + 1;
+  // A group mention picked for a top-level draft is a channel target,
+  // not a decorative mention. Replies are excluded because the backend
+  // deliberately leaves those mentions untargeted.
+  const groupPick =
+    item.id.startsWith("g:") && !d.value.inReplyToId && !editId.value
+      ? {
+          groupId: item.id.slice(2),
+          groupAcct: (item.detail ?? "").replace(/^!/, "").trim(),
+          visibility: "private" as StatusVisibility,
+          groupAudience: "community" as GroupAudience,
+          postType: "note",
+        }
+      : {};
   compose.update({
     text:
       d.value.text.slice(0, tk.start) + item.insert + d.value.text.slice(end),
+    ...groupPick,
   });
   closeAc();
   void nextTick(() => {
@@ -972,6 +1029,12 @@ async function submit() {
         editId.value || isDirect.value
           ? undefined
           : (d.value.groupId ?? undefined),
+      group_audience:
+        !isDirect.value &&
+        isGroupTarget.value &&
+        (d.value.visibility === "private" || d.value.visibility === "local")
+          ? (d.value.groupAudience ?? "community")
+          : undefined,
       scheduled_at: d.value.scheduledAt ?? undefined,
       post_type: d.value.postType,
       title:
@@ -1297,7 +1360,7 @@ async function submit() {
           class="compose__ctl"
           :class="{ 'compose__ctl--on': d.poll }"
           :aria-label="t('compose.pollAdd')"
-          :disabled="media.length > 0 || isArticle || isEvent"
+          :disabled="media.length > 0 || isArticle || isEvent || isGroupTarget"
           :title="
             isArticle
               ? t('compose.pollArticleHint')
@@ -1311,7 +1374,7 @@ async function submit() {
           <FontAwesomeIcon icon="square-poll-vertical" />
         </button>
         <button
-          v-if="eventsEnabled"
+          v-if="eventsEnabled && !isGroupTarget"
           type="button"
           class="compose__ctl"
           :class="{ 'compose__ctl--on': isEvent }"
@@ -1418,8 +1481,32 @@ async function submit() {
                 })
               "
             >
-              <option v-for="v in VISIBILITIES" :key="v" :value="v">
+              <option v-for="v in visibilityOptions" :key="v" :value="v">
                 {{ VISIBILITY_OPTION_ICONS[v] }} {{ t(`compose.vis_${v}`) }}
+              </option>
+            </select>
+            <FontAwesomeIcon
+              icon="chevron-down"
+              class="compose__select-caret"
+            />
+          </span>
+        </label>
+        <label v-if="groupAudienceVisible" class="compose__field">
+          <span class="compose__select">
+            <select
+              :value="d.groupAudience ?? 'community'"
+              :aria-label="t('compose.groupAudience')"
+              :title="t('compose.groupAudience')"
+              data-testid="group-audience"
+              @change="
+                compose.update({
+                  groupAudience: ($event.target as HTMLSelectElement)
+                    .value as GroupAudience,
+                })
+              "
+            >
+              <option v-for="a in groupAudienceOptions" :key="a" :value="a">
+                {{ t(groupAudienceLabel(a)) }}
               </option>
             </select>
             <FontAwesomeIcon

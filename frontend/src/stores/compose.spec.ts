@@ -580,4 +580,80 @@ describe("event drafts", () => {
     expect(raw).toContain('"postType":"event"');
     expect(raw).toContain('"categories":["MUSIC"]');
   });
+
+  it("openGroup defaults to community-followers-only note drafts", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "42", acct: "rust@example.test" });
+    expect(c.draft.groupId).toBe("42");
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("community");
+    expect(c.draft.postType).toBe("note");
+  });
+
+  it("openReply inherits a restricted group audience", () => {
+    const c = useComposeStore();
+    c.openReply({
+      id: "10",
+      account: { acct: "bob" },
+      visibility: "private",
+      yonder: {
+        group: {
+          id: "42",
+          acct: "rust@example.test",
+          audience_scope: "combined",
+        },
+      },
+    } as Status);
+    expect(c.draft.groupId).toBe("42");
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("combined");
+  });
+
+  it("restricted group replies keep the inherited audience immutable", () => {
+    const c = useComposeStore();
+    c.openReply({
+      id: "10",
+      account: { acct: "bob" },
+      visibility: "private",
+      yonder: {
+        group: {
+          id: "42",
+          acct: "rust@example.test",
+          audience_scope: "combined",
+        },
+      },
+    } as Status);
+    c.update({ visibility: "public", groupAudience: "author" });
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("combined");
+  });
+
+  it("group drafts strip incompatible microblogging-only state", () => {
+    const c = useComposeStore();
+    c.reset();
+    c.update({
+      groupId: "42",
+      groupAcct: "rust",
+      postType: "event",
+      visibility: "private",
+      poll: {
+        options: ["a", "b"],
+        expiresIn: 3600,
+        multiple: false,
+        hideTotals: false,
+      },
+      event: null,
+    });
+    expect(c.draft.postType).toBe("note");
+    expect(c.draft.poll).toBeNull();
+    expect(c.draft.groupAudience).toBe("community");
+    c.update({ visibility: "public" });
+    expect(c.draft.groupAudience).toBeNull();
+    c.update({ visibility: "private", groupAudience: "combined" });
+    c.update({ visibility: "local" });
+    expect(c.draft.groupAudience).toBe("community");
+    c.update({ visibility: "direct" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAudience).toBeNull();
+  });
 });

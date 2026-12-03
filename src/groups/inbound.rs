@@ -263,6 +263,20 @@ pub async fn on_create(core: &ApCore, activity: &pubby_sdk::Activity, raw: &Valu
         return Ok(true);
     }
     let followers_addressed = context::followers_addressed(&group, &object);
+    let audience_scope = matches!(status.visibility.as_str(), "followers_only" | "private")
+        .then(|| context::infer_audience_scope(&group, &object, &activity.actor));
+    let locked_group: bool = sqlx::query_scalar("SELECT locked FROM accounts WHERE id=$1")
+        .bind(group.group_account_id)
+        .fetch_optional(&core.db)
+        .await?
+        .unwrap_or(false);
+    if locked_group
+        && matches!(status.visibility.as_str(), "followers_only" | "private")
+        && audience_scope != Some("community")
+    {
+        publish_reject(core, &group, activity, raw).await?;
+        return Ok(true);
+    }
     let mut tx = core.db.begin().await?;
     let written = context::write_status_group(
         &mut tx,
@@ -270,6 +284,7 @@ pub async fn on_create(core: &ApCore, activity: &pubby_sdk::Activity, raw: &Valu
         &group,
         "local",
         followers_addressed,
+        audience_scope,
         false,
     )
     .await?;

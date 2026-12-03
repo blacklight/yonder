@@ -775,7 +775,7 @@ async fn account_hygiene_actions() {
     };
     let admin = register(&env.app, "admin", "admin@x.test").await;
     make_role(&env, "admin", "admin").await;
-    let _user = register(&env.app, "user", "user@x.test").await;
+    let user_token = register(&env.app, "user", "user@x.test").await;
     let user_id = account_id(&env, "user").await;
 
     for (ty, check) in [
@@ -837,6 +837,64 @@ async fn account_hygiene_actions() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let url = body["reset_url"].as_str().unwrap();
     assert!(url.starts_with(&format!("{BASE}/auth/password-reset/")));
+    let token = url.rsplit('/').next().unwrap();
+
+    // A too-short password is rejected before the one-time token is consumed.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/accounts/password_reset",
+        None,
+        Some(json!({"token": token, "new_password": "short"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Redeeming the link rotates the password, clears the enforcement flag,
+    // and revokes every pre-existing session/token.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/accounts/password_reset",
+        None,
+        Some(json!({"token": token, "new_password": "correct horse battery staple"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reset"], true);
+
+    let (hash, required): (Option<String>, bool) = sqlx::query_as(
+        "SELECT password_hash, require_password_reset FROM users WHERE account_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!required);
+    assert!(yonder::auth::password::verify_password(
+        "correct horse battery staple",
+        &hash.unwrap()
+    ));
+    let (status, _, _) = request(
+        &env.app,
+        "GET",
+        "/api/v1/accounts/verify_credentials",
+        Some(&user_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The token is single-use.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/accounts/password_reset",
+        None,
+        Some(json!({"token": token, "new_password": "another good password"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
     // email_reset confirms the send.
     let (status, _, body) = request(

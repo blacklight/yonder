@@ -529,6 +529,14 @@ export const router = createRouter({
       component: () => import("@/pages/VerifyEmailPage.vue"),
     },
     {
+      // Admin-generated reset link. Redemption is deliberately a
+      // user-submitted POST (not page load), so prefetching the link
+      // can't consume the single-use token.
+      path: "/auth/password-reset/:token",
+      name: "password-reset",
+      component: () => import("@/pages/PasswordResetPage.vue"),
+    },
+    {
       // `*.atom`/`*.rss` documents are served by the backend — if the
       // SPA shell was loaded for one (dev server, or a service worker
       // that predates the fallback denylist), bounce to the real URL

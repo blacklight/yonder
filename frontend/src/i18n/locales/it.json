@@ -453,6 +453,9 @@
     "verify-email": {
       "title": "Verifica dell'email"
     },
+    "password-reset": {
+      "title": "Reimposta password"
+    },
     "status-boosts": {
       "title": "Boost"
     },
@@ -1306,6 +1309,18 @@
     "signIn": "Accedi",
     "failed": "Questo link di verifica non è valido o è scaduto.",
     "failedHint": "Se il link è scaduto, chiedi a un amministratore dell'istanza di verificare il tuo indirizzo, o registrati di nuovo."
+  },
+  "passwordReset": {
+    "title": "Reimposta password",
+    "hint": "Scegli una nuova password per il tuo account. Questo link può essere usato una sola volta.",
+    "password": "Nuova password",
+    "confirmPassword": "Conferma nuova password",
+    "tooShort": "La password deve contenere almeno 8 caratteri.",
+    "passwordMismatch": "Le password non corrispondono.",
+    "submit": "Reimposta password",
+    "success": "La password è stata reimpostata. Accedi con la nuova password.",
+    "signIn": "Accedi",
+    "failed": "Questo link di reimpostazione non è valido o è scaduto."
   },
   "footer": {
     "links": "Collegamenti",

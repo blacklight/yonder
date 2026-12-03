@@ -117,3 +117,69 @@ pub async fn change_password(
     tx.commit().await?;
     Ok(())
 }
+
+/// Consume a one-time `password-reset` token and replace the user's
+/// password. Every access token, refresh token and browser session is
+/// revoked: a reset is a credential recovery flow, not an ordinary
+/// authenticated password change, so no pre-existing credential can be
+/// trusted to survive it.
+///
+/// Password validation happens before the Redis token is consumed, so
+/// a malformed new password doesn't burn the link. Argon2 hashing only
+/// runs after the token has been validated — invalid-token requests stay
+/// cheap. Once the single-use token has been claimed the update and
+/// revocations commit in one transaction.
+pub async fn reset_password_with_token(
+    state: &crate::http::AppState,
+    token: &str,
+    new_password: &str,
+) -> crate::Result<bool> {
+    if new_password.chars().count() < MIN_PASSWORD_LENGTH {
+        return Err(crate::Error::Validation(format!(
+            "password must be at least {MIN_PASSWORD_LENGTH} characters"
+        )));
+    }
+    let user_id: Option<i64> =
+        crate::auth::tokens::take_secret_key(state, "password-reset", token).await?;
+    let Some(user_id) = user_id else {
+        return Ok(false);
+    };
+    let new_hash = hash_password_async(new_password).await?;
+
+    let mut tx = state.db.begin().await?;
+    let updated_rows = sqlx::query(
+        "UPDATE users \
+         SET password_hash = $2, require_password_reset = false, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(&new_hash)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated_rows == 0 {
+        return Ok(false);
+    }
+
+    sqlx::query(
+        "UPDATE oauth_refresh_tokens SET revoked_at = now() \
+         WHERE revoked_at IS NULL AND access_token_id IN ( \
+             SELECT id FROM oauth_access_tokens WHERE user_id = $1)",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE oauth_access_tokens SET revoked_at = now() \
+         WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}

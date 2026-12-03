@@ -15,6 +15,11 @@ export const stubRoutes: RouteRecordRaw[] = [
   { path: "/login", name: "sign-in", component: stub },
   { path: "/register", name: "register", component: stub },
   { path: "/verify-email/:token", name: "verify-email", component: stub },
+  {
+    path: "/auth/password-reset/:token",
+    name: "password-reset",
+    component: stub,
+  },
   { path: "/settings", name: "settings", component: stub },
   {
     path: "/settings/profile",

@@ -114,12 +114,15 @@ moderators (403), and suspended or deleted accounts are rejected
 (422). `send_email_notification` on the action endpoint now enqueues
 the `account_status` mail.
 
+The SPA serves `/auth/password-reset/{token}` as the redemption page.
+It submits the token and a replacement password to
+`POST /api/v1/accounts/password_reset`; the endpoint is anonymous,
+validates the password before consuming the Redis token, rotates the
+hash, clears `users.require_password_reset`, and revokes every existing
+token and session for the account. Tokens are single-use.
+
 Known gaps:
 
-- The link points to `/auth/password-reset/{token}`, but this
-  repository does not serve that route yet and nothing redeems the
-  `password-reset` token. Links are not usable until the epic-07
-  redemption flow lands.
 - `users.require_password_reset` is set by the action but not enforced
   at login. Login enforcement belongs to epic 07.
 - Reset tokens ride in the queued `EmailSend` job payload until it

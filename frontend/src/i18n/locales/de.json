@@ -453,6 +453,9 @@
     "verify-email": {
       "title": "E-Mail-Bestätigung"
     },
+    "password-reset": {
+      "title": "Passwort zurücksetzen"
+    },
     "status-boosts": {
       "title": "Boosts"
     },
@@ -1306,6 +1309,18 @@
     "signIn": "Anmelden",
     "failed": "Dieser Bestätigungslink ist ungültig oder abgelaufen.",
     "failedHint": "Wenn der Link abgelaufen ist, bitte einen Instanz-Administrator, deine Adresse zu bestätigen, oder registriere dich erneut."
+  },
+  "passwordReset": {
+    "title": "Passwort zurücksetzen",
+    "hint": "Wähle ein neues Passwort für dein Konto. Dieser Link kann nur einmal verwendet werden.",
+    "password": "Neues Passwort",
+    "confirmPassword": "Neues Passwort bestätigen",
+    "tooShort": "Das Passwort muss mindestens 8 Zeichen lang sein.",
+    "passwordMismatch": "Die Passwörter stimmen nicht überein.",
+    "submit": "Passwort zurücksetzen",
+    "success": "Dein Passwort wurde zurückgesetzt. Melde dich mit deinem neuen Passwort an.",
+    "signIn": "Anmelden",
+    "failed": "Dieser Link zum Zurücksetzen des Passworts ist ungültig oder abgelaufen."
   },
   "footer": {
     "links": "Links",

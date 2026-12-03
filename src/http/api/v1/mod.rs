@@ -96,6 +96,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             post(accounts::verify_email),
         )
         .route(
+            "/api/v1/accounts/password_reset",
+            post(accounts::redeem_password_reset),
+        )
+        .route(
             "/api/v1/accounts/verify_credentials",
             get(accounts::verify_credentials),
         )
@@ -1092,6 +1096,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     accounts::verify_credentials,
     accounts::update_credentials,
     accounts::verify_email,
+    accounts::redeem_password_reset,
     accounts::get_account,
     accounts::account_statuses,
     apps::create_app,

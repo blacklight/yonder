@@ -666,6 +666,81 @@ async fn post(app: &axum::Router, path: &str, body: Vec<u8>) -> axum::response::
         .unwrap()
 }
 
+/// A remote signer: an RSA keypair plus the cached actor document
+/// pubby's key resolution reads, so receipt-time inbox verification
+/// stays inside the test process.
+struct TestSigner {
+    actor_id: String,
+    key_id: String,
+    private_key: rsa::RsaPrivateKey,
+}
+
+async fn seed_signer(pool: &PgPool, username: &str) -> TestSigner {
+    let actor_id = format!("https://remote.example/users/{username}");
+    let key_id = format!("{actor_id}#main-key");
+    let (private_key, public_key) = pubby_sdk::crypto::generate_rsa_keypair(2048).unwrap();
+    let pem = pubby_sdk::crypto::export_public_key_pem(&public_key).unwrap();
+    sqlx::query(
+        "INSERT INTO actor_cache (actor_id, actor_data, fetched_at) VALUES ($1, $2, now()) \
+         ON CONFLICT (actor_id) DO UPDATE SET actor_data = EXCLUDED.actor_data, \
+         fetched_at = EXCLUDED.fetched_at",
+    )
+    .bind(&actor_id)
+    .bind(json!({
+        "id": actor_id,
+        "type": "Person",
+        "preferredUsername": username,
+        "inbox": "https://remote.example/inbox",
+        "publicKey": {"id": key_id, "owner": actor_id, "publicKeyPem": pem},
+    }))
+    .execute(pool)
+    .await
+    .unwrap();
+    TestSigner {
+        actor_id,
+        key_id,
+        private_key,
+    }
+}
+
+/// POST `body` signed like a real remote delivery. `extra_headers`
+/// overrides what `sign_request` would generate (e.g. a stale Date).
+async fn post_signed(
+    app: &axum::Router,
+    signer: &TestSigner,
+    path: &str,
+    body: Vec<u8>,
+    extra_headers: &[(&str, &str)],
+) -> axum::response::Response {
+    let mut preset = std::collections::HashMap::new();
+    for (k, v) in extra_headers {
+        preset.insert(k.to_string(), v.to_string());
+    }
+    let headers = pubby_sdk::crypto::sign_request(
+        &signer.private_key,
+        &signer.key_id,
+        "POST",
+        &format!("{BASE}{path}"),
+        Some(&body),
+        &pubby_sdk::crypto::signatures::SignOptions {
+            headers: preset,
+            signed_headers: None,
+        },
+    )
+    .unwrap();
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/activity+json");
+    for (k, v) in &headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    app.clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn stream_len(redis: &Redis, queue: &str) -> usize {
     let mut conn = redis.conn().await.unwrap();
     conn.xlen(redis.key(&format!("queue:{queue}")))
@@ -1173,6 +1248,7 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     };
     let app = ap_router(&state);
     let alice = seed_actor(&state.db, "alice").await;
+    let fred = seed_signer(&state.db, "fred").await;
     sqlx::query("INSERT INTO domain_blocks (domain, severity) VALUES ('evil.example', 'suspend')")
         .execute(&state.db)
         .await
@@ -1181,13 +1257,13 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     let activity = json!({
         "type": "Follow",
         "id": "https://remote.example/activities/f1",
-        "actor": "https://remote.example/users/fred",
+        "actor": fred.actor_id,
         "object": alice.actor_id,
     });
     let body = serde_json::to_vec(&activity).unwrap();
 
-    // Valid → 202, dedupe row, one queued job.
-    let resp = post(&app, "/ap/inbox", body.clone()).await;
+    // Valid, correctly signed → 202, dedupe row, one queued job.
+    let resp = post_signed(&app, &fred, "/ap/inbox", body.clone(), &[]).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let seen: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1 AND NOT local)",
@@ -1200,7 +1276,7 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     assert_eq!(stream_len(&state.redis, "federation").await, 1);
 
     // Same id again → 202 without a second job or row.
-    let resp = post(&app, "/ap/inbox", body).await;
+    let resp = post_signed(&app, &fred, "/ap/inbox", body, &[]).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     assert_eq!(stream_len(&state.redis, "federation").await, 1);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM activities WHERE activity_id = $1")
@@ -1214,13 +1290,15 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     let per_user = json!({
         "type": "Like",
         "id": "https://remote.example/activities/l1",
-        "actor": "https://remote.example/users/fred",
+        "actor": fred.actor_id,
         "object": format!("{}/statuses/1", alice.actor_id),
     });
-    let resp = post(
+    let resp = post_signed(
         &app,
+        &fred,
         "/ap/users/alice/inbox",
         serde_json::to_vec(&per_user).unwrap(),
+        &[],
     )
     .await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
@@ -1259,6 +1337,184 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     // Over the 8 MiB cap → 413.
     let resp = post(&app, "/ap/inbox", vec![b' '; 8 * 1024 * 1024 + 1]).await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// Read the `payload` of every job envelope on `queue`'s stream.
+async fn stream_payloads(redis: &Redis, queue: &str) -> Vec<Value> {
+    let mut conn = redis.conn().await.unwrap();
+    let reply: redis::streams::StreamRangeReply = conn
+        .xrange(redis.key(&format!("queue:{queue}")), "-", "+")
+        .await
+        .unwrap();
+    reply
+        .ids
+        .iter()
+        .filter_map(|id| {
+            let raw: String = redis::from_redis_value(id.map.get("job")?).ok()?;
+            serde_json::from_str::<Value>(&raw)
+                .ok()?
+                .get("payload")
+                .cloned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_route_rejects_bad_signatures_at_receipt() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = ap_router(&state);
+    let alice = seed_actor(&state.db, "alice").await;
+    let fred = seed_signer(&state.db, "fred").await;
+
+    let activity = json!({
+        "type": "Follow",
+        "id": "https://remote.example/activities/u1",
+        "actor": fred.actor_id,
+        "object": alice.actor_id,
+    });
+    let body = serde_json::to_vec(&activity).unwrap();
+
+    // No signature at all → 401, neither a dedupe row nor a job.
+    let resp = post(&app, "/ap/inbox", body.clone()).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1)",
+    )
+    .bind("https://remote.example/activities/u1")
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(!seen);
+    assert_eq!(stream_len(&state.redis, "federation").await, 0);
+
+    // A signature over a different body → 401. Sign the original, then
+    // post a tampered copy under the same headers — the Digest no longer
+    // matches.
+    let mut tampered = activity.clone();
+    tampered["object"] = json!(format!("{}/statuses/99", alice.actor_id));
+    let tampered_body = serde_json::to_vec(&tampered).unwrap();
+    let headers = pubby_sdk::crypto::sign_request(
+        &fred.private_key,
+        &fred.key_id,
+        "POST",
+        &format!("{BASE}/ap/inbox"),
+        Some(&body),
+        &pubby_sdk::crypto::signatures::SignOptions {
+            headers: Default::default(),
+            signed_headers: None,
+        },
+    )
+    .unwrap();
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/ap/inbox")
+        .header("content-type", "application/activity+json");
+    for (k, v) in &headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(Body::from(tampered_body)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stream_len(&state.redis, "federation").await, 0);
+
+    // A correctly signed request whose Date is hours old → 401 at
+    // receipt. Measured against arrival time, this can never pass again —
+    // the sender must be told instead of holding a 202 it believes in.
+    let stale = post_signed(
+        &app,
+        &fred,
+        "/ap/inbox",
+        body.clone(),
+        &[("date", "Thu, 01 Jan 1970 00:00:00 GMT")],
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stream_len(&state.redis, "federation").await, 0);
+
+    // The correctly signed original still passes — and the job payload
+    // carries the receipt-time verification proof for the worker.
+    let resp = post_signed(&app, &fred, "/ap/inbox", body, &[]).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let payloads = stream_payloads(&state.redis, "federation").await;
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].get("verified").and_then(Value::as_bool), Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_incoming_job_skips_worker_reverification() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let alice = seed_actor(&state.db, "alice").await;
+    let ap = state.ap.clone().unwrap();
+    let fred_actor = "https://remote.example/users/fred";
+    seed_remote(&state.db, fred_actor, "fred").await;
+    seed_remote_document(&state.db, fred_actor).await;
+
+    // What the route enqueues after a successful receipt-time
+    // verification: `verified` set, even though the job itself carries
+    // no signature material the worker could check.
+    let raw = json!({
+        "type": "Follow",
+        "id": "https://remote.example/activities/f10",
+        "actor": fred_actor,
+        "object": alice.actor_id,
+    });
+    sqlx::query(
+        "INSERT INTO activities (activity_id, type, actor_id, object, local) \
+         VALUES ($1,'Follow',$2,$3,false)",
+    )
+    .bind("https://remote.example/activities/f10")
+    .bind(fred_actor)
+    .bind(&raw)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let payload = json!({
+        "activity": raw,
+        "activity_id": "https://remote.example/activities/f10",
+        "username": "alice",
+        "path": "/ap/users/alice/inbox",
+        "headers": {},
+        "body_hex": "",
+        "verified": true,
+    });
+    let job = activitypub::incoming::FederationIncomingJob::new(ap);
+    job.run(&job_ctx(&state), &payload).await.unwrap();
+
+    // Processing completed: the row is marked, not dropped.
+    let processed: bool = sqlx::query_scalar(
+        "SELECT processed_at IS NOT NULL FROM activities WHERE activity_id = $1",
+    )
+    .bind("https://remote.example/activities/f10")
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(processed);
+
+    // …and the follow actually landed. Alice isn't locked, so pubby
+    // auto-accepts: the follower relationship is in `follows`, not
+    // pending in `follow_requests`.
+    let following: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows f \
+         JOIN accounts la ON la.id = f.target_account_id \
+         JOIN accounts ra ON ra.id = f.account_id \
+         WHERE la.actor_id = $1 AND ra.actor_id = $2)",
+    )
+    .bind(&alice.actor_id)
+    .bind(fred_actor)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(following);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,11 +1,15 @@
 //! POST inbox endpoints — the route side of the inbound pipeline.
 //!
-//! `dispatch_multi` never sees POSTs: these handlers do the cheap,
-//! fast work inline — JSON validation, domain-block checks and an
-//! `activities` dedupe row — then hand off to the `Federation` queue
-//! and answer `202`. Signature verification and processing happen in
-//! the worker ([`super::incoming`]), so bursts can't wedge the HTTP
-//! runtime and nothing is lost on restart.
+//! `dispatch_multi` never sees POSTs: these handlers validate the JSON,
+//! run the domain-block checks and verify the HTTP signature at receipt
+//! — the 300-second signed-Date window must be measured against arrival
+//! time, not whenever the worker gets around to the job, or queue lag
+//! turns every valid delivery into a permanent failure the sender (already
+//! answered `202`) never retries. Permanent failures are rejected here so
+//! the remote sees them and stops; transient key-fetch failures enqueue
+//! unverified and are verified by the worker ([`super::incoming`]). The
+//! queue still absorbs bursts and survives restarts; only processing is
+//! deferred.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::http::AppState;
 use crate::jobs::JobKind;
 
+use super::actors::sync_call;
 use super::moderation;
 
 /// Body cap matching pubby's `MAX_INBOX_BODY`.
@@ -118,6 +123,58 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
         }
     }
 
+    // Verify the HTTP signature now, while the signed Date is fresh.
+    // The instance handler is enough: verification only fetches the
+    // signing actor's key — nothing actor-specific on our side. Any
+    // handler would do; this avoids the addressee resolution the worker
+    // still performs. Runs on the blocking pool: key resolution may be
+    // a network fetch. `expected_actor` mirrors pubby's own extraction
+    // in `process` — a bare string or an embedded object's `id`.
+    let handler = state.ap.as_ref().expect("checked above").multi.instance.clone();
+    let expected_actor = activity
+        .get("actor")
+        .and_then(|v| {
+            if v.is_object() {
+                v.get("id").and_then(|i| i.as_str())
+            } else {
+                v.as_str()
+            }
+        })
+        .map(str::to_string);
+    let verify = {
+        let path = path.clone();
+        let headers = headers.clone();
+        let body = body.clone();
+        sync_call(move || {
+            handler.inbox.verify_signature(
+                "POST",
+                &path,
+                &headers,
+                Some(&body),
+                expected_actor.as_deref(),
+            )
+        })
+        .await
+    };
+    let verified = match verify {
+        Ok(_) => true,
+        Err(e) if transient_key_fetch(&e) => {
+            // The key couldn't be fetched right now — that's not proof
+            // of forgery. Enqueue unverified: the worker verifies when
+            // it processes the job, and the Date is still fresh enough
+            // under normal queue lag.
+            tracing::warn!(error = %e, "inbox key fetch failed at receipt; deferring verification");
+            false
+        }
+        Err(e) => {
+            // Bad signature, wrong key, stale or future Date — the
+            // sender must see this: answering 202 would silently drop
+            // the activity, since no remote retries a success.
+            tracing::warn!(error = %e, "inbox signature verification failed at receipt");
+            return err(StatusCode::UNAUTHORIZED, "signature verification failed");
+        }
+    };
+
     // Dedupe: one `local=false` row per activity_id. Activities without
     // an `id` dedupe on their body hash.
     let activity_id = activity
@@ -163,6 +220,7 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
         "path": path,
         "headers": headers,
         "body_hex": hex::encode(&body),
+        "verified": verified,
     });
     match state
         .dispatcher
@@ -175,4 +233,16 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
             err(StatusCode::INTERNAL_SERVER_ERROR, "enqueue failed")
         }
     }
+}
+
+/// Verification failures that mean "couldn't reach the key", not
+/// "the signature is wrong" — pubby reports both as
+/// `SignatureVerification` strings, so the distinction is textual.
+/// A missing actor document, an unreachable host or a rotated key the
+/// cache hasn't caught up with may heal by the time the worker runs;
+/// a signature mismatch, stale Date or unowned key never does.
+fn transient_key_fetch(e: &pubby_sdk::ActivityPubError) -> bool {
+    let msg = e.to_string();
+    msg.contains("Cannot fetch actor for key verification")
+        || msg.contains("Cannot fetch expected actor for key ownership check")
 }

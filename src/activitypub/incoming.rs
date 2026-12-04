@@ -2,13 +2,17 @@
 //! `on_activity` side-effect hook, `on_interaction_received` fan-out
 //! and the `RemoteActorFetch` job.
 //!
-//! The route side ([`super::inbox`]) validated, deduped and enqueued;
-//! the worker resolves the addressed handler
+//! The route side ([`super::inbox`]) validated, deduped and verified
+//! the signature at receipt; the worker resolves the addressed handler
 //! (`for_username`/`for_addressees` + the instance-actor fallback) and
-//! runs pubby's `process_inbox_activity` — signature verification,
-//! `on_activity`, then the built-in dispatch (Follow/Accept/Reject
-//! settling, Undo, Create, Like, Announce, Delete, Update,
-//! QuoteRequest) — inside `block_in_place` since every step is sync.
+//! runs pubby's `process_inbox_activity` — `on_activity`, then the
+//! built-in dispatch (Follow/Accept/Reject settling, Undo, Create,
+//! Like, Announce, Delete, Update, QuoteRequest) — inside
+//! `block_in_place` since every step is sync. Signature verification is
+//! repeated here only for jobs the route couldn't verify (`verified`
+//! absent or false — legacy rows, or a transient key-fetch failure at
+//! receipt); jobs verified at the edge skip it, so queue lag can no
+//! longer expire the 300-second signed-Date window.
 //!
 //! `on_activity` is the seam for the activity types pubby doesn't
 //! cover — `Move`, `Flag`, `Add`, `Remove`, `Block` land here and
@@ -77,6 +81,13 @@ impl JobHandler for FederationIncomingJob {
             },
         };
 
+        // `verified` is set by the inbox route when the signature
+        // checked out at receipt; jobs without it (legacy rows,
+        // transient key-fetch failures) are verified here instead.
+        let skip_verification = payload
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let result = sync_call(move || {
             handler.process_inbox_activity(
                 &activity,
@@ -84,7 +95,7 @@ impl JobHandler for FederationIncomingJob {
                 &path,
                 Some(&headers),
                 Some(&body),
-                false,
+                skip_verification,
             )
         })
         .await;

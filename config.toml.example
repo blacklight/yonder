@@ -211,6 +211,20 @@ profile_link_verification_schedule = "0 4 * * *"
 # never arrived. Profile reads self-refresh stale actors regardless.
 # remote_actor_refresh_schedule = "0 5 * * *"
 
+[groups]
+# Master switch for local Threadiverse-style groups (communities).
+# Remote group actors remain readable regardless; disabling this stops
+# new local group creation and hides the instance feature flag.
+enabled = true
+# open | admin | disabled — who may create local groups.
+creation = "open"
+# Maximum live local groups owned by one account. 0 disables the cap.
+max_local_groups = 5
+# Default posting policy for new groups: anyone | members | moderators.
+default_posting_policy = "anyone"
+# Maximum moderators per group, including the owner. Must be at least 1.
+max_moderators = 10
+
 [media]
 # local | s3
 backend = "local"
@@ -584,3 +598,6 @@ retention_days = 30
 prune_batch = 500
 # Path-fetch jobs one remote author may trigger per hour.
 path_jobs_per_author_hour = 20
+# Optional cron refreshing subscribed remote thread roots. Unset
+# disables; delivery/Announce-driven fan-out still applies.
+# thread_refresh_schedule = "7 * * * *"

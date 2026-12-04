@@ -164,6 +164,34 @@ pub fn media_entity(config: &crate::config::Config, base_url: &str, row: &MediaR
     })
 }
 
+/// The small group reference embedded in a status entity. This is a
+/// navigation aid, not the full Account entity returned by the groups
+/// API.
+#[derive(Debug, Clone)]
+struct GroupRef {
+    id: i64,
+    acct: String,
+    display_name: String,
+    url: String,
+    is_local: bool,
+    audience_scope: Option<String>,
+}
+
+impl GroupRef {
+    fn entity(&self) -> Value {
+        json!({
+            "id": self.id.to_string(),
+            "acct": self.acct,
+            "display_name": self.display_name,
+            // Remote rows carry remote-controlled profile URLs; apply
+            // the same stored-XSS guard as the full Account entity.
+            "url": crate::urls::safe_url_json(&self.url),
+            "is_local": self.is_local,
+            "audience_scope": self.audience_scope,
+        })
+    }
+}
+
 /// Everything [`StatusBatch::render`] needs, fetched once per page in
 /// a few `try_join!` waves instead of ~8 sequential queries per row —
 /// on a high-RTT database link the per-row lookups dominate request
@@ -202,6 +230,14 @@ struct StatusBatch {
     pinned: HashSet<(i64, i64)>,
     /// status id → `(favourited, bookmarked, reblogged)` for the viewer.
     flags: HashMap<i64, (bool, bool, bool)>,
+    /// Group reference per status (`yonder.group`). This includes
+    /// author-claimed `audience` rows; vote eligibility below is
+    /// restricted separately to verified rows.
+    groups: HashMap<i64, GroupRef>,
+    /// Thread root/subscription state per status (`yonder.thread`).
+    threads: HashMap<i64, crate::groups::threads::EntityThreadState>,
+    /// Threadiverse vote block per eligible status (`yonder.votes`).
+    votes: HashMap<i64, Value>,
     /// status ids inside a conversation the viewer muted.
     muted: HashSet<i64>,
     /// Event side-table bundles by status id (`object_type = 'Event'`).
@@ -376,7 +412,6 @@ impl StatusBatch {
                 (s.id, s)
             })
             .collect();
-
         // A boost's inner status may itself carry a quote — its target
         // renders inside the reblog card (the one place a second-hop
         // original is reachable), so those rows and their per-status
@@ -552,6 +587,164 @@ impl StatusBatch {
             boosted.extend(g_boosted);
             all_ids.extend(grand_ids);
         }
+        all_ids.sort_unstable();
+        all_ids.dedup();
+
+        let downvoted: HashSet<i64> = match viewer {
+            Some(v) => sqlx::query_scalar::<_, i64>(
+                "SELECT status_id FROM downvotes WHERE account_id=$1 AND status_id=ANY($2)",
+            )
+            .bind(v)
+            .bind(&all_ids)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+            None => HashSet::new(),
+        };
+        // One deterministic group association per status. The raw actor
+        // document supplies Lemmy's policy extension when the cache has
+        // not been populated yet; rendering never writes that cache.
+        let group_rows = sqlx::query(
+            "SELECT sg.status_id, sg.group_id, sg.source, sg.audience_scope, a.username, a.domain, a.actor_id, a.url, \
+                     a.display_name, a.actor_data, \
+                     g.downvote_policy AS local_policy, \
+                     rgs.downvote_policy AS cached_policy \
+              FROM status_groups sg \
+              JOIN accounts a ON a.id=sg.group_id \
+              LEFT JOIN groups g ON g.account_id=a.id \
+              LEFT JOIN remote_group_settings rgs ON rgs.account_id=a.id \
+              WHERE sg.status_id=ANY($1) \
+                AND a.actor_type='Group' AND a.deleted_at IS NULL AND a.suspended_at IS NULL \
+              ORDER BY sg.status_id, sg.group_id",
+        )
+        .bind(&all_ids)
+        .fetch_all(db)
+        .await?;
+        let mut group_ids: Vec<i64> = group_rows
+            .iter()
+            .map(|r| r.get::<i64, _>("group_id"))
+            .collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let subscribed_groups: HashSet<i64> = match (viewer, group_ids.is_empty()) {
+            (Some(v), false) => sqlx::query_scalar::<_, i64>(
+                "SELECT target_account_id FROM follows \
+                 WHERE account_id=$1 AND target_account_id=ANY($2)",
+            )
+            .bind(v)
+            .bind(&group_ids)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+            _ => HashSet::new(),
+        };
+        let favourited: HashSet<i64> = faved.iter().copied().collect();
+        let mut groups = HashMap::new();
+        let mut votes = HashMap::new();
+        let mut seen_vote_statuses = HashSet::new();
+        let status_lookup = |id: i64| -> Option<&StatusRow> {
+            rows.iter()
+                .find(|s| s.id == id)
+                .or_else(|| originals.get(&id))
+        };
+        for row in &group_rows {
+            let status_id: i64 = row.get("status_id");
+            let username: String = row.get("username");
+            let domain: Option<String> = row.get("domain");
+            let actor_id: String = row.get("actor_id");
+            let is_local = domain.is_none();
+            groups.insert(
+                status_id,
+                GroupRef {
+                    id: row.get("group_id"),
+                    acct: domain
+                        .as_ref()
+                        .map(|domain| format!("{username}@{domain}"))
+                        .unwrap_or_else(|| username.clone()),
+                    display_name: row
+                        .get::<Option<String>, _>("display_name")
+                        .unwrap_or_else(|| username.clone()),
+                    url: row.get::<Option<String>, _>("url").unwrap_or(actor_id),
+                    is_local,
+                    audience_scope: row.get("audience_scope"),
+                },
+            );
+            if !matches!(
+                row.get::<String, _>("source").as_str(),
+                "local" | "announce"
+            ) {
+                continue;
+            }
+            if !seen_vote_statuses.insert(status_id) {
+                continue;
+            }
+            let Some(status) = status_lookup(status_id) else {
+                continue;
+            };
+            let group_id: i64 = row.get("group_id");
+            let local = is_local;
+            let comment = status.in_reply_to_id.is_some();
+            let policy = if local {
+                row.get::<Option<String>, _>("local_policy")
+                    .as_deref()
+                    .and_then(crate::interactions::vote::normalize_policy)
+                    .unwrap_or("all")
+                    .to_string()
+            } else {
+                crate::interactions::vote::remote_downvote_policy(
+                    &row.get::<Value, _>("actor_data"),
+                    comment,
+                    row.get::<Option<String>, _>("cached_policy").as_deref(),
+                )
+            };
+            if !crate::interactions::vote::downvote_allowed(
+                &policy,
+                local,
+                subscribed_groups.contains(&group_id),
+            ) {
+                continue;
+            }
+            let remote_up = status
+                .remote_counts_fetched_at
+                .and(status.remote_likes_count)
+                .unwrap_or(0);
+            let remote_down = status
+                .remote_counts_fetched_at
+                .and(status.remote_downvotes_count)
+                .unwrap_or(0);
+            let up = i64::from(status.favourites_count.max(remote_up));
+            let down = i64::from(status.downvotes_count.max(remote_down));
+            let my_vote = if downvoted.contains(&status_id) {
+                -1
+            } else if favourited.contains(&status_id) {
+                1
+            } else {
+                0
+            };
+            votes.insert(
+                status_id,
+                json!({
+                    "up": up,
+                    "down": down,
+                    "score": up - down,
+                    "my_vote": my_vote,
+                }),
+            );
+        }
+
+        // Thread roots are resolved once for the whole render set. The
+        // helper then uses the same walk's ancestor keys for the single
+        // subscription lookup, so orphan subscription keys keep working
+        // without a per-status chain query.
+        let threads = crate::groups::threads::entity_states_for(
+            db,
+            viewer,
+            &all_ids,
+            ctx.config.remote_context.path_max,
+        )
+        .await?;
 
         // ── Wave 2: inputs that depend on the originals ──
         let mut author_ids: Vec<i64> = rows
@@ -650,77 +843,11 @@ impl StatusBatch {
                 _ => Ok(Vec::new()),
             }
         };
-        // `posts::can_see` on the originals, batched: the cheap cases
-        // (own, public/unlisted, anonymous) resolve in memory; all
-        // gated rows share one `status_mentions` lookup (a mention
-        // grants audience even on follower-gated posts), and
-        // follower-gated authors one `follows` lookup.
-        let mut gated_ids = Vec::new();
-        let mut follow_targets = Vec::new();
-        if viewer.is_some() {
-            for o in originals.values() {
-                if Some(o.account_id) == viewer
-                    || matches!(o.visibility.as_str(), "public" | "unlisted")
-                {
-                    continue;
-                }
-                gated_ids.push(o.id);
-                if o.visibility != "direct" {
-                    follow_targets.push(o.account_id);
-                }
-            }
-        }
-        let mention_f = async {
-            match (viewer, gated_ids.is_empty()) {
-                (Some(v), false) => sqlx::query_scalar::<_, i64>(
-                    "SELECT status_id FROM status_mentions \
-                     WHERE status_id = ANY($1) AND account_id = $2",
-                )
-                .bind(&gated_ids)
-                .bind(v)
-                .fetch_all(db)
-                .await
-                .map_err(to_err),
-                _ => Ok(Vec::new()),
-            }
-        };
-        let follows_f = async {
-            match (viewer, follow_targets.is_empty()) {
-                (Some(v), false) => sqlx::query_scalar::<_, i64>(
-                    "SELECT target_account_id FROM follows \
-                     WHERE account_id = $1 AND target_account_id = ANY($2)",
-                )
-                .bind(v)
-                .bind(&follow_targets)
-                .fetch_all(db)
-                .await
-                .map_err(to_err),
-                _ => Ok(Vec::new()),
-            }
-        };
-        // Reblog/quote originals authored by an account the viewer
-        // blocks (either direction) or domain-blocks never render —
-        // the batched [`can_see`] block check.
-        let hidden_f = async {
-            match viewer {
-                Some(v) => crate::social::visibility::hidden_authors(db, v, &author_ids).await,
-                None => Ok(std::collections::HashSet::new()),
-            }
-        };
-        // `local` originals render for any viewer account local to
-        // this instance — the batched [`can_see`] locality check.
-        let viewer_local_f = async {
-            match viewer {
-                Some(v) => sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND domain IS NULL)",
-                )
-                .bind(v)
-                .fetch_one(db)
-                .await
-                .map_err(to_err),
-                None => Ok(false),
-            }
-        };
+        // Embedded originals use the shared batched access predicate —
+        // hand-rolled author-follow checks here would reintroduce the
+        // group-audience widening the shared gate exists to prevent.
+        let original_rows: Vec<StatusRow> = originals.values().cloned().collect();
+        let original_visibility_f = super::visible_ids(db, &original_rows, viewer);
         // Conversation mutes: one recursive root-resolution over every
         // rendered id, intersected with the viewer's muted roots.
         let mutes_f = interactions::mutes::muted_status_ids(db, viewer, &all_ids);
@@ -732,10 +859,7 @@ impl StatusBatch {
             voter_rows,
             own_rows,
             events,
-            mention_seen_ids,
-            followed,
-            hidden_accounts,
-            viewer_local,
+            visible,
             muted,
         ) = tokio::try_join!(
             accounts_f,
@@ -745,10 +869,7 @@ impl StatusBatch {
             voters_f,
             own_f,
             events_f,
-            mention_f,
-            follows_f,
-            hidden_f,
-            viewer_local_f,
+            original_visibility_f,
             mutes_f
         )?;
 
@@ -856,28 +977,6 @@ impl StatusBatch {
                     })).collect::<Vec<_>>(),
                 }),
             );
-        }
-
-        let mention_seen: HashSet<i64> = mention_seen_ids.into_iter().collect();
-        let followed: HashSet<i64> = followed.into_iter().collect();
-        let mut visible = HashSet::new();
-        for o in originals.values() {
-            let ok = if Some(o.account_id) == viewer
-                || matches!(o.visibility.as_str(), "public" | "unlisted")
-            {
-                true
-            } else if viewer.is_none() {
-                false
-            } else if o.visibility == "local" {
-                viewer_local
-            } else if o.visibility == "direct" {
-                mention_seen.contains(&o.id)
-            } else {
-                followed.contains(&o.account_id) || mention_seen.contains(&o.id)
-            };
-            if ok && !hidden_accounts.contains(&o.account_id) {
-                visible.insert(o.id);
-            }
         }
 
         let mut flags: HashMap<i64, (bool, bool, bool)> = HashMap::new();
@@ -1133,6 +1232,9 @@ impl StatusBatch {
             reactions,
             pinned,
             flags,
+            groups,
+            threads,
+            votes,
             muted,
             events,
         })
@@ -1268,6 +1370,7 @@ impl StatusBatch {
         let quote_block = self.quote_block(ctx, status, viewer, depth)?;
         let emoji_reactions = self.reactions.get(&status.id).cloned().unwrap_or_default();
         let reblog_inner = !in_reblog && depth == 0;
+        let mut reblog_target_missing = false;
         let (reblog, content, spoiler, media_json, poll_json) =
             match (status.reblog_of_id, reblog_inner) {
                 (Some(orig), true) => {
@@ -1277,6 +1380,7 @@ impl StatusBatch {
                         }
                         _ => Value::Null,
                     };
+                    reblog_target_missing = nested.is_null();
                     // Mastodon renders "" for the boost wrapper's own text.
                     (
                         nested,
@@ -1373,7 +1477,29 @@ impl StatusBatch {
                 "source_quotes_count": status.remote_quotes_count.unwrap_or(0),
             })
         });
-        Ok(json!({
+        let group_block = self
+            .groups
+            .get(&status.id)
+            .map(GroupRef::entity)
+            .unwrap_or(Value::Null);
+        let threadlike = status.in_reply_to_id.is_some()
+            || status.replies_count > 0
+            || self.groups.contains_key(&status.id);
+        let thread_block = if threadlike {
+            self.threads
+                .get(&status.id)
+                .map(|state| {
+                    json!({
+                        "root_id": state.root_status_id.to_string(),
+                        "following": state.following,
+                        "notifying": state.notifying,
+                    })
+                })
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let mut entity = json!({
             "id": status.id.to_string(),
             "uri": crate::urls::safe_opt_url_json(status.uri.as_deref()),
             "url": crate::urls::safe_opt_url_json(status.url.as_deref()),
@@ -1453,7 +1579,23 @@ impl StatusBatch {
                 // owner-scoped history endpoint.
                 "imported": imported_block,
             },
-        }))
+        });
+        // These two keys stay outside the large literal: adding them
+        // inline pushes serde_json's macro recursion over the default
+        // expansion limit. They are always present, `null` when the
+        // status is not group/thread content.
+        entity["yonder"]["group"] = group_block;
+        entity["yonder"]["thread"] = thread_block;
+        if let Some(votes) = self.votes.get(&status.id) {
+            entity["yonder"]["votes"] = votes.clone();
+        }
+        // Distinguish a boost whose original is missing/invisible from an
+        // ordinary empty-looking status; clients need an explicit marker
+        // because Mastodon's wrapper shape erases `reblog_of_id`.
+        if reblog_target_missing {
+            entity["yonder"]["reblog_target_missing"] = json!(true);
+        }
+        Ok(entity)
     }
 }
 

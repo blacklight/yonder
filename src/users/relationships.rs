@@ -13,14 +13,21 @@
 //! `follow_requests` row recording the `Follow` we sent (pubby's inbox
 //! settles it on `Accept`/`Reject` via `on_follow_response`) plus a
 //! `Follow` activity published through [`delivery::publish`], which
-//! durably delivers to the target's inbox through the ledger.
+//! durably delivers to the target's inbox through the ledger. While the
+//! row remains unanswered, a bounded self-chaining job retransmits fresh
+//! `Follow` copies — newly discovered instances can otherwise drop the
+//! first `Accept` they queued for us (notably Lemmy's first-contact
+//! federation cursor). Unfollowing cancels still-queued `Follow` ledger
+//! copies before the `Undo` is published.
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
 use crate::{
     activitypub::{self, actors::sync_call, delivery, ApContext},
     config::Config,
+    jobs::{Dispatcher, JobKind},
     Error, Result,
 };
 
@@ -84,6 +91,150 @@ pub struct FollowOpts {
     pub show_reblogs: Option<bool>,
     /// Notify on every new post.
     pub notify: Option<bool>,
+}
+
+/// Total number of wire `Follow` sends for one outbound remote follow:
+/// the initial activity plus bounded retransmissions. Five sends at the
+/// retry interval below cover the first-contact window of remote
+/// implementations that drop activities queued before they learn this
+/// instance, without retrying manual-approval servers forever.
+pub const OUTBOUND_FOLLOW_MAX_SENDS: i64 = 5;
+
+/// Delay between outbound remote-follow retransmissions.
+pub(crate) const OUTBOUND_FOLLOW_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Build the wire `Follow` for an outbound remote follow. Retries use a
+/// fresh activity id: the delivery ledger dedupes by `(activity, inbox)`,
+/// so republishing the original id could never produce a second POST.
+pub(crate) fn remote_follow_activity(
+    follower_actor_id: &str,
+    target_actor_id: &str,
+    activity_id: &str,
+) -> Value {
+    json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": activity_id,
+        "type": "Follow",
+        "actor": follower_actor_id,
+        "object": target_actor_id,
+        "to": [target_actor_id],
+    })
+}
+
+fn new_follow_activity_id(follower_actor_id: &str) -> String {
+    format!("{}#follows/{}", follower_actor_id, uuid::Uuid::new_v4())
+}
+
+/// Deterministic retry id for one chain link. Besides making worker
+/// retries convergent, this makes duplicate chain enqueues harmless:
+/// even if two jobs race to publish the link, the delivery ledger's
+/// `(activity, inbox)` uniqueness admits only one wire POST per inbox.
+fn retry_follow_activity_id(
+    follower_actor_id: &str,
+    expected_activity_id: &str,
+    send_number: i64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(follower_actor_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(expected_activity_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(send_number.to_be_bytes());
+    format!(
+        "{}#follows/retry-{}-{}",
+        follower_actor_id,
+        send_number,
+        &hex::encode(hasher.finalize())[..32]
+    )
+}
+
+/// The wire-send ordinal represented by a stored follow activity id.
+/// Original follows are send 1; retry ids carry their ordinal in the
+/// fragment (`retry-{send}-{digest}`). Unknown/legacy shapes are treated
+/// as send 1 so recovery prefers one extra bounded chain over silence.
+fn outbound_follow_send_number(activity_id: &str) -> i64 {
+    let Some((_, retry)) = activity_id.rsplit_once("#follows/retry-") else {
+        return 1;
+    };
+    retry
+        .split('-')
+        .next()
+        .and_then(|n| n.parse::<i64>().ok())
+        .unwrap_or(1)
+}
+
+/// Schedule retry chains for pending remote follows that predate this
+/// mechanism (or whose delayed chain was lost with Redis). Runs once at
+/// worker startup; payload dedupe makes rows with a live chain no-op,
+/// and rows already at the final send are skipped.
+pub async fn schedule_pending_outbound_follow_retries(
+    pool: &PgPool,
+    dispatcher: &Dispatcher,
+) -> Result<usize> {
+    let rows: Vec<(i64, i64, String, String)> = sqlx::query_as(
+        "SELECT fr.account_id, fr.target_account_id, fr.activity->>'id', f.actor_id \
+         FROM follow_requests fr \
+         JOIN accounts f ON f.id = fr.account_id \
+         JOIN accounts t ON t.id = fr.target_account_id \
+         WHERE f.domain IS NULL AND f.suspended_at IS NULL AND f.deleted_at IS NULL \
+           AND t.domain IS NOT NULL AND t.suspended_at IS NULL AND t.deleted_at IS NULL \
+           AND fr.activity->>'id' IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut scheduled = 0;
+    for (follower_id, target_id, activity_id, follower_actor_id) in rows {
+        let send_number = outbound_follow_send_number(&activity_id);
+        if send_number >= OUTBOUND_FOLLOW_MAX_SENDS {
+            continue;
+        }
+        enqueue_outbound_follow_retry(
+            dispatcher,
+            follower_id,
+            target_id,
+            &follower_actor_id,
+            &activity_id,
+            send_number + 1,
+        )
+        .await?;
+        scheduled += 1;
+    }
+    Ok(scheduled)
+}
+
+/// Schedule one retransmission. `send_number` is the wire-send ordinal
+/// of the fresh `Follow` this job will publish — the original follow is
+/// send 1, so the first delayed retry is send 2.
+///
+/// The payload carries both the currently stored activity id and the
+/// deterministic retry id. Keeping the retry id stable across worker
+/// retries and duplicate chain enqueues makes partial publication
+/// convergent: the delivery ledger suppresses already-created rows while
+/// filling any missing ones.
+pub(crate) async fn enqueue_outbound_follow_retry(
+    dispatcher: &Dispatcher,
+    follower_id: i64,
+    target_id: i64,
+    follower_actor_id: &str,
+    expected_activity_id: &str,
+    send_number: i64,
+) -> Result<String> {
+    let retry_activity_id =
+        retry_follow_activity_id(follower_actor_id, expected_activity_id, send_number);
+    dispatcher
+        .enqueue_delayed(
+            JobKind::OutboundFollowRetry,
+            json!({
+                "account_id": follower_id,
+                "target_account_id": target_id,
+                "expected_activity_id": expected_activity_id,
+                "retry_activity_id": retry_activity_id,
+                "send_number": send_number,
+            }),
+            OUTBOUND_FOLLOW_RETRY_DELAY,
+        )
+        .await
 }
 
 /// Follow `target_id` on behalf of the local account `follower_id`.
@@ -190,14 +341,11 @@ pub async fn follow(
     let mut activity = Value::Null;
     if !local_target {
         ctx.require_ap()?;
-        activity = json!({
-            "@context": "https://www.w3.org/ns/activitystreams",
-            "id": format!("{}#follows/{}", follower.actor_id, uuid::Uuid::new_v4()),
-            "type": "Follow",
-            "actor": follower.actor_id,
-            "object": target.actor_id,
-            "to": [target.actor_id],
-        });
+        activity = remote_follow_activity(
+            &follower.actor_id,
+            &target.actor_id,
+            &new_follow_activity_id(&follower.actor_id),
+        );
     }
     // Insert first: the row is what `Accept`/`Reject` settles against.
     // A row without a wire Follow is retryable (the caller can unfollow
@@ -215,6 +363,24 @@ pub async fn follow(
     .await?;
     if !local_target {
         let ap = ctx.require_ap()?;
+        // Schedule the first retransmission before publishing. If the
+        // process dies between the row insert and the publish, the job
+        // can still complete the handshake; if the publish fails and the
+        // row is rolled back below, the delayed job is a harmless no-op.
+        if let Some(original_id) = activity.get("id").and_then(|v| v.as_str()) {
+            if let Err(e) = enqueue_outbound_follow_retry(
+                &ap.core.dispatcher,
+                follower_id,
+                target_id,
+                &follower.actor_id,
+                original_id,
+                2,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "outbound follow retry scheduling failed");
+            }
+        }
         if let Err(e) = delivery::publish(ap, &follower.username, &activity).await {
             // Roll the pending request back so the failed follow is
             // cleanly absent rather than pending forever.
@@ -277,6 +443,15 @@ pub async fn unfollow(ctx: Ctx<'_>, follower_id: i64, target_id: i64) -> Result<
             let follower = account_row(ctx.db, follower_id).await?;
             let target = account_row(ctx.db, target_id).await?;
             if let (Some(follower), Some(target)) = (follower, target) {
+                if let Err(e) = delivery::cancel_pending_follow_deliveries(
+                    ctx.db,
+                    &follower.actor_id,
+                    &target.actor_id,
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, "pending Follow delivery cancellation failed");
+                }
                 // The inner Follow should carry the id of the Follow
                 // being undone. A still-pending request knows it
                 // exactly; an already-accepted follow falls back to the

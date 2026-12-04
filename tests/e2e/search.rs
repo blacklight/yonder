@@ -6,6 +6,7 @@
 
 #![allow(clippy::result_large_err)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -162,6 +163,7 @@ fn activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activity, Value
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({
         "@context": PUBLIC,
@@ -1584,4 +1586,833 @@ async fn remote_fetch_follows_redirect_to_ap_domain() {
         .await;
         assert_eq!(body["statuses"].as_array().unwrap().len(), 1, "{u}: {body}");
     }
+}
+
+/// Threadiverse permalink mock — Lemmy-shaped routes:
+/// `/post/123/456` is the HTML-only comment permalink (404 for AP
+/// fetches, like Lemmy), `/comment/456` serves the comment object,
+/// `/post/789` serves a top-level post object directly,
+/// `/page/1` answers every GET with HTML declaring a
+/// `<link rel="alternate">` AP object, `/page/cross` declares one on
+/// another origin, `/objects/page-1` is a trusted `Page` with a group
+/// `audience`, and `/c/testgroup` serves the Group actor document.
+async fn lemmy_mock() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let comment_base = base.clone();
+    let post_base = base.clone();
+    let object_base = base.clone();
+    let group_base = base.clone();
+    let page_object_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/post/789",
+            axum::routing::get(move || {
+                let b = post_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/post/789"),
+                        "type": "Page",
+                        "attributedTo": format!("{b}/users/eve"),
+                        "name": "Thread permalink",
+                        "content": "<p>postpermalink fetch marker</p>",
+                        "to": [PUBLIC],
+                        "published": "2025-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/comment/456",
+            axum::routing::get(move || {
+                let b = comment_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/comment/456"),
+                        "type": "Note",
+                        "attributedTo": format!("{b}/users/eve"),
+                        "inReplyTo": format!("{b}/post/123"),
+                        "content": "<p>nestedreply fetch marker</p>",
+                        "to": [PUBLIC],
+                        "published": "2025-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/page/1",
+            axum::routing::get(|| async {
+                axum::response::Html(
+                    r#"<!doctype html><html><head>
+                     <link rel="alternate" type="application/activity+json" href="/objects/m1"/>
+                     <title>permalink page</title></head><body>community page</body></html>"#
+                        .to_string(),
+                )
+            }),
+        )
+        .route(
+            "/page/cross",
+            axum::routing::get(|| async {
+                axum::response::Html(
+                    "<!doctype html><html><head>\
+                     <link rel=\"alternate\" type=\"application/activity+json\" \
+                     href=\"https://other.example/objects/evil\"/>\
+                     <title>cross-origin page</title></head><body>cross</body></html>"
+                        .to_string(),
+                )
+            }),
+        )
+        .route(
+            "/objects/m1",
+            axum::routing::get(move || {
+                let b = object_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/objects/m1"),
+                        "type": "Note",
+                        "attributedTo": format!("{b}/users/eve"),
+                        "content": "<p>htmlalternate fetch marker</p>",
+                        "to": [PUBLIC],
+                        "published": "2025-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/objects/page-1",
+            axum::routing::get(move || {
+                let b = page_object_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/objects/page-1"),
+                        "type": "Page",
+                        "attributedTo": format!("{b}/users/eve"),
+                        "name": "Group audience page",
+                        "content": "<p>audiencepage fetch marker</p>",
+                        "audience": format!("{b}/c/testgroup"),
+                        "to": [PUBLIC],
+                        "published": "2025-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/c/testgroup",
+            axum::routing::get(move || {
+                let b = group_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/c/testgroup"),
+                        "type": "Group",
+                        "preferredUsername": "testgroup",
+                        "inbox": format!("{b}/c/testgroup/inbox"),
+                        "followers": format!("{b}/c/testgroup/followers"),
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+fn encoded(url: &str) -> String {
+    url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_comment_permalink_resolves_via_rewrite() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let base = lemmy_mock().await;
+
+    // `/post/123/456` serves no AP document (the mock has no such
+    // route at all, like Lemmy's 404): resolution must go through the
+    // `/comment/456` rewrite.
+    let url = format!("{base}/post/123/456");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    let statuses = body["statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 1, "{body}");
+    assert_eq!(statuses[0]["uri"], format!("{base}/comment/456"));
+    assert!(
+        statuses[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("nestedreply fetch marker"),
+        "{statuses:?}"
+    );
+
+    // The AP spelling now resolves from the cached row without
+    // `resolve` — the row keys on the object's own `uri`, not the
+    // HTML permalink (same rule as any non-canonical remote URL).
+    let rewritten = format!("{base}/comment/456");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}", encoded(&rewritten)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_exhausted_url_lookup_is_not_negatively_cached() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    // First lookup: the rewritten `/comment/456` candidate hangs long
+    // enough to consume the shared interactive budget. The original
+    // `/post/123/456` candidate would resolve, but must not get a real
+    // attempt in that first lookup. Because the chain was cut short,
+    // the miss must not enter the negative cache.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let comment_attempts = Arc::new(AtomicUsize::new(0));
+    let comment_attempts_handler = comment_attempts.clone();
+    let object_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/comment/456",
+            axum::routing::get(move || {
+                let attempts = comment_attempts_handler.clone();
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        )
+        .route(
+            "/post/123/456",
+            axum::routing::get(move || {
+                let b = object_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "@context": PUBLIC,
+                        "id": format!("{b}/post/123/456"),
+                        "type": "Note",
+                        "attributedTo": format!("{b}/users/eve"),
+                        "inReplyTo": format!("{b}/post/123"),
+                        "content": "<p>budgetretry fetch marker</p>",
+                        "to": [PUBLIC],
+                        "published": "2025-01-01T00:00:00Z",
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let url = format!("{base}/post/123/456");
+    let path = format!("/api/v2/search?q={}&resolve=true", encoded(&url));
+    let (_, body) = request(&env.app, "GET", &path, Some(&alice), None).await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(comment_attempts.load(Ordering::SeqCst), 1);
+    let cached = env
+        .state
+        .cache
+        .get(&format!("search:neglookup:url:{url}"))
+        .await
+        .unwrap();
+    assert!(
+        cached.is_none(),
+        "deadline-truncated lookup must not be negatively cached"
+    );
+
+    // Immediate retry: a negative-cached miss would answer empty without
+    // touching the remote. Instead the rewrite fails fast, the original
+    // permalink is finally tried, and its object materializes.
+    let (_, body) = request(&env.app, "GET", &path, Some(&alice), None).await;
+    let statuses = body["statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 1, "{body}");
+    assert_eq!(statuses[0]["uri"], url);
+    assert!(
+        statuses[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("budgetretry fetch marker"),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn html_alternate_fallback_resolves_object() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let base = lemmy_mock().await;
+
+    // `/page/1` answers even signed AP fetches with HTML — not a JSON
+    // document — so resolution only succeeds through the relative
+    // `<link rel="alternate">` fallback pointing at `/objects/m1`.
+    let url = format!("{base}/page/1");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    let statuses = body["statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 1, "{body}");
+    assert_eq!(statuses[0]["uri"], format!("{base}/objects/m1"));
+    assert!(
+        statuses[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("htmlalternate fetch marker"),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn html_alternate_cross_origin_is_rejected() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let base = lemmy_mock().await;
+
+    // The page declares an alternate on a *different* origin — an HTML
+    // page must not redirect resolution across hosts.
+    let url = format!("{base}/page/cross");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE uri LIKE '%other.example%')",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!exists, "cross-origin alternate must never materialize");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetched_page_with_audience_writes_status_groups() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let base = lemmy_mock().await;
+
+    let url = format!("{base}/objects/page-1");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    let statuses = body["statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 1, "{body}");
+    let status_id: i64 = statuses[0]["id"].as_str().unwrap().parse().unwrap();
+
+    // The fetched Page's `audience` group was confirmed by a bounded
+    // synchronous fetch of the actor document and recorded as the
+    // weakest (author-claimed) association.
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT sg.source, a.actor_id FROM status_groups sg \
+         JOIN accounts a ON a.id = sg.group_id WHERE sg.status_id = $1",
+    )
+    .bind(status_id)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let Some((source, group_actor)) = row else {
+        panic!("fetched Page with audience must write status_groups");
+    };
+    assert_eq!(source, "audience");
+    assert_eq!(group_actor, format!("{base}/c/testgroup"));
+    // The group actor materialized as a Group account.
+    let actor_type: String =
+        sqlx::query_scalar("SELECT actor_type FROM accounts WHERE actor_id = $1")
+            .bind(format!("{base}/c/testgroup"))
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(actor_type, "Group");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_fqn_exact_match_finds_group() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    // A known remote group — the exact-match path answers from the DB
+    // without WebFinger (which is unchanged from `@` resolution).
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.ml', 'selfhost', $1, $1, 'https://lemmy.ml/c/selfhost/inbox', 'Group')",
+    )
+    .bind("https://lemmy.ml/c/selfhost")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    for q in ["%21selfhost%40lemmy.ml", "!selfhost%40lemmy.ml"] {
+        let (_, body) = request(
+            &env.app,
+            "GET",
+            &format!("/api/v2/search?q={q}&type=accounts"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        let accounts = body["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 1, "{q}: {body}");
+        assert_eq!(accounts[0]["username"], "selfhost");
+        assert_eq!(accounts[0]["acct"], "selfhost@lemmy.ml");
+        assert_eq!(accounts[0]["yonder"]["group"]["is_local"], false);
+        assert!(
+            accounts[0]["yonder"]["group"]
+                .as_object()
+                .unwrap()
+                .get("note")
+                .is_none(),
+            "remote groups must not expose the local-edit raw bio field: {body}"
+        );
+    }
+}
+
+/// Review-09 W-A: community intent must never surface a same-named
+/// user. A `!` exact-match query against a cached *person* returns
+/// nothing — both the index exact match and the resolution path fail
+/// closed — while the plain `@` form still resolves the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_fqn_exact_match_never_returns_a_user() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.ml', 'shared', $1, $1, 'https://lemmy.ml/u/shared/inbox', 'Person')",
+    )
+    .bind("https://lemmy.ml/u/shared")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21shared%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert!(
+        body["accounts"].as_array().unwrap().is_empty(),
+        "a `!` query must not bind the same-named user: {body}"
+    );
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40shared%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(
+        accounts.len(),
+        1,
+        "@ control must still find the user: {body}"
+    );
+    assert_eq!(accounts[0]["acct"], "shared@lemmy.ml");
+}
+
+/// Composer autocomplete issues partial `!name` queries. The sigil is
+/// an operator, not part of the username: strip it for matching and
+/// keep community intent group-only even before the query becomes an
+/// exact FQN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bang_partial_account_search_matches_groups_without_the_sigil() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type)          VALUES ('lemmy.ml', 'rustaceans', $1, $1, 'https://lemmy.ml/c/rustaceans/inbox', 'Group')",
+    )
+    .bind("https://lemmy.ml/c/rustaceans")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type)          VALUES ('example.com', 'rustafarian', $1, $1, 'https://example.com/users/rustafarian/inbox', 'Person')",
+    )
+    .bind("https://example.com/users/rustafarian")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21ru&type=accounts&limit=5",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["username"], "rustaceans");
+    assert_eq!(accounts[0]["group"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_groups_returns_only_groups() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    // Same substring in a group and a person name — the filter must
+    // keep the group only.
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.ml', 'rustaceans', $1, $1, 'https://lemmy.ml/c/rustaceans/inbox', 'Group')",
+    )
+    .bind("https://lemmy.ml/c/rustaceans")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('example.com', 'rustafarian', $1, $1, 'https://example.com/users/rustafarian/inbox', 'Person')",
+    )
+    .bind("https://example.com/users/rustafarian")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    // Control: unfiltered text search returns both.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=rust&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 2, "{body}");
+
+    // `type=groups` — the Yonder extension — keeps only the group.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=rust&type=groups",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["username"], "rustaceans");
+
+    // `group=true` is the boolean-param spelling of the same filter.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=rust&type=accounts&group=true",
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["username"], "rustaceans");
+
+    // The exact-FQN lookup composes with the filter: a non-group at
+    // the same handle is not returned by a groups-only search.
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type) \
+         VALUES ('lemmy.ml', 'selfhost', $1, $1, 'x', 'Person')",
+    )
+    .bind("https://lemmy.ml/u/selfhost")
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21selfhost%40lemmy.ml&type=groups",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+    // …while the plain `@` exact match still finds the person. A `!`
+    // query with `type=accounts` returns nothing: the community sigil
+    // is explicit intent and never surfaces a same-named user
+    // (review-09 W-A).
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21selfhost%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40selfhost%40lemmy.ml&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_groups_filters_resolved_accounts() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    // A dotted own-domain lets the FQN grammar exercise the local
+    // resolution branch (`localhost` is deliberately not a plausible
+    // remote-looking domain).
+    config.instance.domain = "example.com".to_string();
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    // Own-domain FQN resolution returns the local Person, but the
+    // post-resolution visibility check must still apply the group
+    // filter. The unfiltered control proves the resolution path itself
+    // works.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%21alice%40example.com&type=groups&resolve=true",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40alice%40example.com&type=accounts&resolve=true",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 1, "{body}");
+
+    // A remote actor URL materializing as a Person is filtered too;
+    // a Group actor URL remains visible. The negative case runs first
+    // so the filter is exercised on freshly resolved output rather
+    // than only on the database query.
+    let base = mock_remote().await;
+    let person = format!("{base}/users/mallory");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!(
+            "/api/v2/search?q={}&type=groups&resolve=true",
+            encoded(&person)
+        ),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!(
+            "/api/v2/search?q={}&type=accounts&resolve=true",
+            encoded(&person)
+        ),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["accounts"][0]["username"], "mallory", "{body}");
+
+    let base = lemmy_mock().await;
+    let group = format!("{base}/c/testgroup");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!(
+            "/api/v2/search?q={}&type=groups&resolve=true",
+            encoded(&group)
+        ),
+        Some(&alice),
+        None,
+    )
+    .await;
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{body}");
+    assert_eq!(accounts[0]["username"], "testgroup", "{body}");
+    assert_eq!(accounts[0]["group"], true, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lemmy_post_permalink_resolves_without_rewrite() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let base = lemmy_mock().await;
+
+    // `/post/{id}` is already the object's AP spelling: it passes
+    // through the rewrite table unchanged and materializes directly.
+    let url = format!("{base}/post/789");
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    let statuses = body["statuses"].as_array().unwrap();
+    assert_eq!(statuses.len(), 1, "{body}");
+    assert_eq!(statuses[0]["uri"], url);
+    assert!(
+        statuses[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("postpermalink fetch marker"),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn html_alternate_transport_failure_is_a_miss() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    // A closed localhost port makes both the AP fetch and the HTML
+    // fallback fail fast at the transport layer. The fallback is
+    // best-effort: the search response is an empty 200, never a 500.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url = format!("http://localhost:{port}/page/transport-miss");
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(body["accounts"].as_array().unwrap().len(), 0, "{body}");
+}
+
+/// Review carry-over N-1: an open bulk circuit suppresses the whole
+/// remote URL lookup chain before any signed or unsigned fetch. The
+/// hit-counting server proves the search did not probe the domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn url_lookup_skips_fetch_when_domain_circuit_is_open() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_hits = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let server_hits = server_hits.clone();
+        async move {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NOT_FOUND
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = env.state.config();
+    for _ in 0..config.jobs.remote_circuit_failure_threshold {
+        yonder::jobs::remote_gate::record_failure(
+            &env.state.redis,
+            &config.jobs,
+            "localhost",
+            yonder::jobs::remote_gate::GateClass::Bulk,
+        )
+        .await;
+    }
+    assert!(
+        yonder::jobs::remote_gate::circuit_open(
+            &env.state.redis,
+            "localhost",
+            yonder::jobs::remote_gate::GateClass::Bulk,
+        )
+        .await,
+        "the test failed to trip the bulk circuit"
+    );
+
+    let url = format!("http://localhost:{port}/posts/circuit-open");
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={}&resolve=true", encoded(&url)),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "an open circuit still allowed a remote URL fetch"
+    );
 }

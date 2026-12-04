@@ -43,6 +43,11 @@ fn expand_filter(value: &str, out: &mut Vec<String>) {
         ("quotes", &["quote"]),
         ("mentions", &["mention"]),
         ("reports", &["admin.report"]),
+        ("followers", &["follow", "group_follow"]),
+        (
+            "follow_requests",
+            &["follow_request", "group_follow_request"],
+        ),
         ("reaction", &["emoji_reaction"]),
         ("reactions", &["emoji_reaction"]),
         ("pleroma:emoji_reaction", &["emoji_reaction"]),
@@ -104,7 +109,7 @@ async fn publish_count(state: &AppState, user_id: i64, account_id: i64) {
 /// newest-first, `Link`-header paginated. `types[]` /
 /// `exclude_types[]` filter by notification type or Yonder alias
 /// (`all`, `likes`, `boosts`, `quotes`, `mentions`, `reports`,
-/// `reaction`). Unrecognized names are accepted and match/exclude
+/// `followers`, `follow_requests`, `reaction`). Unrecognized names are accepted and match/exclude
 /// nothing — Mastodon's semantics — so clients enumerating newer
 /// types (`severed_relationships`, …) don't get 422'd.
 #[utoipa::path(

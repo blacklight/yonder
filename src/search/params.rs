@@ -40,6 +40,9 @@ pub struct SearchParams {
     pub following: bool,
     /// Restrict status results to one author (`account_id`).
     pub account_id: Option<i64>,
+    /// Restrict account results to Group actors — `group=true` or the
+    /// `type=groups` Yonder extension (Threadiverse communities).
+    pub groups_only: bool,
     /// Offset pagination (search doesn't use cursors).
     pub offset: i64,
     /// Page size, clamped 1..=40 like `paginate::parse`.
@@ -73,11 +76,26 @@ pub fn parse(params: &HashMap<String, String>) -> Result<SearchParams> {
     if q.chars().count() > 512 {
         return Err(Error::Validation("search query too long".to_string()));
     }
+    // A bare community sigil strips to an empty term and would otherwise
+    // degenerate into a bounded but meaningless all-groups search.
+    if q == "!" {
+        return Err(Error::Validation(
+            "community search requires a name after '!'".to_string(),
+        ));
+    }
+    // `groups` is a Yonder extension: groups are accounts, so the
+    // type folds into `accounts` with the group-only restriction.
+    // Mastodon clients keep using `type=accounts`.
+    let mut groups_only = truthy(params, "group");
     let r#type = match params.get("type").map(String::as_str) {
         None => None,
         Some("accounts") => Some(SearchType::Accounts),
         Some("statuses") => Some(SearchType::Statuses),
         Some("hashtags") => Some(SearchType::Hashtags),
+        Some("groups") => {
+            groups_only = true;
+            Some(SearchType::Accounts)
+        }
         Some(other) => {
             return Err(Error::Validation(format!("invalid search type: {other}")));
         }
@@ -88,20 +106,23 @@ pub fn parse(params: &HashMap<String, String>) -> Result<SearchParams> {
         resolve: truthy(params, "resolve"),
         following: truthy(params, "following"),
         account_id: int(params, "account_id"),
+        groups_only,
         offset: int(params, "offset").unwrap_or(0).max(0),
         limit: int(params, "limit").unwrap_or(20).clamp(1, 40),
     })
 }
 
 /// Parse an `acct` handle — `user`, `user@domain`, `@user`,
-/// `@user@domain` — into `(username, domain)`. Shared by search
-/// classification and `GET /api/v1/accounts/lookup` (epic 25): the
-/// lookup surfaces the error as 422 while [`classify`] falls through
-/// to `Text` on failure.
+/// `@user@domain`, `!group@domain` — into `(username, domain)`. Shared
+/// by search classification and `GET /api/v1/accounts/lookup` (epic
+/// 25): the lookup rejects the search-only `!` sigil before calling
+/// this parser, surfaces parse errors as 422, while [`classify`] falls
+/// through to `Text` on failure.
 ///
-/// Grammar: one optional leading `@`; username `[A-Za-z0-9_.]` ≤ 100
-/// chars; domain passes [`plausible_domain`] and lowercases. Overall
-/// input capped at 255 chars.
+/// Grammar: one optional leading `@` or `!` (the Threadiverse
+/// community sigil — the resolution path is identical); username
+/// `[A-Za-z0-9_.]` ≤ 100 chars; domain passes [`plausible_domain`] and
+/// lowercases. Overall input capped at 255 chars.
 pub(crate) fn parse_acct(input: &str) -> Result<(String, Option<String>)> {
     let input = input.trim();
     if input.is_empty() || input.chars().count() > 255 {
@@ -113,7 +134,7 @@ pub(crate) fn parse_acct(input: &str) -> Result<(String, Option<String>)> {
             && u.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
     };
-    let body = input.strip_prefix('@').unwrap_or(input);
+    let body = input.strip_prefix(['@', '!']).unwrap_or(input);
     match body.rsplit_once('@') {
         Some((username, domain)) => {
             if !valid_username(username) || !plausible_domain(domain) {
@@ -137,8 +158,8 @@ pub fn classify(q: &str) -> QueryKind {
     if (q.starts_with("https://") || q.starts_with("http://")) && url::Url::parse(q).is_ok() {
         return QueryKind::Url(q.to_string());
     }
-    // FQN: `@user@domain` or bare `user@domain` — only when a domain is
-    // present; a bare `user` stays text.
+    // FQN: `@user@domain`, `!group@domain` or bare `user@domain` —
+    // only when a domain is present; a bare `user` stays text.
     if let Ok((username, Some(domain))) = parse_acct(q) {
         return QueryKind::Fqn { username, domain };
     }
@@ -184,6 +205,15 @@ mod tests {
             parse(&params(&[("q", "   ")])),
             Err(Error::Validation(_))
         ));
+    }
+
+    #[test]
+    fn bare_community_sigil_is_validation() {
+        assert!(matches!(
+            parse(&params(&[("q", "!")])),
+            Err(Error::Validation(_))
+        ));
+        assert!(parse(&params(&[("q", "!rust")])).is_ok());
     }
 
     #[test]
@@ -263,6 +293,39 @@ mod tests {
             parse_acct("@alice@remote.example").unwrap(),
             ("alice".into(), Some("remote.example".into()))
         );
+    }
+
+    #[test]
+    fn bang_acct_parses_like_at() {
+        assert_eq!(
+            parse_acct("!selfhost@lemmy.ml").unwrap(),
+            ("selfhost".into(), Some("lemmy.ml".into()))
+        );
+        assert_eq!(
+            classify("!selfhost@lemmy.ml"),
+            QueryKind::Fqn {
+                username: "selfhost".to_string(),
+                domain: "lemmy.ml".to_string()
+            }
+        );
+        // A bare `!name` without a domain is not an FQN.
+        assert!(matches!(classify("!selfhost"), QueryKind::Text(_)));
+        // Double sigils never parse.
+        assert!(parse_acct("@!name@example.com").is_err());
+        assert!(parse_acct("!@name@example.com").is_err());
+    }
+
+    #[test]
+    fn groups_type_sets_groups_only_accounts() {
+        let p = parse(&params(&[("q", "x"), ("type", "groups")])).unwrap();
+        assert!(p.groups_only);
+        assert_eq!(p.r#type, Some(SearchType::Accounts));
+        // `group=true` is the boolean-param spelling.
+        let p = parse(&params(&[("q", "x"), ("group", "true")])).unwrap();
+        assert!(p.groups_only);
+        assert_eq!(p.r#type, None);
+        let p = parse(&params(&[("q", "x")])).unwrap();
+        assert!(!p.groups_only);
     }
 
     #[test]

@@ -87,6 +87,45 @@ pub async fn muted(db: &PgPool, viewer: i64, target: i64) -> Result<bool> {
     .map_err(Into::into)
 }
 
+/// Whether `viewer` mutes `target` with notification hiding enabled.
+/// A timeline-only mute deliberately leaves notifications alone.
+pub async fn notification_muted(db: &PgPool, viewer: i64, target: i64) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mutes \
+         WHERE account_id = $1 AND target_account_id = $2 AND hide_notifications \
+           AND (expires_at IS NULL OR expires_at > now()))",
+    )
+    .bind(viewer)
+    .bind(target)
+    .fetch_one(db)
+    .await
+    .map_err(Into::into)
+}
+
+/// The subset of `viewers` muting `target` with notification hiding
+/// enabled — the batch form of [`notification_muted`] for fan-out
+/// loops. Expired mutes do not suppress anything.
+pub async fn notification_muted_viewers(
+    db: &PgPool,
+    viewers: &[i64],
+    target: i64,
+) -> Result<std::collections::HashSet<i64>> {
+    if viewers.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    sqlx::query_scalar(
+        "SELECT account_id FROM mutes \
+         WHERE account_id = ANY($1) AND target_account_id = $2 AND hide_notifications \
+           AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(viewers)
+    .bind(target)
+    .fetch_all(db)
+    .await
+    .map(|ids| ids.into_iter().collect())
+    .map_err(Into::into)
+}
+
 /// Whether `viewer` has a per-user domain block on `domain` (empty or
 /// NULL `domain` never matches — local accounts can't be
 /// domain-blocked).
@@ -147,6 +186,34 @@ pub async fn author_hidden(db: &PgPool, viewer: i64, author: i64) -> Result<bool
     .bind(author)
     .fetch_one(db)
     .await
+    .map_err(Into::into)
+}
+
+/// The subset of `viewers` for whom `author` is hidden — the batch
+/// form of [`author_hidden`] for fan-out over one status. Blocks in
+/// either direction and per-user domain blocks both hide the author.
+pub async fn hidden_author_viewers(
+    db: &PgPool,
+    viewers: &[i64],
+    author: i64,
+) -> Result<std::collections::HashSet<i64>> {
+    if viewers.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    sqlx::query_scalar(
+        "SELECT v.viewer_id FROM unnest($1::bigint[]) AS v(viewer_id) \
+         WHERE EXISTS(SELECT 1 FROM blocks b \
+             WHERE (b.account_id = v.viewer_id AND b.target_account_id = $2) \
+                OR (b.account_id = $2 AND b.target_account_id = v.viewer_id)) \
+            OR EXISTS(SELECT 1 FROM account_domain_blocks d \
+                JOIN accounts a ON a.id = $2 \
+                WHERE d.account_id = v.viewer_id AND a.domain IS NOT NULL AND d.domain = a.domain)",
+    )
+    .bind(viewers)
+    .bind(author)
+    .fetch_all(db)
+    .await
+    .map(|ids| ids.into_iter().collect())
     .map_err(Into::into)
 }
 

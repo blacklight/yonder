@@ -63,6 +63,7 @@ async fn filters(
             hidden_languages,
             only_media: truthy(params, "only_media"),
             hide: content_filters::apply::hide_clause(&rules),
+            thread_path_max: state.config().remote_context.path_max,
             ..Default::default()
         },
         rules,

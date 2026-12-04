@@ -4,6 +4,12 @@ import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 import { request } from "@/api/client";
 import { fetchRemoteContext, getStatusContext } from "@/api/statuses";
+import {
+  followThread,
+  getThreadSubscription,
+  unfollowThread,
+  type ThreadSubscription,
+} from "@/api/groups";
 import type { Status } from "@/api/entities";
 import StatusCard from "@/components/status/StatusCard.vue";
 import StatusCardSkeleton from "@/components/status/StatusCardSkeleton.vue";
@@ -30,6 +36,9 @@ const ancestors = ref<Status[]>([]);
 const descendants = ref<Status[]>([]);
 const error = ref<number | null>(null);
 const fetchingRemote = ref(false);
+const threadSubscription = ref<ThreadSubscription | null>(null);
+const threadBusy = ref(false);
+const threadError = ref<string | null>(null);
 // Remote statuses already expanded this session — one fetch per id.
 const remoteExpanded = new Set<string>();
 
@@ -44,7 +53,10 @@ async function expandRemoteContext(s: Status) {
   fetchingRemote.value = true;
   try {
     await fetchRemoteContext(s.id);
-    const ctx = await getStatusContext(props.id);
+    const ctx = await getStatusContext(s.id);
+    // Navigation may have reused this component for another status
+    // while the remote walk was in flight.
+    if (status.value?.id !== s.id) return;
     ancestors.value = ctx.ancestors;
     descendants.value = ctx.descendants;
   } catch {
@@ -100,21 +112,56 @@ const threads = computed<Status[][]>(() => {
   return [...groups.values()];
 });
 
+let loadSeq = 0;
+
 async function load() {
+  const seq = ++loadSeq;
+  const id = props.id;
   status.value = null;
   ancestors.value = [];
   descendants.value = [];
   error.value = null;
+  threadSubscription.value = null;
+  threadBusy.value = false;
+  threadError.value = null;
   try {
     const [s, ctx] = await Promise.all([
-      request<Status>({ path: `/statuses/${props.id}` }),
-      getStatusContext(props.id),
+      request<Status>({ path: `/statuses/${id}` }),
+      getStatusContext(id),
     ]);
+    // The component is reused across `/statuses/{id}` navigation — a
+    // slower response for the previous id must never replace the newer
+    // status or subscription state.
+    if (seq !== loadSeq || props.id !== id) return;
     status.value = s;
     ancestors.value = ctx.ancestors;
     descendants.value = ctx.descendants;
     void expandRemoteContext(s);
+    if (auth.isLoggedIn) {
+      // `yonder.thread` is the immediate rendering state; the extension
+      // endpoint then fills in `in_timeline` and the authoritative flags.
+      // The inline entity carries no `in_timeline`, so the placeholder
+      // below approximates it from `following` — it is never rendered,
+      // and the endpoint read replaces it before it can matter.
+      const inline = s.yonder?.thread;
+      threadSubscription.value = inline
+        ? {
+            root_id: inline.root_id,
+            following: inline.following,
+            in_timeline: inline.following,
+            notify: inline.notifying,
+          }
+        : null;
+      try {
+        const subscription = await getThreadSubscription(s.id);
+        if (seq === loadSeq && props.id === id)
+          threadSubscription.value = subscription;
+      } catch {
+        // The inline entity state remains usable when the extension read fails.
+      }
+    }
   } catch (e) {
+    if (seq !== loadSeq || props.id !== id) return;
     error.value = e instanceof ApiError ? e.status : 500;
   }
 }
@@ -122,6 +169,44 @@ async function load() {
 const auth = useAuthStore();
 const streaming = useStreamingStore();
 let unsub: (() => void)[] = [];
+
+async function toggleThreadFollow() {
+  const s = status.value;
+  if (!s || threadBusy.value) return;
+  threadBusy.value = true;
+  threadError.value = null;
+  try {
+    // A fresh follow enables notifications — the user asked to follow
+    // the thread, and silent follows surface nowhere.
+    const updated = threadSubscription.value?.following
+      ? await unfollowThread(s.id)
+      : await followThread(s.id, { in_timeline: true, notify: true });
+    if (status.value?.id === s.id) threadSubscription.value = updated;
+  } catch (e) {
+    if (status.value?.id === s.id)
+      threadError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    threadBusy.value = false;
+  }
+}
+
+async function toggleThreadNotify() {
+  const s = status.value;
+  if (!s || threadBusy.value || !threadSubscription.value?.following) return;
+  threadBusy.value = true;
+  threadError.value = null;
+  try {
+    const updated = await followThread(s.id, {
+      notify: !threadSubscription.value.notify,
+    });
+    if (status.value?.id === s.id) threadSubscription.value = updated;
+  } catch (e) {
+    if (status.value?.id === s.id)
+      threadError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    threadBusy.value = false;
+  }
+}
 
 function onStreamEvent(ev: { event: string; payload: unknown }) {
   if (ev.event === "delete") {
@@ -193,6 +278,38 @@ onBeforeUnmount(() => unsub.forEach((f) => f()));
           expanded
           @removed="() => router.push({ name: 'home' })"
         />
+        <div
+          v-if="auth.isLoggedIn"
+          class="thread-follow"
+          data-testid="thread-follow"
+        >
+          <button
+            type="button"
+            :disabled="threadBusy"
+            @click="toggleThreadFollow"
+          >
+            {{
+              threadSubscription?.following
+                ? t("threads.following")
+                : t("threads.follow")
+            }}
+          </button>
+          <button
+            type="button"
+            :disabled="threadBusy || !threadSubscription?.following"
+            :aria-pressed="threadSubscription?.notify ?? false"
+            @click="toggleThreadNotify"
+          >
+            {{
+              threadSubscription?.notify
+                ? t("threads.subscribed")
+                : t("threads.subscribe")
+            }}
+          </button>
+          <p v-if="threadError" class="thread-follow__error" role="alert">
+            {{ threadError }}
+          </p>
+        </div>
         <div v-if="fetchingRemote" class="remote-loading" role="status">
           <Spinner size="sm" aria-hidden="true" />
           <span class="remote-loading__text">
@@ -288,5 +405,36 @@ onBeforeUnmount(() => unsub.forEach((f) => f()));
 /* A single-member thread has nothing to connect — no line. */
 .thread:has(> :only-child)::before {
   display: none;
+}
+
+.thread-follow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-dim);
+}
+.thread-follow__error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+.thread-follow button {
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.thread-follow button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.thread-follow button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

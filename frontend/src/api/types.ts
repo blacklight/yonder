@@ -285,6 +285,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/accounts/password_reset": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/accounts/password_reset` — consume an emailed reset
+     *     token. Anonymous by design: this is the account-recovery flow, so
+     *     no bearer credential is required or trusted. A successful reset
+     *     revokes every existing token and session for the account.
+     */
+    post: operations["redeem_password_reset"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/accounts/relationships": {
     parameters: {
       query?: never;
@@ -3530,6 +3552,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/yonder/events/{id}/dm-invites": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/events/{id}/dm-invites` — Catodon-style DM
+     *     invitations; works for events of any visibility.
+     */
+    post: operations["event_dm_invites"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/yonder/events/{id}/ics": {
     parameters: {
       query?: never;
@@ -4405,8 +4447,9 @@ export interface components {
     /** @description `POST .../invitees` body. */
     InviteesBody: {
       /**
-       * @description Local account ids — string or number; snowflake values exceed
-       *     JS's `Number.MAX_SAFE_INTEGER`, so clients send strings.
+       * @description Account ids (local or remote) — string or number; snowflake
+       *     values exceed JS's `Number.MAX_SAFE_INTEGER`, so clients send
+       *     strings.
        */
       account_ids: components["schemas"]["EntityId"][];
     };
@@ -4473,6 +4516,12 @@ export interface components {
     RescheduleSchema: {
       /** @description New publish time (RFC-3339, must be in the future). */
       scheduled_at: string;
+    };
+    ResetPasswordParams: {
+      /** @description Replacement password (minimum 8 characters). */
+      new_password: string;
+      /** @description One-time token from the `/auth/password-reset/{token}` link. */
+      token: string;
     };
     ResumeImportForm: {
       connection_id?: string | null;
@@ -5265,6 +5314,37 @@ export interface operations {
       };
       /** @description Rate limited */
       429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  redeem_password_reset: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ResetPasswordParams"];
+      };
+    };
+    responses: {
+      /** @description Password reset; all existing sessions revoked */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Invalid/expired token or invalid password */
+      422: {
         headers: {
           [name: string]: unknown;
         };
@@ -12794,6 +12874,58 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+    };
+  };
+  event_dm_invites: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id of the event */
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InviteesBody"];
+      };
+    };
+    responses: {
+      /** @description The invite DM status */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not an organizer */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not an event or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
       };
     };
   };

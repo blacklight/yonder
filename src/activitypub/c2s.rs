@@ -395,6 +395,8 @@ async fn create_note(
         poll: None,
         quote_id: None,
         scheduled_at: None,
+        group_id: None,
+        group_audience: None,
         post_type,
         title,
         summary,

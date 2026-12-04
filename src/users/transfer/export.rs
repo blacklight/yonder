@@ -566,6 +566,7 @@ impl JobHandler for ExportCleanupJob {
              WHERE state = 'running' AND created_at < now() - $1::int * interval '1 hour' \
              RETURNING file_key",
         )
+        .bind(STUCK_RUNNING_HOURS as i32)
         .fetch_all(&ctx.db)
         .await?;
         for key in stuck_imports.into_iter().flatten() {

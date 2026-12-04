@@ -49,6 +49,13 @@ pub struct StatusParams {
     pub poll: Option<polls::PollParams>,
     /// Quoted status id (epic 13) — exclusive with `in_reply_to_id`.
     pub quote_id: Option<i64>,
+    /// Group/community target. Explicit API parameter; mention and
+    /// reply carry-over are resolved during validation.
+    pub group_id: Option<i64>,
+    /// Restricted-audience anchor for a group post:
+    /// `author|community|combined`. Meaningful only with
+    /// `followers_only`/`private` or `local` visibility.
+    pub group_audience: Option<String>,
     /// Future time → schedule instead of publishing.
     pub scheduled_at: Option<DateTime<Utc>>,
     /// `note`/`article` (case-insensitive; `Note`/`Article` also
@@ -99,6 +106,18 @@ pub struct ValidatedStatus {
     /// rows normalized to the original).
     #[serde(default)]
     pub quote_of_id: Option<i64>,
+    /// Resolved group/community target (`accounts.id`).
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    /// Resolved restricted-audience anchor for the group post. `None`
+    /// for non-group and public/unlisted posts.
+    #[serde(default)]
+    pub group_audience: Option<String>,
+    /// Wire object type selected for a top-level group post (`Page` or
+    /// `Note`). Resolved during validation because the NodeInfo lookup
+    /// must not run inside the insert transaction.
+    #[serde(default)]
+    pub group_object_type: Option<String>,
     /// `note`|`article` — resolved through the account default.
     #[serde(default = "default_post_type")]
     pub post_type: String,
@@ -139,6 +158,349 @@ const SPOILER_MAX: usize = 2000;
 const TITLE_MAX: usize = 500;
 /// FEP-b2b8 `summary` bound — a few sentences / short paragraph.
 const SUMMARY_MAX: usize = 2000;
+
+/// Group target metadata validation and serialization need.
+#[derive(Debug, Clone)]
+struct GroupTarget {
+    id: i64,
+    domain: Option<String>,
+    locked: bool,
+    followers_url: Option<String>,
+}
+
+async fn load_group_target(ctx: &PostContext, group_id: i64) -> Result<Option<GroupTarget>> {
+    let row = sqlx::query(
+        "SELECT id, actor_id, domain, locked, actor_data FROM accounts \
+         WHERE id=$1 AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
+    )
+    .bind(group_id)
+    .fetch_optional(&ctx.db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let domain: Option<String> = row.get("domain");
+    let actor_id: String = row.get("actor_id");
+    let actor_data: Value = row.get("actor_data");
+    // Remote rows do not consistently mirror manuallyApprovesFollowers
+    // into `accounts.locked`; the actor document is authoritative.
+    let manually_approves = actor_data
+        .get("manuallyApprovesFollowers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let followers_url = crate::activitypub::lookup::actor_collection_uri(&actor_data, "followers")
+        .or_else(|| {
+            domain
+                .is_none()
+                .then(|| crate::groups::context::local_group_followers_url(&actor_id))
+        });
+    Ok(Some(GroupTarget {
+        id: row.get("id"),
+        domain,
+        locked: row.get::<bool, _>("locked") || manually_approves,
+        followers_url,
+    }))
+}
+
+/// The restricted audience of a verified community thread root. Replies
+/// inherit it so a community-only thread cannot be widened accidentally
+/// by the author's account default.
+#[derive(Debug, Clone)]
+struct ThreadGroup {
+    id: i64,
+    visibility: String,
+    audience_scope: Option<String>,
+}
+
+/// The verified (`local`/`announce`-sourced) group of the thread
+/// `parent_id` belongs to, resolved at the thread root. `None` when
+/// the chain is incomplete — the deepest materialized ancestor still
+/// references a missing parent, or the walk hit the cap — because an
+/// orphan midpoint proves nothing about the true head's membership.
+/// (`root_of` returns the deepest reached node even when the depth cap
+/// truncates the walk, so the cap case is caught by the completeness
+/// check below: a truncated node still has a parent.)
+/// Unverified `audience` claims never satisfy this check: replying
+/// into a community requires evidence the community itself vouched
+/// for the thread.
+async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Option<ThreadGroup>> {
+    let cap = ctx.config.remote_context.path_max;
+    let Some(root) = crate::groups::threads::root_of(&ctx.db, parent_id, cap).await? else {
+        return Ok(None);
+    };
+    let complete_head: bool = sqlx::query_scalar(
+        "SELECT in_reply_to_id IS NULL AND (in_reply_to_uri IS NULL OR in_reply_to_uri = '') \
+         FROM statuses WHERE id = $1",
+    )
+    .bind(root)
+    .fetch_optional(&ctx.db)
+    .await?
+    .unwrap_or(false);
+    if !complete_head {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT sg.group_id, s.visibility, sg.audience_scope \
+         FROM status_groups sg JOIN statuses s ON s.id = sg.status_id \
+         WHERE sg.status_id=$1 AND sg.source IN ('local','announce')",
+    )
+    .bind(root)
+    .fetch_optional(&ctx.db)
+    .await?;
+    Ok(row.map(|row| ThreadGroup {
+        id: row.get("group_id"),
+        visibility: row.get("visibility"),
+        audience_scope: row.get("audience_scope"),
+    }))
+}
+
+async fn explicit_or_parent_group(
+    ctx: &PostContext,
+    params: &StatusParams,
+    parent_id: Option<i64>,
+) -> Result<(Option<i64>, Option<ThreadGroup>)> {
+    if let Some(group_id) = params.group_id {
+        if load_group_target(ctx, group_id).await?.is_none() {
+            return Err(Error::Validation("group_id is not a visible group".into()));
+        }
+        // A reply maps into a group only when its parent thread
+        // actually belongs to that group (plan §5.4.5) — otherwise the
+        // wire shape would claim a community the thread head never
+        // joined, and group followers would receive foreign threads.
+        // An explicit target contradicting the thread's verified
+        // community is the author's error (422); so is one the thread
+        // can't verify at all, because silently dropping an explicit
+        // community choice could mis-scope a locked-community reply.
+        if let Some(parent_id) = parent_id {
+            let thread = thread_verified_group(ctx, parent_id).await?;
+            return match thread {
+                Some(ref root_group) if root_group.id == group_id => Ok((Some(group_id), thread)),
+                Some(_) => Err(Error::Validation(
+                    "post belongs to another community's thread".to_string(),
+                )),
+                None => Err(Error::Validation(
+                    "the parent thread does not belong to this community".to_string(),
+                )),
+            };
+        }
+        return Ok((Some(group_id), None));
+    }
+    // On a reply a Group mention never derives a target: when it
+    // matches the thread's community the parent inheritance below
+    // already covers it, and when it conflicts the mention stays a
+    // plain mention rather than rehoming the reply into another
+    // community's audience. Targeting input on replies is the
+    // explicit `group_id` above or nothing.
+    if parent_id.is_none() {
+        // First mention that already resolves to a Group account. Unknown
+        // remote mentions are deliberately not resolved here — validation
+        // stays free of WebFinger side effects; the explicit picker is the
+        // reliable path for a never-seen remote group.
+        for token in mentions::extract(&params.status) {
+            // `group@<this-instance>` names a local community — its row
+            // carries `domain IS NULL`, so the FQN folds into the bare
+            // `group` form exactly like mention resolution does.
+            let remote_domain = token
+                .domain
+                .as_deref()
+                .filter(|d| !crate::activitypub::own_domain(&ctx.config, d));
+            let row: Option<i64> = match remote_domain {
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT id FROM accounts WHERE lower(username)=lower($1) AND domain IS NULL \
+                         AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
+                    )
+                    .bind(&token.username)
+                    .fetch_optional(&ctx.db)
+                    .await?
+                }
+                Some(domain) => {
+                    sqlx::query_scalar(
+                        "SELECT id FROM accounts WHERE lower(username)=lower($1) AND lower(domain)=lower($2) \
+                         AND actor_type='Group' AND deleted_at IS NULL AND suspended_at IS NULL",
+                    )
+                    .bind(&token.username)
+                    .bind(domain)
+                    .fetch_optional(&ctx.db)
+                    .await?
+                }
+            };
+            if row.is_some() {
+                return Ok((row, None));
+            }
+        }
+    }
+    if let Some(parent_id) = parent_id {
+        // Replies inherit only the thread's verified community. An
+        // author-claimed `audience` row is evidence of targeting intent
+        // on the parent itself, but not evidence that the community
+        // accepted the thread — and an incomplete ancestor chain proves
+        // nothing about the true head. Until the group's own Announce
+        // verifies the association, the reply stays ordinary here just
+        // as explicit targeting fails closed above.
+        let thread = thread_verified_group(ctx, parent_id).await?;
+        return Ok((thread.as_ref().map(|thread| thread.id), thread));
+    }
+    Ok((None, None))
+}
+
+async fn enforce_local_group_posting(
+    ctx: &PostContext,
+    account_id: i64,
+    group: &GroupTarget,
+) -> Result<()> {
+    if group.domain.is_some() {
+        return Ok(());
+    }
+    let policy: Option<String> =
+        sqlx::query_scalar("SELECT posting_policy FROM groups WHERE account_id=$1")
+            .bind(group.id)
+            .fetch_optional(&ctx.db)
+            .await?;
+    let moderator: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_moderators WHERE group_account_id=$1 AND account_id=$2)",
+    )
+    .bind(group.id)
+    .bind(account_id)
+    .fetch_one(&ctx.db)
+    .await?;
+    if moderator {
+        return Ok(());
+    }
+    let follower: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows WHERE target_account_id=$1 AND account_id=$2)",
+    )
+    .bind(group.id)
+    .bind(account_id)
+    .fetch_one(&ctx.db)
+    .await?;
+    if group.locked && !follower {
+        return Err(Error::Forbidden("the group requires an approved follow"));
+    }
+    let allowed = match policy.as_deref().unwrap_or("anyone") {
+        "anyone" => true,
+        "members" => follower,
+        "moderators" => false,
+        _ => false,
+    };
+    if !allowed {
+        return Err(Error::Forbidden(
+            "the group posting policy does not allow this post",
+        ));
+    }
+    Ok(())
+}
+
+/// First line of the *rendered plain text*, not the markup source —
+/// otherwise a leading Markdown link or emphasis would leak its syntax
+/// into the `Page` title.
+fn html_text_preserving_lines(html: &str) -> String {
+    use scraper::node::Node;
+
+    fn newline(out: &mut String) {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    fn walk(el: &scraper::ElementRef<'_>, out: &mut String) {
+        for child in el.children() {
+            match child.value() {
+                Node::Text(text) => out.push_str(text),
+                Node::Element(elem) => {
+                    let Some(eref) = scraper::ElementRef::wrap(child) else {
+                        continue;
+                    };
+                    let name = elem.name();
+                    if name == "br" {
+                        newline(out);
+                        continue;
+                    }
+                    if name == "a" {
+                        let text: String = eref.text().collect();
+                        let compact: String =
+                            text.trim().chars().filter(|c| !c.is_whitespace()).collect();
+                        if compact.starts_with("http://") || compact.starts_with("https://") {
+                            if let Some(href) = elem
+                                .attr("href")
+                                .filter(|h| h.starts_with("http://") || h.starts_with("https://"))
+                            {
+                                out.push_str(href);
+                                continue;
+                            }
+                        }
+                    }
+                    let block = matches!(
+                        name,
+                        "p" | "div"
+                            | "blockquote"
+                            | "pre"
+                            | "ul"
+                            | "ol"
+                            | "li"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "tr"
+                    );
+                    if block {
+                        newline(out);
+                    }
+                    walk(&eref, out);
+                    if block {
+                        newline(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fragment = scraper::Html::parse_fragment(html);
+    let mut out = String::new();
+    walk(&fragment.root_element(), &mut out);
+    out
+}
+
+fn rendered_first_line_title(ctx: &PostContext, text: &str, content_type: &str) -> Option<String> {
+    let rendered = render::render(text, content_type, &[], &ctx.base_url(), &ctx.config);
+    html_text_preserving_lines(&rendered.html)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(200).collect::<String>())
+}
+
+/// Lemmy-like targets prefer `Page`; Friendica and other known
+/// software prefer a titled `Note`. A failed/unknown NodeInfo lookup
+/// falls back to `Page`, the more conservative Threadiverse shape.
+///
+/// Mastodon trade-off (plan §13 Q8, unconfirmed — the per-target
+/// policy stays until the owner decides): Mastodon renders a `Page`
+/// as a title plus a link rather than a conventional status body, so
+/// group threads targeting Lemmy/PieFed/Mbin or Yonder-hosted
+/// communities do not read as ordinary statuses there. The proposed
+/// Q8 revision (`Note` + `name` on every target) would fix Mastodon
+/// rendering at the cost of Lemmy's native `Page` type.
+async fn group_object_type(ctx: &PostContext, group: &GroupTarget) -> String {
+    if group.domain.is_none() {
+        return "Page".to_string();
+    }
+    let Some(domain) = &group.domain else {
+        return "Page".to_string();
+    };
+    let Some(ap) = &ctx.ap else {
+        return "Page".to_string();
+    };
+    match crate::activitypub::nodeinfo::software_of(&ap.core, domain)
+        .await
+        .as_deref()
+    {
+        Some("lemmy" | "piefed" | "mbin") => "Page".to_string(),
+        Some(_) => "Note".to_string(),
+        None => "Page".to_string(),
+    }
+}
 
 /// Parse+validate `params` against config, settings defaults and the
 /// database (`in_reply_to` visibility, media ownership).
@@ -212,10 +574,6 @@ pub async fn validate(
             "a status is either poll or media, not both".to_string(),
         ));
     }
-    if params.status.trim().is_empty() && !has_media && params.poll.is_none() && !event_intent {
-        return Err(Error::Validation("status cannot be empty".to_string()));
-    }
-
     // An edit that omits `visibility` keeps the stored one — resetting
     // to the account default would silently widen e.g. a `direct` post.
     let mut visibility = match &params.visibility {
@@ -244,7 +602,7 @@ pub async fn validate(
             .fetch_one(&ctx.db)
             .await?;
     let sensitive = force_sensitive || params.sensitive.unwrap_or(user_settings.default_sensitive);
-    let spoiler_text = params.spoiler_text.clone().filter(|s| !s.trim().is_empty());
+    let mut spoiler_text = params.spoiler_text.clone().filter(|s| !s.trim().is_empty());
     if let Some(s) = &spoiler_text {
         if s.chars().count() > SPOILER_MAX {
             return Err(Error::Validation(format!(
@@ -342,6 +700,166 @@ pub async fn validate(
         }
     }
     let quote_of_id = quote_target.map(|t| t.id);
+    let (mut group_id, thread_group) =
+        explicit_or_parent_group(ctx, params, effective_parent).await?;
+    // Edits preserve the stored association when the client does not
+    // resubmit targeting information; otherwise every ordinary edit of
+    // a top-level group post would silently revert it to a Note. The
+    // audience anchor rides the same preservation rule.
+    let mut stored_group_audience: Option<String> = None;
+    if group_id.is_none() {
+        if let Some(editing) = editing_status_id {
+            let stored = sqlx::query(
+                "SELECT group_id, audience_scope FROM status_groups WHERE status_id=$1",
+            )
+            .bind(editing)
+            .fetch_optional(&ctx.db)
+            .await?;
+            if let Some(stored) = stored {
+                group_id = stored.get("group_id");
+                stored_group_audience = stored.get("audience_scope");
+            }
+        }
+    }
+    let group = match group_id {
+        Some(id) => load_group_target(ctx, id).await?,
+        None => None,
+    };
+    // A parent/stored association can point at a group tombstoned after
+    // the parent was written. Normalize it away rather than serializing
+    // a Page with no corresponding verified audience.
+    let group_id = group.as_ref().map(|group| group.id);
+    let mut group_audience: Option<String> = None;
+    if let Some(group) = &group {
+        if visibility == "direct" {
+            return Err(Error::Validation(
+                "a direct status cannot target a group".to_string(),
+            ));
+        }
+        if params.poll.is_some() {
+            return Err(Error::Validation(
+                "a group post cannot have a poll".to_string(),
+            ));
+        }
+        if matches!(params.post_type.as_deref(), Some("article" | "event")) {
+            return Err(Error::Validation(
+                "a group post cannot use post_type=article or post_type=event".to_string(),
+            ));
+        }
+        enforce_local_group_posting(ctx, auth.account_id, group).await?;
+        if group.locked && visibility == "local" {
+            return Err(Error::Validation(
+                "an instance-only status cannot target a locked group".to_string(),
+            ));
+        }
+
+        let requested_scope = match params.group_audience.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "author" => Some("author".to_string()),
+                "community" => Some("community".to_string()),
+                "combined" => Some("combined".to_string()),
+                other => {
+                    return Err(Error::Validation(format!(
+                        "group_audience must be one of: author, community, combined (got {other:?})"
+                    )))
+                }
+            },
+        };
+        if matches!(visibility.as_str(), "public" | "unlisted") && requested_scope.is_some() {
+            return Err(Error::Validation(
+                "group_audience applies only to followers-only or local group posts".to_string(),
+            ));
+        }
+        if visibility == "local" && requested_scope.as_deref() == Some("combined") {
+            return Err(Error::Validation(
+                "group_audience=combined is not meaningful for a local group post".to_string(),
+            ));
+        }
+
+        let inherited_scope = thread_group
+            .as_ref()
+            .and_then(|thread| thread.audience_scope.clone());
+        let mut scope = requested_scope
+            .clone()
+            .or(inherited_scope)
+            .or_else(|| stored_group_audience.clone());
+        if matches!(visibility.as_str(), "followers_only" | "private" | "local") && scope.is_none()
+        {
+            // New restricted group posts are community-anchored unless
+            // the author explicitly chooses the author or combined
+            // scope. Public/unlisted posts leave the dimension NULL.
+            scope = Some("community".to_string());
+        }
+
+        // Restricted community threads keep one audience for the whole
+        // thread. Omitting visibility/audience inherits the root; an
+        // explicit mismatch is a validation error rather than a silent
+        // widening of other participants' replies.
+        if let Some(thread) = &thread_group {
+            if matches!(thread.visibility.as_str(), "followers_only" | "private") {
+                let thread_visibility = super::normalize_visibility(&thread.visibility)?;
+                let thread_scope = thread
+                    .audience_scope
+                    .clone()
+                    .unwrap_or_else(|| "community".to_string());
+                if params.visibility.is_none() {
+                    visibility = thread_visibility.clone();
+                    scope = Some(thread_scope.clone());
+                }
+                if visibility != thread_visibility
+                    || scope.as_deref() != Some(thread_scope.as_str())
+                {
+                    return Err(Error::Validation(
+                        "a reply in a restricted community thread must keep the thread audience"
+                            .to_string(),
+                    ));
+                }
+            } else if thread.visibility == "local" {
+                let thread_scope = thread
+                    .audience_scope
+                    .clone()
+                    .unwrap_or_else(|| "author".to_string());
+                if visibility == "local" && scope.as_deref() != Some(thread_scope.as_str()) {
+                    return Err(Error::Validation(
+                        "a reply in a local community thread must keep the thread audience"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        if group.locked && matches!(visibility.as_str(), "public" | "unlisted") {
+            // Preserve the established locked-group coercion, now with
+            // the only audience compatible with a private community.
+            visibility = "followers_only".to_string();
+            scope = Some("community".to_string());
+        }
+        if group.locked
+            && matches!(visibility.as_str(), "followers_only" | "private" | "local")
+            && scope.as_deref() != Some("community")
+        {
+            return Err(Error::Validation(
+                "a locked group requires group_audience=community".to_string(),
+            ));
+        }
+        if matches!(visibility.as_str(), "followers_only" | "private")
+            && matches!(scope.as_deref(), Some("community" | "combined"))
+            && group.followers_url.is_none()
+        {
+            return Err(Error::Validation(
+                "the target group does not expose a followers collection".to_string(),
+            ));
+        }
+        group_audience = match visibility.as_str() {
+            "followers_only" | "private" | "local" => scope,
+            _ => None,
+        };
+    } else if params.group_audience.is_some() {
+        return Err(Error::Validation(
+            "group_audience requires a group target".to_string(),
+        ));
+    }
     if let Some(poll) = &params.poll {
         polls::validate(ctx, poll)?;
     }
@@ -353,6 +871,10 @@ pub async fn validate(
         Some(raw) if raw.trim().eq_ignore_ascii_case("event") => "event".to_string(),
         Some(raw) => crate::users::settings::normalize_post_type(raw)?,
         None if editing_is_event => "event".to_string(),
+        // Group posts have their own wire shape (`Page` or titled
+        // `Note`); a note/article account default is not a post-type
+        // conflict the caller explicitly chose.
+        None if group.is_some() => "note".to_string(),
         None => user_settings
             .default_post_type
             .as_deref()
@@ -362,6 +884,11 @@ pub async fn validate(
     if editing_is_event && post_type != "event" {
         return Err(Error::Validation(
             "an event cannot change its post type".to_string(),
+        ));
+    }
+    if group.is_some() && matches!(post_type.as_str(), "article" | "event") {
+        return Err(Error::Validation(
+            "a group post cannot use post_type=article or post_type=event".to_string(),
         ));
     }
     let article = post_type == "article";
@@ -493,6 +1020,20 @@ pub async fn validate(
                 ))
             }
         }
+    } else if group.is_some() {
+        if summary.is_some() || params.cover_media_id.is_some() {
+            return Err(Error::Validation(
+                "summary and cover_media_id require post_type=article".to_string(),
+            ));
+        }
+        if title
+            .as_ref()
+            .is_some_and(|t| t.chars().count() > TITLE_MAX)
+        {
+            return Err(Error::Validation(format!(
+                "title must be at most {TITLE_MAX} characters"
+            )));
+        }
     } else if title.is_some() || summary.is_some() || params.cover_media_id.is_some() {
         return Err(Error::Validation(
             "title, summary and cover_media_id require post_type=article".to_string(),
@@ -502,6 +1043,45 @@ pub async fn validate(
         return Err(Error::Validation(
             "an event payload requires post_type=event".to_string(),
         ));
+    }
+    // Group top-level posts are titled objects on the wire. The title
+    // chain is explicit title → spoiler text (the CW is consumed, not
+    // duplicated) → first non-empty source line. Replies inherit the
+    // group but stay ordinary untitled Notes.
+    let group_top_level = group.is_some() && effective_parent.is_none();
+    let group_object_type = if group_top_level {
+        group.as_ref().map(|g| {
+            let ctx = ctx.clone();
+            let g = g.clone();
+            // The lookup is async; run it in the validation future.
+            async move { group_object_type(&ctx, &g).await }
+        })
+    } else {
+        None
+    };
+    let group_object_type = match group_object_type {
+        Some(fut) => Some(fut.await),
+        None => None,
+    };
+    if group_top_level && title.is_none() {
+        if let Some(cw) = spoiler_text.take() {
+            title = Some(cw);
+        } else {
+            title = rendered_first_line_title(ctx, &params.status, &content_type);
+        }
+    }
+    // The empty-body rule is evaluated only after implicit/explicit
+    // group resolution: a titled group post may legitimately have an
+    // empty body, while an ordinary titled-looking post may not use
+    // that exception unless it really targets a group.
+    let titled_group_post = group_top_level && title.as_ref().is_some_and(|t| !t.is_empty());
+    if params.status.trim().is_empty()
+        && !has_media
+        && params.poll.is_none()
+        && !event_intent
+        && !titled_group_post
+    {
+        return Err(Error::Validation("status cannot be empty".to_string()));
     }
     let cap = config.media.max_attachments_per_post as usize;
     // Dedupe, preserving order — a repeated id would otherwise double
@@ -540,12 +1120,19 @@ pub async fn validate(
         language,
         sensitive,
         spoiler_text,
-        in_reply_to_id: params.in_reply_to_id,
+        // The effective parent, including the stored parent on edits:
+        // group carry-over and mention expansion must see the same
+        // reply context validation used. Creation is unchanged because
+        // there `effective_parent` *is* the supplied parent.
+        in_reply_to_id: effective_parent,
         media_ids,
         poll: params.poll.clone(),
         quote_of_id,
+        group_id,
+        group_audience,
+        group_object_type,
         post_type,
-        title: if article || is_event {
+        title: if article || is_event || group_top_level {
             title.filter(|t| !t.is_empty())
         } else {
             None
@@ -691,6 +1278,8 @@ fn fingerprint(validated: &ValidatedStatus, scheduled: bool) -> String {
         "media_ids": validated.media_ids.as_deref().unwrap_or_default(),
         "poll": validated.poll,
         "quote_of_id": validated.quote_of_id,
+        "group_id": validated.group_id,
+        "group_audience": validated.group_audience,
         "post_type": validated.post_type,
         "title": validated.title,
         "summary": validated.summary,
@@ -877,8 +1466,11 @@ pub async fn insert_status_tx(
     // `object_type` is the AP object type we emit: polls are
     // `Question`s, `article` posts are FEP-b2b8 `Article`s, events are
     // FEP-8a8e `Event`s, everything else a `Note`.
+    let group_top_level = v.group_id.is_some() && v.in_reply_to_id.is_none();
     let object_type = if v.poll.is_some() {
         "Question"
+    } else if group_top_level {
+        v.group_object_type.as_deref().unwrap_or("Page")
     } else if v.post_type == "article" {
         "Article"
     } else if v.post_type == "event" {
@@ -886,10 +1478,10 @@ pub async fn insert_status_tx(
     } else {
         "Note"
     };
-    let article = v.post_type == "article";
-    // Articles and events both carry `statuses.title` (headline /
-    // event name); only articles have summary/cover.
-    let titled = article || v.post_type == "event";
+    let article = v.post_type == "article" && !group_top_level;
+    // Articles, events and group top-level posts carry `statuses.title`;
+    // only articles have summary/cover.
+    let titled = article || v.post_type == "event" || group_top_level;
     let status_id: i64 = sqlx::query_scalar(
         "INSERT INTO statuses (account_id, content, content_html, content_type, language, \
              visibility, spoiler_text, sensitive, local, in_reply_to_id, \
@@ -926,6 +1518,27 @@ pub async fn insert_status_tx(
         .bind(&url)
         .execute(&mut **tx)
         .await?;
+
+    // Group association. A local group is the verified `local` case
+    // (the policy check ran in validation); a remote target remains an
+    // author claim until the remote group's own Announce upgrades it.
+    if let Some(group_id) = v.group_id {
+        if let Some(group) = crate::groups::context::group_context_for_id(tx, group_id).await? {
+            let followers_addressed = matches!(v.visibility.as_str(), "followers_only" | "private")
+                && matches!(v.group_audience.as_deref(), Some("community" | "combined"))
+                && group.followers_url.is_some();
+            crate::groups::context::write_status_group(
+                tx,
+                status_id,
+                &group,
+                if group.local { "local" } else { "audience" },
+                followers_addressed,
+                v.group_audience.as_deref(),
+                false,
+            )
+            .await?;
+        }
+    }
 
     // Catodon-style event invite marker — the AP serializer reads
     // this row to emit `yonder:inviteTo`/`catodon:inviteTo`.
@@ -1242,9 +1855,48 @@ pub async fn publish(
     }
     crate::webmentions::outgoing::enqueue(ctx, &status).await;
     if let Some(ap) = &ctx.ap {
-        if let Err(e) = crate::activitypub::posts::publish_create(ap, ctx, &status, &resolved).await
-        {
-            tracing::error!(status_id, error = %e, "AP Create publish failed");
+        let local_group_id = match effective.group_id {
+            Some(group_id) => {
+                let local: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND actor_type='Group' AND domain IS NULL)",
+                )
+                .bind(group_id)
+                .fetch_one(&ctx.db)
+                .await
+                .unwrap_or(false);
+                local.then_some(group_id)
+            }
+            None => None,
+        };
+        // Build the author Create once for group posts: the exact activity
+        // delivered by the author is the verified payload embedded in the
+        // group's Announce, so the activity id cannot diverge.
+        let built_create =
+            match crate::activitypub::posts::create_activity_document(ap, ctx, &status).await {
+                Ok(activity) => Some(activity),
+                Err(e) => {
+                    tracing::error!(status_id, error = %e, "AP Create build failed");
+                    None
+                }
+            };
+        if let Some(activity) = &built_create {
+            if let Err(e) =
+                crate::activitypub::posts::publish_create_activity(ap, ctx, &status, activity).await
+            {
+                tracing::error!(status_id, error = %e, "AP Create publish failed");
+            }
+        }
+        // A local group that accepted the post amplifies the author's
+        // verified Create. Failure here must not roll back the durable
+        // status — redelivery/retry remains possible from the stored
+        // boost row and delivery ledger.
+        if let (Some(group_id), Some(inner_create)) = (local_group_id, built_create) {
+            if let Err(e) =
+                crate::groups::announce::publish_group_announce(ap, group_id, &status, inner_create)
+                    .await
+            {
+                tracing::warn!(status_id, group_id, error = %e, "local group announce publish failed");
+            }
         }
     }
     // §16 invitees-only fan-out: `invited` participation rows plus one
@@ -1267,6 +1919,18 @@ pub async fn publish(
         crate::interactions::quote::finish_quote(ctx, ctx.ap.as_ref(), &status, target).await;
     }
     Ok(status)
+}
+
+/// The local group associated with a status, when that group can
+/// federate lifecycle updates for it.
+async fn local_verified_group(ctx: &PostContext, status_id: i64) -> Result<Option<i64>> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT sg.group_id FROM status_groups sg JOIN accounts a ON a.id=sg.group_id          WHERE sg.status_id=$1 AND sg.source IN ('local','announce')            AND a.domain IS NULL AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+    )
+    .bind(status_id)
+    .fetch_optional(&ctx.db)
+    .await
+    .map_err(Into::into)
 }
 
 /// `users.scheduled_deletion_days` for the posting account (0/NULL =
@@ -1418,9 +2082,12 @@ pub async fn edit_status(
     .await?;
     // Same `object_type` resolution as `insert_status_tx`; an omitted
     // `poll` on edit keeps the existing one.
+    let group_top_level = validated.group_id.is_some() && validated.in_reply_to_id.is_none();
     let object_type =
         if validated.poll.is_some() || (validated.poll.is_none() && status.poll_id.is_some()) {
             "Question"
+        } else if group_top_level {
+            validated.group_object_type.as_deref().unwrap_or("Page")
         } else if validated.post_type == "article" {
             "Article"
         } else if validated.post_type == "event" {
@@ -1428,8 +2095,8 @@ pub async fn edit_status(
         } else {
             "Note"
         };
-    let article = validated.post_type == "article";
-    let titled = article || validated.post_type == "event";
+    let article = validated.post_type == "article" && !group_top_level;
+    let titled = article || validated.post_type == "event" || group_top_level;
     sqlx::query(
         "UPDATE statuses SET content = $2, content_html = $3, content_type = $4, \
              language = $5, sensitive = $6, spoiler_text = $7, visibility = $8, \
@@ -1462,6 +2129,75 @@ pub async fn edit_status(
     })
     .execute(&mut *tx)
     .await?;
+    // Re-sync group targeting. Omitting targeting input preserves the
+    // stored group in validation, so this is a no-op for ordinary
+    // edits; an explicit/mention/parent-resolved change replaces the
+    // row. `write_status_group` still refuses to downgrade a verified
+    // remote Announce back to an author audience claim.
+    let stored_group_id: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT group_id FROM status_groups WHERE status_id=$1",
+    )
+    .bind(status_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if stored_group_id != validated.group_id {
+        sqlx::query("DELETE FROM status_groups WHERE status_id=$1")
+            .bind(status_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(group_id) = validated.group_id {
+        if let Some(group) = crate::groups::context::group_context_for_id(&mut tx, group_id).await?
+        {
+            let followers_addressed =
+                matches!(validated.visibility.as_str(), "followers_only" | "private")
+                    && matches!(
+                        validated.group_audience.as_deref(),
+                        Some("community" | "combined")
+                    )
+                    && group.followers_url.is_some();
+            crate::groups::context::write_status_group(
+                &mut tx,
+                status_id,
+                &group,
+                if group.local { "local" } else { "audience" },
+                followers_addressed,
+                validated.group_audience.as_deref(),
+                false,
+            )
+            .await?;
+            if matches!(
+                validated.visibility.as_str(),
+                "followers_only" | "private" | "local"
+            ) && validated.group_audience.as_deref() == Some("author")
+            {
+                // Narrowing an edit to the author audience retracts the
+                // community amplification locally. The original object's
+                // gate is authoritative, but leaving a live boost row
+                // would still leak the thread's existence through group
+                // home/forum fan-out.
+                let retracted: Option<i64> = sqlx::query_scalar(
+                    "UPDATE statuses SET tombstone=true, updated_at=now() \
+                     WHERE account_id=$1 AND reblog_of_id=$2 AND NOT tombstone \
+                     RETURNING reblog_of_id",
+                )
+                .bind(group_id)
+                .bind(status_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if retracted.is_some() {
+                    sqlx::query(
+                        "UPDATE statuses SET reblogs_count = GREATEST(reblogs_count - 1, 0) \
+                         WHERE id=$1",
+                    )
+                    .bind(status_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+    }
     // `media_ids` supplied (even empty) replaces the attachment set;
     // omitted keeps it (Mastodon edit semantics).
     if let Some(media_ids) = &validated.media_ids {
@@ -1677,6 +2413,26 @@ pub async fn edit_status(
             tracing::error!(status_id, error = %e, "AP Update publish failed");
         }
         crate::activitypub::posts::invalidate_object(ap, status_id);
+        if let Ok(Some(group_id)) = local_verified_group(ctx, status_id).await {
+            match crate::activitypub::posts::update_activity_document(ap, ctx, &status).await {
+                Ok(inner_update) => {
+                    if let Err(e) = crate::groups::announce::publish_group_lifecycle_announce(
+                        ap,
+                        group_id,
+                        &status,
+                        inner_update,
+                        "Update",
+                    )
+                    .await
+                    {
+                        tracing::warn!(status_id, group_id, error = %e, "group Update announce failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(status_id, group_id, error = %e, "group inner Update build failed")
+                }
+            }
+        }
     }
     if is_event_status {
         crate::activitypub::upcoming::invalidate(ctx, auth.account_id).await;
@@ -1835,8 +2591,32 @@ pub async fn tombstone(ctx: &PostContext, status: &StatusRow) -> Result<StatusRo
             if let Err(e) = crate::activitypub::posts::publish_delete(ap, ctx, status).await {
                 tracing::error!(status_id = status.id, error = %e, "AP Delete publish failed");
             }
+            if let Ok(Some(group_id)) = local_verified_group(ctx, status.id).await {
+                match crate::activitypub::posts::delete_activity_document(ap, ctx, status).await {
+                    Ok(inner_delete) => {
+                        if let Err(e) = crate::groups::announce::publish_group_lifecycle_announce(
+                            ap,
+                            group_id,
+                            status,
+                            inner_delete,
+                            "Delete",
+                        )
+                        .await
+                        {
+                            tracing::warn!(status_id = status.id, group_id, error = %e, "group Delete announce failed");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(status_id = status.id, group_id, error = %e, "group inner Delete build failed")
+                    }
+                }
+            }
         }
         crate::activitypub::posts::invalidate_object(ap, status.id);
+    }
+    if let Err(e) = crate::groups::announce::tombstone_group_boosts_for_target(ctx, status.id).await
+    {
+        tracing::warn!(status_id = status.id, error = %e, "group boost tombstone failed");
     }
     if status.object_type.as_deref() == Some("Event") {
         crate::activitypub::upcoming::invalidate(ctx, status.account_id).await;

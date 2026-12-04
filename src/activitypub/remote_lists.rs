@@ -372,7 +372,10 @@ async fn fetch_page_items(
     }
     let doc = match outbox::fetch_doc(ap, url, Instant::now() + PAGE_DEADLINE).await? {
         RemoteFetch::Doc(f) => f.doc,
-        RemoteFetch::Gone | RemoteFetch::RateLimited | RemoteFetch::Failed => return Ok(None),
+        RemoteFetch::Gone
+        | RemoteFetch::Deleted { .. }
+        | RemoteFetch::RateLimited
+        | RemoteFetch::Failed => return Ok(None),
     };
     // A fetched document may be the collection *root* rather than a
     // page — descend into `first` once.

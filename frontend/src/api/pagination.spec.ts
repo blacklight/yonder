@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseLinkHeader, paginated } from "./pagination";
+import { cursorMaxId, parseLinkHeader, paginated } from "./pagination";
 
 describe("parseLinkHeader", () => {
   it("parses next and prev links", () => {
@@ -27,5 +27,14 @@ describe("paginated", () => {
     expect(page.items).toEqual([1, 2]);
     expect(page.next).toBe("/x?page=2");
     expect(page.prev).toBeUndefined();
+  });
+});
+
+describe("cursorMaxId", () => {
+  it("extracts max_id from absolute and relative cursors", () => {
+    expect(cursorMaxId("https://x.test/api/items?max_id=42")).toBe("42");
+    expect(cursorMaxId("/api/items?max_id=43")).toBe("43");
+    expect(cursorMaxId("/api/items")).toBeUndefined();
+    expect(cursorMaxId(undefined)).toBeUndefined();
   });
 });

@@ -155,6 +155,56 @@ async fn enqueue_one(
     Ok(())
 }
 
+/// Terminally cancel every still-pending delivery of one activity.
+/// Used when a newer activity makes the queued copy meaningless (for
+/// example `Undo{Follow}` superseding a not-yet-sent `Follow`). This is
+/// not an attempt failure, so `attempts` is left unchanged; `failed` is
+/// simply the ledger's only terminal non-success state.
+pub(crate) async fn cancel_pending_activity_deliveries(
+    db: &sqlx::PgPool,
+    activity_uri: &str,
+    reason: &str,
+) -> Result<u64> {
+    let updated = sqlx::query(
+        "UPDATE deliveries d SET state = 'failed', last_error = $2, updated_at = now() \
+         FROM activities a \
+         WHERE d.activity_id = a.id AND a.activity_id = $1 AND d.state = 'pending'",
+    )
+    .bind(activity_uri)
+    .bind(reason)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(updated)
+}
+
+/// Cancel queued wire copies of every local `Follow` from one actor to
+/// another. `Undo{Follow}` must not race ahead of a still-queued Follow
+/// only for the Follow retry budget to resurrect the relationship after
+/// the withdrawal. Copies already being POSTed cannot be recalled, but
+/// rows not yet claimed are terminally suppressed before the Undo is
+/// published.
+pub(crate) async fn cancel_pending_follow_deliveries(
+    db: &sqlx::PgPool,
+    follower_actor_id: &str,
+    target_actor_id: &str,
+) -> Result<u64> {
+    let updated = sqlx::query(
+        "UPDATE deliveries d SET state = 'failed', \
+             last_error = 'superseded by Undo(Follow)', updated_at = now() \
+         FROM activities a \
+         WHERE d.activity_id = a.id AND d.state = 'pending' \
+           AND a.local AND a.type = 'Follow' \
+           AND a.actor_id = $1 AND a.object_id = $2",
+    )
+    .bind(follower_actor_id)
+    .bind(target_actor_id)
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(updated)
+}
+
 /// Publish an activity through a local account's handler: stores the
 /// activity record and fans out through [`deliver_fn`]. `username` is
 /// the local sender (the resolved handler signs as them).
@@ -480,10 +530,20 @@ pub fn http_client(ctx: &ApContext) -> HttpClient {
 /// interactive lookup) shrink the ureq global timeout instead of
 /// letting one slow origin stall the request past it.
 pub fn http_client_with_timeout(ctx: &ApContext, timeout: std::time::Duration) -> HttpClient {
+    http_client_core_with_timeout(&ctx.core, timeout)
+}
+
+/// [`http_client_with_timeout`] for callers that only hold the shared
+/// core — inbound group Announce trust fetches run inside pubby's
+/// synchronous hook, where the outer [`ApContext`] is unavailable.
+pub fn http_client_core_with_timeout(
+    core: &super::ApCore,
+    timeout: std::time::Duration,
+) -> HttpClient {
     let timeout = timeout.min(std::time::Duration::from_secs(
-        ctx.core.config.federation.request_timeout_seconds,
+        core.config.federation.request_timeout_seconds,
     ));
-    if ctx.core.config.federation.allow_private_targets {
+    if core.config.federation.allow_private_targets {
         HttpClient::new_relaxed(timeout)
     } else {
         HttpClient::new(timeout)

@@ -77,7 +77,7 @@ pub struct LocalActor {
     pub username: String,
     /// `{base}/ap/users/{username}`.
     pub actor_id: String,
-    /// Profile URL (`{base}/@{username}`).
+    /// Profile URL (`{base}/@{username}`, or `{base}/c/{username}` for groups).
     pub url: String,
     /// Display name (falls back to username).
     pub display_name: Option<String>,
@@ -85,8 +85,13 @@ pub struct LocalActor {
     pub bio: Option<String>,
     /// `accounts.locked` → `manually_approves_followers`.
     pub locked: bool,
-    /// `accounts.bot` → `Service` actor type.
+    /// `accounts.bot` → `Service` actor type when the row is a plain
+    /// `Person` (groups/applications keep their explicit type).
     pub bot: bool,
+    /// `accounts.actor_type` — the authoritative local actor type.
+    pub actor_type: String,
+    /// `accounts.discoverable` → the actor document flag.
+    pub discoverable: bool,
     /// Avatar storage key or remote URL for `icon` (remote wins).
     pub avatar_path: Option<String>,
     /// Remote avatar URL, if any.
@@ -115,7 +120,8 @@ pub async fn load_local_actor(pool: &PgPool, username: &str) -> Result<Option<Lo
     let row = sqlx::query(
         r#"
         SELECT a.id, a.username, a.actor_id, a.url, a.display_name, a.bio,
-               a.locked, a.bot, a.avatar_path, a.avatar_remote_url,
+               a.locked, a.bot, a.actor_type, a.discoverable,
+               a.avatar_path, a.avatar_remote_url,
                a.banner_path, a.banner_remote_url,
                a.profile_fields, a.private_key_pem, a.ed25519_private_key_pem,
                t.actor_id AS moved_to
@@ -150,6 +156,8 @@ pub async fn load_local_actor(pool: &PgPool, username: &str) -> Result<Option<Lo
         bio: r.get("bio"),
         locked: r.get("locked"),
         bot: r.get("bot"),
+        actor_type: r.get("actor_type"),
+        discoverable: r.get("discoverable"),
         avatar_path: r.get("avatar_path"),
         avatar_remote_url: r.get("avatar_remote_url"),
         banner_path: r.get("banner_path"),
@@ -222,7 +230,16 @@ pub async fn provision_local_conn(
     let inbox = format!("{actor_id}/inbox");
     let shared_inbox = format!("{}/ap/inbox", base_url.trim_end_matches('/'));
     let outbox = format!("{actor_id}/outbox");
-    let profile_url = format!("{}/@{username}", base_url.trim_end_matches('/'));
+    let actor_type: String = sqlx::query_scalar("SELECT actor_type FROM accounts WHERE id = $1")
+        .bind(account_db_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .unwrap_or_else(|| "Person".to_string());
+    let profile_url = if actor_type == "Group" {
+        format!("{}/c/{username}", base_url.trim_end_matches('/'))
+    } else {
+        format!("{}/@{username}", base_url.trim_end_matches('/'))
+    };
 
     let (private_key, public_key) = generate_rsa_keypair(2048)
         .map_err(|e| crate::Error::Internal(format!("keygen failed: {e}")))?;
@@ -230,12 +247,15 @@ pub async fn provision_local_conn(
         .map_err(|e| crate::Error::Internal(format!("public key export failed: {e}")))?;
     let private_pem = export_private_key_pem(&private_key)
         .map_err(|e| crate::Error::Internal(format!("private key export failed: {e}")))?;
+    let ed25519_pem = export_ed25519_private_key_pem(&generate_ed25519_key())
+        .map_err(|e| crate::Error::Internal(format!("ed25519 key export failed: {e}")))?;
 
     let updated = sqlx::query(
         r#"
         UPDATE accounts SET
             actor_id = $2, url = $3, inbox = $4, shared_inbox = $5,
             outbox_url = $6, public_key = $7, private_key_pem = $8,
+            ed25519_private_key_pem = $9,
             updated_at = now()
         WHERE id = $1 AND private_key_pem IS NULL
         "#,
@@ -248,6 +268,7 @@ pub async fn provision_local_conn(
     .bind(&outbox)
     .bind(&public_pem)
     .bind(&private_pem)
+    .bind(&ed25519_pem)
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -401,13 +422,20 @@ fn actor_config(
         })
         .unwrap_or_default();
     cfg.actor_path = actor_path.to_string();
-    cfg.actor_type = if actor.bot {
-        "Service".to_string()
-    } else if username == INSTANCE_USERNAME {
+    cfg.actor_type = if username == INSTANCE_USERNAME {
         "Application".to_string()
+    } else if actor.actor_type == "Person" && actor.bot {
+        "Service".to_string()
     } else {
-        "Person".to_string()
+        actor.actor_type.clone()
     };
+    cfg.discoverable = actor.discoverable;
+    if cfg.actor_type == "Group" {
+        cfg.attributed_to = Some(format!(
+            "{}{actor_path}/collections/moderators",
+            base_url.trim_end_matches('/')
+        ));
+    }
     cfg.manually_approves_followers = actor.locked;
     cfg.url = Some(actor.url.clone());
     cfg.liked = Some(format!("{}/liked", actor.actor_id));

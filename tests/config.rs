@@ -199,13 +199,22 @@ fn remote_context_defaults_and_env_override() {
     assert_eq!(config.remote_context.liker_page_cache_ttl_seconds, 300);
     assert_eq!(config.remote_context.retention_days, 30);
     assert_eq!(config.remote_context.prune_batch, 500);
+    assert_eq!(config.remote_context.thread_refresh_schedule, None);
 
     Jail::expect_with(|jail| {
         jail.set_env("YONDER_REMOTE_CONTEXT__DESCENDANT_DEPTH", "3");
         jail.set_env("YONDER_REMOTE_CONTEXT__QUICK_MAX_FETCHES", "7");
+        jail.set_env(
+            "YONDER_REMOTE_CONTEXT__THREAD_REFRESH_SCHEDULE",
+            "7 * * * *",
+        );
         let config = Config::load(Some(&jail.directory().join("nope.toml"))).expect("load");
         assert_eq!(config.remote_context.descendant_depth, 3);
         assert_eq!(config.remote_context.quick_max_fetches, 7);
+        assert_eq!(
+            config.remote_context.thread_refresh_schedule.as_deref(),
+            Some("7 * * * *")
+        );
         // Untouched keys keep the defaults.
         assert_eq!(config.remote_context.path_max, 20);
         Ok(())
@@ -324,6 +333,17 @@ fn timelines_limits_must_be_positive() {
         mutate(&mut config);
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn remote_context_path_max_must_be_positive() {
+    let mut config = Config::default();
+    config.remote_context.path_max = 0;
+    let err = config.validate().unwrap_err();
+    assert!(err.to_string().contains("remote_context.path_max"), "{err}");
+
+    config.remote_context.path_max = 1;
+    config.validate().expect("path_max=1 is valid");
 }
 
 #[test]

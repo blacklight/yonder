@@ -288,7 +288,7 @@ async fn reminder_page(
            AND e.status NOT IN ('cancelled','postponed') \
            AND e.start_time IS NOT NULL \
            AND e.start_time > now() \
-           AND e.start_time <= now() + make_interval(mins => $1) \
+           AND e.start_time <= now() + make_interval(mins => $1::int) \
            AND ($2::timestamptz IS NULL \
                 OR (e.start_time, p.status_id, p.account_id) \
                    > ($2, $3, $4)) \

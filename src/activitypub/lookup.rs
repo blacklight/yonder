@@ -45,6 +45,140 @@ pub(crate) async fn resolve_actor_url(
     Ok((url != fallback).then_some(url))
 }
 
+/// Fetch the WebFinger JRD `links` array for `resource` on `domain` —
+/// blocking, SSRF-guarded, `None` on any failure. pubby's one-shot
+/// helper collapses the links into a single href, so the group-aware
+/// resolution below needs the raw array to discriminate between
+/// multiple `rel=self` links.
+fn webfinger_links(
+    client: &pubby_sdk::http::HttpClient,
+    domain: &str,
+    resource: &str,
+) -> Option<Vec<Value>> {
+    let encoded: String = url::form_urlencoded::byte_serialize(resource.as_bytes()).collect();
+    let url = format!("https://{domain}/.well-known/webfinger?resource={encoded}");
+    if !pubby_sdk::http::is_safe_outbound_url(&url) {
+        return None;
+    }
+    let headers: HashMap<String, String> =
+        [("Accept".to_string(), "application/jrd+json".to_string())]
+            .into_iter()
+            .collect();
+    let resp = client.get(&url, &headers).ok()?;
+    if !resp.is_success() {
+        return None;
+    }
+    let data = resp.json().ok()?;
+    data.get("links")?.as_array().cloned()
+}
+
+/// Whether a WebFinger link's `properties` mark it as a Group actor —
+/// the only machine-readable signal available when one acct serves
+/// both a user and a community (the Lemmy user/community collision).
+fn link_marks_group(link: &Value) -> bool {
+    const AS_TYPE: &str = "https://www.w3.org/ns/activitystreams#type";
+    link.get("properties")
+        .and_then(|p| p.as_object())
+        .is_some_and(|props| {
+            props
+                .iter()
+                .any(|(k, v)| v.as_str() == Some("Group") && (k == "type" || k == AS_TYPE))
+        })
+}
+
+/// The `rel=self` ActivityPub links of a WebFinger `links` array as
+/// `(href, group-marked)` pairs in document order.
+fn self_links(links: &[Value]) -> Vec<(String, bool)> {
+    links
+        .iter()
+        .filter_map(|link| {
+            let is_self = link.get("rel").and_then(|v| v.as_str()) == Some("self");
+            let is_ap = link
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.starts_with("application/"));
+            let href = link
+                .get("href")
+                .and_then(|v| v.as_str())
+                .filter(|h| !h.is_empty())?;
+            (is_self && is_ap).then(|| (href.to_string(), link_marks_group(link)))
+        })
+        .collect()
+}
+
+/// Select the actor href from the bang-form and plain WebFinger link
+/// sets. Only group-marked `rel=self` links are ever bound, on either
+/// resource: an unmarked link is indistinguishable from the same-named
+/// user, and binding it would recreate the collision this resolution
+/// path exists to avoid — a `!group@domain` query must never resolve
+/// to a person. The cost of failing closed is that group actors on
+/// servers which emit no `type` property marker (pre-2023 Lemmy and
+/// group software that never adopted the convention) are unreachable
+/// through `!` resolution; their canonical URLs still resolve through
+/// the ordinary URL lookup path.
+fn choose_group_actor_url(
+    bang_links: Option<&[Value]>,
+    plain_links: Option<&[Value]>,
+) -> Option<String> {
+    [bang_links, plain_links]
+        .into_iter()
+        .flatten()
+        .flat_map(self_links)
+        .find(|(_, group)| *group)
+        .map(|(href, _)| href)
+}
+
+/// Apply the two-resource group resolution policy to WebFinger link
+/// sets returned by `links_for`. Keeping the sequencing in a pure
+/// helper lets tests exercise the same bang-then-plain fallback the
+/// network path uses, including the refusal to bind an unmarked user
+/// returned for a bang resource.
+fn select_group_actor_url(
+    username: &str,
+    domain: &str,
+    mut links_for: impl FnMut(&str) -> Option<Vec<Value>>,
+) -> Option<String> {
+    let bang = format!("acct:!{username}@{domain}");
+    let bang_links = links_for(&bang);
+    if let Some(href) = choose_group_actor_url(bang_links.as_deref(), None) {
+        return Some(href);
+    }
+    let plain = format!("acct:{username}@{domain}");
+    let plain_links = links_for(&plain);
+    choose_group_actor_url(None, plain_links.as_deref())
+}
+
+/// Group-aware variant of [`resolve_actor_url`] — use when the caller
+/// knows the acct is meant to name a community (a `!`-prefixed search
+/// or mention, or a group-only search). Resolution first tries the
+/// Threadiverse community resource form `acct:!name@domain`, which is
+/// how Lemmy/PieFed disambiguate a community from a same-named user;
+/// the plain `acct:name@domain` fallback then applies the same rule.
+/// Both resources bind only `rel=self` links whose properties mark
+/// them as a Group actor — an unmarked link is never bound, since it
+/// is indistinguishable from the same-named user. Like the plain
+/// path, `None` is a genuine miss — no fabricated profile URL is ever
+/// returned.
+pub(crate) async fn resolve_group_actor_url(
+    ap: Option<&ApContext>,
+    username: &str,
+    domain: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<String>> {
+    let Some(ap) = ap else {
+        return Ok(None);
+    };
+    let http = super::delivery::http_client_with_timeout(ap, timeout);
+    let username = username.to_string();
+    let domain = domain.to_string();
+    Ok(sync_call(move || {
+        select_group_actor_url(&username, &domain, |resource| {
+            webfinger_links(&http, &domain, resource)
+        })
+    })
+    .await)
+}
+
 /// The `accounts.id` of the *local* account `actor_url` identifies when
 /// its origin is this instance — `/ap/users/{name}` and `/@{name}` bind
 /// that user, `/ap/actor` the instance actor. `Ok(None)` for non-local
@@ -68,29 +202,43 @@ pub(crate) async fn self_actor_account(
         return Ok(None);
     }
     let path = parsed.path().trim_end_matches('/');
-    let username = match path {
-        "/ap/actor" => Some(super::actors::INSTANCE_USERNAME),
+    // `(username, group_only)` — a `/c/` URL only binds group accounts,
+    // so the lookup below adds an `actor_type` restriction for it.
+    let extracted = match path {
+        "/ap/actor" => Some((super::actors::INSTANCE_USERNAME, false)),
         _ => path
             .strip_prefix("/ap/users/")
             .filter(|u| !u.is_empty() && !u.contains('/'))
+            .map(|u| (u, false))
             .or_else(|| {
                 path.strip_prefix("/@")
                     .and_then(|u| u.split('@').next())
                     .filter(|u| !u.is_empty() && !u.contains('/'))
+                    .map(|u| (u, false))
+            })
+            .or_else(|| {
+                path.strip_prefix("/c/")
+                    .filter(|u| !u.is_empty() && !u.contains('/'))
+                    .map(|u| (u, true))
             }),
     };
-    let Some(username) = username else {
+    let Some((username, group_only)) = extracted else {
         return Err(Error::Validation(format!(
             "self-domain URL is not an actor: {actor_url}"
         )));
     };
-    match sqlx::query_scalar::<_, i64>(
+    let sql = if group_only {
         "SELECT id FROM accounts \
-         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL",
-    )
-    .bind(username)
-    .fetch_optional(db)
-    .await?
+         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL \
+           AND actor_type = 'Group'"
+    } else {
+        "SELECT id FROM accounts \
+         WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL"
+    };
+    match sqlx::query_scalar::<_, i64>(sql)
+        .bind(username)
+        .fetch_optional(db)
+        .await?
     {
         Some(id) => Ok(Some(id)),
         None => Err(Error::NotFound(format!("local actor {actor_url}"))),
@@ -318,8 +466,13 @@ pub(crate) struct FetchedDoc {
 pub(crate) enum RemoteFetch {
     /// 2xx with a parseable JSON body.
     Doc(FetchedDoc),
-    /// 404/410, or the URL can never be fetched (SSRF guard) —
-    /// retrying won't help.
+    /// 410 — the origin explicitly deleted the object. Kept distinct
+    /// from 404 because 404 can also mean "not visible to this
+    /// fetcher" for audience-restricted objects. The final URL lets
+    /// callers verify redirects did not leave the object origin.
+    Deleted { final_url: String },
+    /// 404, or the URL can never be fetched (SSRF guard, dead host) —
+    /// retrying won't help, but this is not proof of deletion.
     Gone,
     /// 429 — the remote is throttling us. Callers that retry inline
     /// (outbox sync) back off first; everything else can treat it like
@@ -361,8 +514,8 @@ pub(crate) fn unreachable_host_error(e: &ActivityPubError) -> bool {
 /// too. `RemoteFetch::Failed` when the instance actor lacks key
 /// material or signing fails.
 pub(crate) async fn fetch_remote_object_detailed(ap: &ApContext, url: &str) -> Result<RemoteFetch> {
-    fetch_remote_object_detailed_bounded(
-        ap,
+    fetch_remote_object_detailed_core(
+        &ap.core,
         url,
         std::time::Duration::from_secs(ap.core.config.federation.request_timeout_seconds),
     )
@@ -378,7 +531,18 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<RemoteFetch> {
-    let actor = super::actors::load_local_actor(&ap.core.db, super::actors::INSTANCE_USERNAME)
+    fetch_remote_object_detailed_core(&ap.core, url, timeout).await
+}
+
+/// Signed GET for callers that only hold [`super::ApCore`]. The key ids
+/// are derived from the canonical instance actor URI rather than the
+/// multi-handler mirror, so the wire identity is identical.
+pub(crate) async fn fetch_remote_object_detailed_core(
+    core: &super::ApCore,
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<RemoteFetch> {
+    let actor = super::actors::load_local_actor(&core.db, super::actors::INSTANCE_USERNAME)
         .await?
         .ok_or_else(|| Error::Internal("instance actor missing".to_string()))?;
     let Some(pem) = &actor.private_key_pem else {
@@ -392,7 +556,8 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
     // URI as the `self` link, and remote instances (Mastodon
     // authorized_fetch) reject a keyId that dereferences to a *different*
     // actor URI than the WebFinger loopback returns.
-    let key_id = ap.multi.instance.key_id.clone();
+    let instance_actor_id = format!("{}/ap/actor", core.base_url.trim_end_matches('/'));
+    let key_id = format!("{instance_actor_id}#main-key");
     let ed25519 = actor
         .ed25519_private_key_pem
         .as_deref()
@@ -400,12 +565,12 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
         .transpose()
         .map_err(|e| Error::Validation(format!("invalid instance ed25519 key: {e}")))?
         .map(|key| pubby_sdk::crypto::Ed25519Identity {
-            key_id: format!("{}#ed25519-key", ap.multi.instance.actor_id),
+            key_id: format!("{instance_actor_id}#ed25519-key"),
             key,
         });
-    let user_agent = ap.core.config.federation.user_agent.clone();
-    let scheme = ap.core.config.federation.signature_scheme.into();
-    let http = super::delivery::http_client_with_timeout(ap, timeout);
+    let user_agent = core.config.federation.user_agent.clone();
+    let scheme = core.config.federation.signature_scheme.into();
+    let http = super::delivery::http_client_core_with_timeout(core, timeout);
     let url = url.to_string();
     Ok(sync_call(move || {
         let base_headers: HashMap<String, String> = [
@@ -451,8 +616,14 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
                     RemoteFetch::Failed
                 }
             },
-            Ok(resp) if resp.status == 404 || resp.status == 410 => {
-                tracing::debug!(status = resp.status, url = %url, "remote object gone");
+            Ok(resp) if resp.status == 410 => {
+                tracing::debug!(status = resp.status, url = %url, "remote object deleted");
+                RemoteFetch::Deleted {
+                    final_url: resp.final_url,
+                }
+            }
+            Ok(resp) if resp.status == 404 => {
+                tracing::debug!(status = resp.status, url = %url, "remote object not found");
                 RemoteFetch::Gone
             }
             Ok(resp) if resp.status == 429 => {
@@ -464,8 +635,8 @@ pub(crate) async fn fetch_remote_object_detailed_bounded(
                 RemoteFetch::Failed
             }
             Err(e) => {
-                // The SSRF guard's refusal is permanent — the URL can
-                // never be fetched, same as a 410 on the wire.
+                // The SSRF guard's refusal is permanent — retrying can
+                // never fetch the URL, though this is not deletion proof.
                 if super::delivery::permanent_delivery_error(&e) || unreachable_host_error(&e) {
                     tracing::warn!(error = %e, url = %url, "remote object unfetchable");
                     RemoteFetch::Gone
@@ -503,6 +674,181 @@ mod tests {
         ] {
             assert!(unreachable_host_error(&transport(m)), "{m}");
         }
+    }
+
+    #[test]
+    fn group_resolution_prefers_group_marked_properties() {
+        let links = vec![
+            serde_json::json!({
+                "rel": "self",
+                "type": "application/activity+json",
+                "href": "https://lemmy.example/u/shared"
+            }),
+            serde_json::json!({
+                "rel": "self",
+                "type": "application/activity+json",
+                "href": "https://lemmy.example/c/shared",
+                "properties": {"https://www.w3.org/ns/activitystreams#type": "Group"}
+            }),
+        ];
+        assert_eq!(
+            choose_group_actor_url(None, Some(&links)).as_deref(),
+            Some("https://lemmy.example/c/shared")
+        );
+    }
+
+    #[test]
+    fn group_resolution_rejects_an_unmarked_bang_user_link() {
+        let person_only = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/u/shared"
+        })];
+        assert_eq!(
+            choose_group_actor_url(Some(&person_only), None),
+            None,
+            "a server that ignores the bang sigil must not bind the user"
+        );
+        let group = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/c/shared",
+            "properties": {"https://www.w3.org/ns/activitystreams#type": "Group"}
+        })];
+        assert_eq!(
+            choose_group_actor_url(Some(&group), None).as_deref(),
+            Some("https://lemmy.example/c/shared")
+        );
+    }
+
+    #[test]
+    fn group_resolution_falls_through_an_unmarked_bang_response() {
+        let person = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/u/shared"
+        })];
+        let group = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/c/shared",
+            "properties": {"https://www.w3.org/ns/activitystreams#type": "Group"}
+        })];
+        let mut queried = Vec::new();
+        let resolved = select_group_actor_url("shared", "lemmy.example", |resource| {
+            queried.push(resource.to_string());
+            if resource.starts_with("acct:!") {
+                Some(person.clone())
+            } else {
+                Some(group.clone())
+            }
+        });
+        assert_eq!(resolved.as_deref(), Some("https://lemmy.example/c/shared"));
+        assert_eq!(
+            queried,
+            vec!["acct:!shared@lemmy.example", "acct:shared@lemmy.example"]
+        );
+    }
+
+    #[test]
+    fn group_resolution_stops_at_a_group_marked_bang_response() {
+        let group = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/c/shared",
+            "properties": {"https://www.w3.org/ns/activitystreams#type": "Group"}
+        })];
+        let mut queried = Vec::new();
+        let resolved = select_group_actor_url("shared", "lemmy.example", |resource| {
+            queried.push(resource.to_string());
+            Some(group.clone())
+        });
+        assert_eq!(resolved.as_deref(), Some("https://lemmy.example/c/shared"));
+        assert_eq!(queried, vec!["acct:!shared@lemmy.example"]);
+    }
+
+    #[test]
+    fn group_resolution_rejects_a_user_only_plain_response() {
+        // Review-09 W-A: the bang resource misses (404) and the plain
+        // resource serves only the same-named user. Binding that user
+        // for a `!`-intent query would recreate the user/community
+        // collision, so resolution must fail closed instead.
+        let person = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://lemmy.example/u/shared",
+            "properties": {"https://www.w3.org/ns/activitystreams#type": "Person"}
+        })];
+        let mut queried = Vec::new();
+        let resolved = select_group_actor_url("shared", "lemmy.example", |resource| {
+            queried.push(resource.to_string());
+            if resource.starts_with("acct:!") {
+                None
+            } else {
+                Some(person.clone())
+            }
+        });
+        assert_eq!(resolved, None, "group intent must never bind a user");
+        assert_eq!(
+            queried,
+            vec!["acct:!shared@lemmy.example", "acct:shared@lemmy.example"]
+        );
+    }
+
+    #[test]
+    fn group_resolution_rejects_an_unmarked_plain_link_even_when_alone() {
+        // A single unmarked link is indistinguishable from a user — a
+        // host that emits no type properties offers no evidence the
+        // actor is a community, so group intent fails closed here too.
+        let unmarked = vec![serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://old.example/c/shared"
+        })];
+        assert_eq!(choose_group_actor_url(None, Some(&unmarked)), None);
+    }
+
+    #[test]
+    fn self_links_ignore_non_self_and_non_activitypub_links() {
+        let links = vec![
+            serde_json::json!({
+                "rel": "http://webfinger.net/rel/profile-page",
+                "type": "text/html",
+                "href": "https://lemmy.example/c/shared"
+            }),
+            serde_json::json!({
+                "rel": "self",
+                "type": "text/html",
+                "href": "https://lemmy.example/c/shared.html"
+            }),
+            serde_json::json!({"rel": "self", "type": "application/activity+json"}),
+        ];
+        assert!(self_links(&links).is_empty());
+    }
+
+    #[test]
+    fn link_marks_group_needs_a_type_key() {
+        let link = serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://x.example/c/a",
+            "properties": {"https://schema.org/name": "Group"}
+        });
+        assert!(!link_marks_group(&link), "a non-type key must not mark");
+        let link = serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://x.example/c/a",
+            "properties": {"https://x.example/foo_type": "Group"}
+        });
+        assert!(!link_marks_group(&link), "a suffix-only key must not mark");
+        let link = serde_json::json!({
+            "rel": "self",
+            "type": "application/activity+json",
+            "href": "https://x.example/c/a",
+            "properties": {"type": "Group"}
+        });
+        assert!(link_marks_group(&link));
     }
 
     #[test]

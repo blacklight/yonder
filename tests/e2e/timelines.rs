@@ -1243,6 +1243,7 @@ async fn remote_create_redelivery_does_not_restream() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(yonder::posts::remote::handle(&core, &activity, &activity.to_json()).await);
     // The same Create delivered again (relay retry, second inbox).
@@ -1444,6 +1445,7 @@ async fn remote_math_formulas_render_and_update() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
 
     let create = activity("Create", "<p>remote $x^2$ math</p>", None);
@@ -1659,6 +1661,7 @@ async fn remote_poll_answers_are_tallied_not_stored_as_replies() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     for (id, title) in [("v1", "b"), ("v2", "a")] {
         let activity = vote(id, title);
@@ -1705,6 +1708,7 @@ async fn ingest_create(core: &yonder::activitypub::ApCore, id: &str, object: Val
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     assert!(
         yonder::posts::remote::handle(core, &activity, &activity.to_json()).await,
@@ -1997,6 +2001,7 @@ async fn remote_update_streams_status_update() {
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let create = activity("Create", "<p>original</p>", None);
     assert!(yonder::posts::remote::handle(&core, &create, &create.to_json()).await);

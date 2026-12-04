@@ -13,6 +13,11 @@ import {
   authorizeFollowRequest,
   rejectFollowRequest,
 } from "@/api/followRequests";
+import {
+  authorizeGroupFollowRequest,
+  listGroups,
+  rejectGroupFollowRequest,
+} from "@/api/groups";
 import type { Account, Notification } from "@/api/entities";
 import Avatar from "@/components/ui/Avatar.vue";
 import EmojiText from "@/components/ui/EmojiText.vue";
@@ -34,6 +39,11 @@ const { t } = useI18n();
 const store = useNotificationsStore();
 const auth = useAuthStore();
 const confirming = ref(false);
+
+const moderatesGroup = ref(false);
+const followRequestsVisible = computed(
+  () => auth.account?.locked === true || moderatesGroup.value,
+);
 
 // Statuses embedded in notifications stay live: an edit refreshes
 // the row; a delete drops the notification that referenced it
@@ -59,23 +69,26 @@ const tabs = computed(() =>
     Object.keys(FILTERS).filter(
       (f) =>
         (f !== "reports" || auth.isStaff) &&
-        (f !== "follow_requests" || auth.account?.locked === true),
+        (f !== "follow_requests" || followRequestsVisible.value),
     ) as NotificationFilter[]
   ).map((f) => ({ key: f, label: t(`notifications.filter.${f}`) })),
 );
-watch(
-  () => auth.account?.locked,
-  (locked) => {
-    if (locked !== true && store.activeFilter === "follow_requests") {
-      store.setFilter("all");
-    }
-  },
-);
+watch(followRequestsVisible, (visible) => {
+  if (!visible && store.activeFilter === "follow_requests") {
+    store.setFilter("all");
+  }
+});
 const actionError = ref<string | null>(null);
 const acting = ref<Set<string>>(new Set());
-
 function displayName(a: Account | null): string {
   return a?.display_name || a?.acct || "";
+}
+
+function groupTargetLink(n: Notification): string | null {
+  return (n.type === "group_follow" || n.type === "group_follow_request") &&
+    n.target?.acct
+    ? `/c/${encodeURIComponent(n.target.acct)}`
+    : null;
 }
 
 function reportLink(n: Notification): string | null {
@@ -90,7 +103,13 @@ async function act(n: Notification, action: "authorize" | "reject") {
   acting.value = new Set(acting.value).add(n.id);
   try {
     if (!n.account) return;
-    if (action === "authorize") await authorizeFollowRequest(n.account.id);
+    if (n.type === "group_follow_request") {
+      if (!n.target) return;
+      if (action === "authorize")
+        await authorizeGroupFollowRequest(n.target.id, n.account.id);
+      else await rejectGroupFollowRequest(n.target.id, n.account.id);
+    } else if (action === "authorize")
+      await authorizeFollowRequest(n.account.id);
     else await rejectFollowRequest(n.account.id);
   } catch (e) {
     // 404 = already handled elsewhere — still dismiss the row.
@@ -188,6 +207,16 @@ onMounted(() => {
     );
   }
   void store.fetchPage(true);
+  // Group follow requests are actionable by moderators even when their
+  // personal account is unlocked. One row is enough to establish that
+  // the viewer moderates at least one community.
+  if (auth.token) {
+    void listGroups({ scope: "mine", limit: 1 })
+      .then((page) => {
+        moderatesGroup.value = page.items.length > 0;
+      })
+      .catch(() => {});
+  }
   // Rows may already be loaded (back-navigation) — the watcher only
   // fires on length changes, so seed the observation pass here.
   observeRows();
@@ -257,6 +286,17 @@ onUnmounted(() => {
                       :emojis="n.account.emojis"
                   /></router-link>
                 </template>
+                <template #group>
+                  <router-link
+                    v-if="n.target && groupTargetLink(n)"
+                    :to="groupTargetLink(n)!"
+                    class="notif-name"
+                    ><EmojiText
+                      :text="displayName(n.target)"
+                      :emojis="n.target.emojis"
+                  /></router-link>
+                  <span v-else />
+                </template>
               </I18nT>
               <router-link
                 v-if="n.type === 'move' && n.target"
@@ -296,7 +336,14 @@ onUnmounted(() => {
           </button>
         </div>
         <StatusCard v-if="n.status" :status="n.status" />
-        <div v-if="n.type === 'follow_request' && n.account" class="fr-actions">
+        <div
+          v-if="
+            (n.type === 'follow_request' ||
+              n.type === 'group_follow_request') &&
+            n.account
+          "
+          class="fr-actions"
+        >
           <Button
             size="sm"
             :loading="acting.has(n.id)"

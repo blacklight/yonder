@@ -24,6 +24,7 @@ pub mod events;
 pub mod featured_tags;
 pub mod filters;
 pub mod follow_requests;
+pub mod groups;
 pub mod instance;
 pub mod interactions;
 pub mod invites;
@@ -42,6 +43,7 @@ pub mod sessions;
 pub mod settings;
 pub mod statuses;
 pub mod tags;
+pub mod threads;
 pub mod timelines;
 pub mod tokens;
 pub mod transfer;
@@ -92,6 +94,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/accounts/verify_email",
             post(accounts::verify_email),
+        )
+        .route(
+            "/api/v1/accounts/password_reset",
+            post(accounts::redeem_password_reset),
         )
         .route(
             "/api/v1/accounts/verify_credentials",
@@ -427,6 +433,90 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/yonder/statuses/{id}/history",
             get(transfer::status_history),
         )
+        // Threadiverse groups (Section 8). Creation carries its own
+        // tight bucket; only the follow-request decisions use the
+        // ordinary relation bucket below — the remaining group mutations
+        // (patch/delete, imagery, moderator add/remove) are unbucketed,
+        // matching the `update_credentials` precedent for owner-driven
+        // federation writes. Two declarations for one path:
+        // `route_layer` covers every method on the route, and the
+        // creation bucket must not throttle directory reads.
+        .route(
+            "/api/v1/yonder/groups",
+            post(groups::create_group).route_layer(ratelimit::layer(state, "groups_create")),
+        )
+        .route("/api/v1/yonder/groups", get(groups::list_groups))
+        .route(
+            "/api/v1/yonder/groups/{id}",
+            get(groups::show_group).delete(groups::delete_group),
+        )
+        // Group profile editing accepts avatar+header multipart uploads;
+        // mirror update_credentials: disable Multipart's own 2 MiB
+        // default and enforce the two-upload cap at the route boundary.
+        .route(
+            "/api/v1/yonder/groups/{id}",
+            axum::routing::patch(groups::update_group)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize * 2 + 64 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/avatar",
+            post(groups::upload_avatar)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize + 32 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/header",
+            post(groups::upload_header)
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().media.max_avatar_size as usize + 32 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/moderators",
+            get(groups::list_moderators).post(groups::add_moderator),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/moderators/{account_id}",
+            axum::routing::delete(groups::remove_moderator),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/transfer",
+            post(groups::transfer_ownership),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests",
+            get(groups::follow_requests),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/authorize",
+            post(groups::authorize_follow_request).route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/reject",
+            post(groups::reject_follow_request).route_layer(ratelimit::layer(state, "relation")),
+        )
+        // Thread subscriptions (Section 12) — reads behave like
+        // timelines, mutations like relationship writes.
+        .route(
+            "/api/v1/yonder/threads",
+            get(threads::list_subscribed).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/thread_subscription",
+            get(threads::state).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/thread_subscription",
+            post(threads::subscribe)
+                .delete(threads::unsubscribe)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
         .route("/api/v1/yonder/events/{id}/ics", get(events::event_ics))
         // Section 11 RSVP + organizer management — dedicated
         // `events_rsvp` bucket (RSVP fan-out can be chatty).
@@ -556,6 +646,12 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/statuses/{id}/favourite",
             axum::routing::post(interactions::favourite)
+                .route_layer(ratelimit::layer(state, "status")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/downvote",
+            axum::routing::post(interactions::downvote)
+                .delete(interactions::undownvote)
                 .route_layer(ratelimit::layer(state, "status")),
         )
         .route(
@@ -1004,6 +1100,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     accounts::verify_credentials,
     accounts::update_credentials,
     accounts::verify_email,
+    accounts::redeem_password_reset,
     accounts::get_account,
     accounts::account_statuses,
     apps::create_app,
@@ -1078,6 +1175,8 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     statuses::unmute_conversation,
     interactions::favourite,
     interactions::unfavourite,
+    interactions::downvote,
+    interactions::undownvote,
     interactions::favourites_list,
     interactions::favourited_by,
     interactions::reblog,
@@ -1241,6 +1340,24 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     admin_domain_blocks::delete_block,
     admin_domain_blocks::export_csv,
     admin_domain_blocks::import_csv,
+    groups::list_groups,
+    groups::create_group,
+    groups::show_group,
+    groups::update_group,
+    groups::delete_group,
+    groups::upload_avatar,
+    groups::upload_header,
+    groups::list_moderators,
+    groups::add_moderator,
+    groups::remove_moderator,
+    groups::transfer_ownership,
+    groups::follow_requests,
+    groups::authorize_follow_request,
+    groups::reject_follow_request,
+    threads::subscribe,
+    threads::state,
+    threads::unsubscribe,
+    threads::list_subscribed,
     events::event_ics,
     events::event_rsvp,
     events::event_invitees,

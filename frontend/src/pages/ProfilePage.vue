@@ -43,6 +43,7 @@ import { useAuthStore } from "@/stores/auth";
 import { useComposeStore } from "@/stores/compose";
 import { useInstanceStore } from "@/stores/instance";
 import { useToastsStore } from "@/stores/toasts";
+import ActorHero from "@/components/ui/ActorHero.vue";
 import Avatar from "@/components/ui/Avatar.vue";
 import EmojiText from "@/components/ui/EmojiText.vue";
 import Button from "@/components/ui/Button.vue";
@@ -509,6 +510,13 @@ async function resolve(): Promise<void> {
       state.value = "not-found";
       return;
     }
+    // Group actors have their canonical surface under `/c/…`; an
+    // `/@group` URL still resolves (Mastodon compatibility) but lands
+    // on the channel/forum presentation immediately.
+    if (a.group) {
+      await router.replace(`/c/${encodeURIComponent(a.acct)}`);
+      return;
+    }
     // Mastodon-style moved presentation: the old profile stays
     // rendered (with a destination banner) rather than auto-following
     // the `moved` chain — explicit navigation to the target is the
@@ -895,78 +903,54 @@ watch([showReplies, showBoosts], () => {
       <router-link to="/login">{{ t("nav.signIn") }}</router-link>
     </div>
     <template v-else-if="account">
-      <header class="profile__header">
-        <div v-if="movedTarget" class="profile__moved">
-          <p class="profile__moved-lead">
-            {{
-              t("profile.movedIndication", {
-                name: account.display_name || account.username,
-              })
-            }}
-          </p>
-          <div class="profile__moved-target">
-            <Avatar
-              :src="movedAvatar"
-              :name="movedTarget.display_name || movedTarget.username"
-            />
-            <div class="profile__moved-id">
-              <EmojiText
-                class="profile__moved-name"
-                :text="movedTarget.display_name || movedTarget.username"
-                :emojis="movedTarget.emojis"
+      <ActorHero
+        :header-url="headerUrl"
+        :avatar-url="avatarUrl"
+        :avatar-name="account.display_name || account.acct"
+        :grayscale="avatarGrayscale"
+        media-viewable
+        :banner-label="t('profile.viewBanner')"
+        :avatar-label="t('profile.viewAvatar')"
+        @open-media="openViewer"
+      >
+        <template #notice>
+          <div v-if="movedTarget" class="profile__moved">
+            <p class="profile__moved-lead">
+              {{
+                t("profile.movedIndication", {
+                  name: account.display_name || account.username,
+                })
+              }}
+            </p>
+            <div class="profile__moved-target">
+              <Avatar
+                :src="movedAvatar"
+                :name="movedTarget.display_name || movedTarget.username"
               />
-              <span class="profile__moved-acct">{{ movedHandle }}</span>
+              <div class="profile__moved-id">
+                <EmojiText
+                  class="profile__moved-name"
+                  :text="movedTarget.display_name || movedTarget.username"
+                  :emojis="movedTarget.emojis"
+                />
+                <span class="profile__moved-acct">{{ movedHandle }}</span>
+              </div>
+              <router-link
+                :to="`/@${movedTarget.acct}`"
+                class="profile__moved-go"
+                >{{ t("profile.goToProfile") }}</router-link
+              >
             </div>
-            <router-link
-              :to="`/@${movedTarget.acct}`"
-              class="profile__moved-go"
-              >{{ t("profile.goToProfile") }}</router-link
-            >
           </div>
-        </div>
-        <p
-          v-else-if="account.moved || account.yonder?.moved_unavailable"
-          class="profile__moved profile__moved--unavailable"
-        >
-          {{ t("profile.movedUnavailable") }}
-        </p>
-        <button
-          v-if="headerUrl"
-          type="button"
-          class="profile__banner-btn"
-          :aria-label="t('profile.viewBanner')"
-          @click="openViewer('header')"
-        >
-          <img
-            :src="headerUrl"
-            class="profile__banner"
-            :class="{ 'profile__avatar--grayscale': avatarGrayscale }"
-            alt=""
-          />
-        </button>
-        <div class="profile__top">
-          <button
-            v-if="avatarUrl"
-            type="button"
-            class="profile__avatar profile__avatar-btn"
-            :aria-label="t('profile.viewAvatar')"
-            @click="openViewer('avatar')"
+          <p
+            v-else-if="account.moved || account.yonder?.moved_unavailable"
+            class="profile__moved profile__moved--unavailable"
           >
-            <Avatar
-              :src="avatarUrl"
-              :name="account.display_name || account.acct"
-              size="lg"
-              :class="{ 'profile__avatar--grayscale': avatarGrayscale }"
-            />
-          </button>
-          <Avatar
-            v-else
-            :name="account.display_name || account.acct"
-            size="lg"
-            class="profile__avatar"
-            :class="{ 'profile__avatar--grayscale': avatarGrayscale }"
-          />
-          <div v-if="!rel?.blocked_by" class="profile__actions">
+            {{ t("profile.movedUnavailable") }}
+          </p>
+        </template>
+        <template #actions>
+          <template v-if="!rel?.blocked_by">
             <router-link
               v-if="isOwn"
               to="/settings/profile"
@@ -1009,8 +993,8 @@ watch([showReplies, showBoosts], () => {
               :label="t('profile.actions')"
               @select="onMenu"
             />
-          </div>
-        </div>
+          </template>
+        </template>
         <h1 class="profile__name">
           <EmojiText
             :text="account.display_name || account.username"
@@ -1157,7 +1141,7 @@ watch([showReplies, showBoosts], () => {
           </div>
           <p class="profile__note-text">{{ rel.note }}</p>
         </div>
-      </header>
+      </ActorHero>
       <div v-if="limitedHidden" class="profile__limited">
         <p>
           <FontAwesomeIcon icon="comment-slash" />
@@ -1357,49 +1341,6 @@ watch([showReplies, showBoosts], () => {
 </template>
 
 <style scoped>
-.profile__banner-btn {
-  display: block;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: pointer;
-}
-.profile__banner {
-  display: block;
-  width: 100%;
-  aspect-ratio: 3 / 1;
-  max-height: 12rem;
-  object-fit: cover;
-  border-radius: var(--radius-lg);
-  background: var(--bg-sunken);
-}
-.profile__top {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  margin-top: var(--space-4);
-}
-.profile__banner-btn + .profile__top {
-  margin-top: calc(-1 * var(--space-7));
-}
-.profile__avatar {
-  flex: none;
-  margin-left: var(--space-2);
-  border: 4px solid var(--bg);
-}
-.profile__avatar-btn {
-  display: inline-flex;
-  padding: 0;
-  border-radius: var(--radius-full);
-  background: none;
-  cursor: pointer;
-}
-.profile__avatar--grayscale {
-  filter: grayscale(1);
-}
 .profile__moved {
   display: block;
   margin: var(--space-2) var(--space-4);
@@ -1452,13 +1393,6 @@ watch([showReplies, showBoosts], () => {
 .profile__moved--unavailable {
   color: var(--text-secondary);
   font-weight: 600;
-}
-.profile__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-2);
 }
 .profile__edit {
   display: inline-flex;

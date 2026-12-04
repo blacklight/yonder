@@ -24,7 +24,8 @@
     "messages": "الرسائل",
     "signUp": "إنشاء حساب",
     "restricted": "بياناتك",
-    "events": "الفعاليات"
+    "events": "الفعاليات",
+    "communities": "المجتمعات"
   },
   "settingsNav": {
     "label": "أقسام الإعدادات",
@@ -452,6 +453,9 @@
     "verify-email": {
       "title": "تأكيد البريد الإلكتروني"
     },
+    "password-reset": {
+      "title": "إعادة تعيين كلمة المرور"
+    },
     "status-boosts": {
       "title": "التعزيزات"
     },
@@ -630,7 +634,11 @@
       "boosts": "التعزيزات",
       "quotes": "الاقتباسات",
       "likes": "الإعجابات"
-    }
+    },
+    "inGroup": "في {group}",
+    "missingBoostTarget": "تعذر تحميل هذا المنشور.",
+    "upvote": "تصويت إيجابي",
+    "downvote": "تصويت سلبي"
   },
   "timeline": {
     "empty": "لا يوجد شيء هنا بعد.",
@@ -654,6 +662,12 @@
     "language": "اللغة",
     "detect": "اكتشاف",
     "visibility": "الرؤية",
+    "groupAudience": "الجمهور في المجتمع",
+    "groupAudience_community": "متابعو المجتمع",
+    "groupAudience_author": "متابعو الكاتب",
+    "groupAudience_combined": "متابعو الكاتب + المجتمع",
+    "groupAudience_localCommunity": "أعضاء المجتمع المحلي",
+    "groupAudience_localInstance": "كامل الخادم المحلي",
     "vis_public": "عام",
     "vis_unlisted": "غير مدرج",
     "vis_private": "المتابعون فقط",
@@ -761,7 +775,18 @@
     "postType_event": "فعالية",
     "eventRescheduleConfirm": "سيؤدي تغيير وقت البدء إلى وضع علامة «معاد جدولتها» على الفعالية. متابعة؟",
     "eventLocSearch": "ابحث عن عنوان…",
-    "eventLocGeoCredit": "البيانات الجيوغرافية © مساهمو OpenStreetMap"
+    "eventLocGeoCredit": "البيانات الجيوغرافية © مساهمو OpenStreetMap",
+    "channel": "القناة",
+    "channelPickerTitle": "اختر قناة",
+    "channelEmpty": "لم يتم العثور على مجتمعات.",
+    "channelChip": "النشر في {group}",
+    "channelRemove": "إزالة القناة",
+    "threadTitlePlaceholder": "عنوان الموضوع",
+    "threadTitle": "عنوان الموضوع",
+    "threadTitleCwPlaceholder": "عنوان الموضوع (أو تحذير المحتوى)",
+    "groupCwTitleHint": "في موضوع مجتمع، يصبح هذا التحذير هو العنوان عندما يكون حقل العنوان فارغاً.",
+    "groupSuggestions": "اقتراحات المجتمعات",
+    "channelSearchPlaceholder": "ابحث في المجتمعات…"
   },
   "moderation": {
     "showResolved": "عرض المحلولة",
@@ -1101,6 +1126,7 @@
   "common": {
     "loading": "جارٍ التحميل…",
     "loadMore": "تحميل المزيد",
+    "retry": "إعادة المحاولة",
     "confirm": "تأكيد",
     "save": "حفظ",
     "delete": "حذف",
@@ -1115,7 +1141,9 @@
     "hashtags": "الوسوم",
     "signInRequired": "سجّل الدخول للبحث في هذا الخادم.",
     "remoteHint": "سجّل الدخول للبحث عن حسابات ومنشورات بعيدة.",
-    "resultTypes": "أنواع نتائج البحث"
+    "resultTypes": "أنواع نتائج البحث",
+    "channel": "قناة",
+    "channelHint": "استخدم !name{'@'}domain للإشارة إلى مجتمع."
   },
   "lists": {
     "empty": "لا يوجد شيء هنا بعد.",
@@ -1150,6 +1178,8 @@
     "type": {
       "follow": "تابعك {name}",
       "follow_request": "طلب {name} متابعتك",
+      "group_follow": "بدأ {name} متابعة {group}",
+      "group_follow_request": "طلب {name} متابعة {group}",
       "mention": "أشار {name} إليك",
       "favourite": "أعجب {name} بمنشورك",
       "reblog": "عزّز {name} منشورك",
@@ -1287,6 +1317,18 @@
     "signIn": "تسجيل الدخول",
     "failed": "رابط التأكيد هذا غير صالح أو منتهي الصلاحية.",
     "failedHint": "إذا انتهت صلاحية الرابط، اطلب من مدير الخادم تأكيد عنوانك أو سجّل مجددًا."
+  },
+  "passwordReset": {
+    "title": "إعادة تعيين كلمة المرور",
+    "hint": "اختر كلمة مرور جديدة لحسابك. يمكن استخدام هذا الرابط مرة واحدة فقط.",
+    "password": "كلمة المرور الجديدة",
+    "confirmPassword": "تأكيد كلمة المرور الجديدة",
+    "tooShort": "يجب أن تتكون كلمة المرور من 8 أحرف على الأقل.",
+    "passwordMismatch": "كلمتا المرور غير متطابقتين.",
+    "submit": "إعادة تعيين كلمة المرور",
+    "success": "تمت إعادة تعيين كلمة المرور. سجّل الدخول بكلمة المرور الجديدة.",
+    "signIn": "تسجيل الدخول",
+    "failed": "رابط إعادة تعيين كلمة المرور هذا غير صالح أو منتهي الصلاحية."
   },
   "footer": {
     "links": "روابط",
@@ -1585,5 +1627,99 @@
     "nearClear": "مسح",
     "nearFailed": "الموقع غير متاح",
     "empty": "لا توجد فعاليات."
+  },
+  "groups": {
+    "title": "المجتمعات",
+    "syntaxHint": "استخدم !name{'@'}domain للإشارة إلى مجتمع.",
+    "empty": "لم يتم العثور على مجتمعات.",
+    "follow": "متابعة",
+    "unfollow": "إلغاء المتابعة",
+    "requested": "طُلب",
+    "notify": "تنبيه",
+    "notificationsOn": "التنبيهات مفعّلة",
+    "members": "{count} أعضاء",
+    "posts": "{count} منشورات",
+    "actions": "إجراءات",
+    "notificationsOff": "إيقاف الإشعارات",
+    "newThread": "موضوع جديد",
+    "forum": "المواضيع",
+    "forumEmpty": "لا توجد مواضيع هنا بعد.",
+    "notFound": "المجتمع غير موجود.",
+    "loadError": "تعذّر تحميل المجتمع.",
+    "search": "ابحث في المجتمعات",
+    "searchPlaceholder": "الاسم أو النطاق…",
+    "tabs": {
+      "communities": "المجتمعات",
+      "threads": "المواضيع",
+      "label": "عروض المجتمعات"
+    },
+    "filters": {
+      "all": "الكل",
+      "subscribed": "المشترك فيها",
+      "local": "هذا الخادم",
+      "mine": "مجتمعاتي",
+      "label": "مرشحات المجتمعات"
+    },
+    "create": {
+      "open": "مجتمع جديد",
+      "title": "إنشاء مجتمع",
+      "username": "اسم المستخدم",
+      "usernameRequired": "اسم المستخدم مطلوب.",
+      "usernameInvalid": "يُسمح فقط بالحروف والأرقام والشرطات السفلية.",
+      "displayName": "الاسم المعروض",
+      "bio": "النبذة",
+      "rules": "القواعد",
+      "locked": "تتطلب العضوية موافقة",
+      "discoverable": "إظهار في الدليل",
+      "postingPolicy": "من يمكنه النشر",
+      "submit": "إنشاء"
+    },
+    "policy": {
+      "anyone": "أي شخص",
+      "members": "الأعضاء",
+      "moderators": "المشرفون"
+    },
+    "threads": {
+      "help": "تجمع المواضيع المتابَعة الردود الجديدة هنا؛ وعند تفعيل التنبيهات تصلك إشعارات بكل رد أيضاً.",
+      "signIn": "سجّل الدخول لرؤية المواضيع التي تتابعها.",
+      "empty": "لا تتابع أي مواضيع بعد.",
+      "untitled": "موضوع بلا عنوان",
+      "notify": "تنبيهات",
+      "inTimeline": "في الخط الزمني الرئيسي"
+    },
+    "settings": {
+      "open": "إعدادات المجتمع",
+      "title": "إعدادات المجتمع",
+      "downvotePolicy": "الأصوات السلبية",
+      "avatar": "الصورة الرمزية",
+      "header": "صورة الترويسة",
+      "moderators": "المشرفون",
+      "remove": "إزالة",
+      "addModerator": "إضافة مشرف بالمعرف",
+      "add": "إضافة",
+      "followRequests": "طلبات المتابعة",
+      "authorize": "قبول",
+      "reject": "رفض"
+    },
+    "downvotes": {
+      "all": "الجميع",
+      "local": "المستخدمون المحليون",
+      "subscribed": "الأعضاء",
+      "disabled": "معطلة"
+    },
+    "transfer": {
+      "open": "نقل الملكية",
+      "title": "نقل الملكية",
+      "help": "سلّم هذا المجتمع إلى حساب محلي آخر. يبقى المالك الحالي مشرفًا.",
+      "newOwner": "المالك الجديد",
+      "confirm": "نقل",
+      "required": "اختر المالك الجديد أولاً."
+    }
+  },
+  "threads": {
+    "follow": "متابعة الموضوع",
+    "following": "الموضوع متابَع",
+    "subscribe": "الاشتراك في التحديثات",
+    "subscribed": "مشترك"
   }
 }

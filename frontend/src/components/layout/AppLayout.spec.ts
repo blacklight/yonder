@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from "vue-router";
 import { i18n } from "@/i18n";
 import { stubRoutes } from "@/test/render";
 import { useAuthStore } from "@/stores/auth";
+import { useInstanceStore } from "@/stores/instance";
 import { useNotificationsStore } from "@/stores/notifications";
 import { useConversationsStore } from "@/stores/conversations";
 import AppLayout from "./AppLayout.vue";
@@ -127,6 +128,24 @@ describe("AppLayout", () => {
     names = labels(layout());
     expect(names).toContain("Administration");
     expect(names).toContain("Moderation");
+  });
+
+  it("shows Communities once the instance entity loads (default on)", async () => {
+    const w = layout();
+    // Hidden while the entity is in flight, so gated surfaces never
+    // flash in before `ensure()` resolves.
+    expect(labels(w)).not.toContain("Communities");
+    await flushPromises();
+    expect(labels(w)).toContain("Communities");
+  });
+
+  it("hides Communities when the instance disables groups", async () => {
+    useInstanceStore().entity = {
+      yonder: { groups_enabled: false },
+    } as never;
+    const w = layout();
+    await flushPromises();
+    expect(labels(w)).not.toContain("Communities");
   });
 
   it("restricted session hides feeds, nav and compose", () => {

@@ -20,17 +20,18 @@ use super::params::{QueryKind, SearchParams};
 pub(crate) fn visibility_clause(viewer: Option<i64>) -> String {
     match viewer {
         None => "s.visibility IN ('public', 'unlisted')".to_string(),
-        Some(_) => "(s.visibility IN ('public', 'unlisted', 'local') \
+        Some(_) => format!(
+            "(s.visibility IN ('public', 'unlisted') \
+            OR {} \
             OR s.account_id = $1 \
-            OR (s.visibility IN ('followers_only', 'private') \
-                AND EXISTS (SELECT 1 FROM follows fv \
-                            WHERE fv.account_id = $1 \
-                              AND fv.target_account_id = s.account_id)) \
+            OR {} \
             OR (s.visibility = 'direct' \
                 AND EXISTS (SELECT 1 FROM status_mentions sm \
                             WHERE sm.status_id = s.id \
-                              AND sm.account_id = $1)))"
-            .to_string(),
+                              AND sm.account_id = $1)))",
+            crate::posts::local_predicate("s"),
+            crate::posts::followers_only_predicate("s")
+        ),
     }
 }
 

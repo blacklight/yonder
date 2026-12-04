@@ -174,6 +174,110 @@ async fn smoke_test_referential_integrity() {
     assert!(matches!(missing, sqlx::Error::Database(_)));
 }
 
+/// W-8 regression: reverting 0065 while local group accounts exist is
+/// refused and drops nothing, because local groups carry no `actor_data`
+/// and a round trip would reclassify them as Person accounts.
+#[tokio::test]
+async fn migration_0065_down_refuses_while_local_groups_exist() {
+    let _permit = harness::acquire().await;
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, actor_type) \
+         VALUES (NULL, 'grp', 'https://yonder.example/ap/users/grp', 'Group')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A refused revert leaves sqlx's migrator advisory lock held on the
+    // pooled connection, so no further revert runs on this pool. The
+    // successful revert path is covered by the backfill test below.
+    let err = db::migrate::revert(&pool, Some(64)).await.unwrap_err();
+    assert!(
+        err.to_string().contains("local group accounts exist"),
+        "{err}"
+    );
+    let groups_table: bool = sqlx::query_scalar("SELECT to_regclass('groups') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        groups_table,
+        "a refused revert must leave the schema intact"
+    );
+}
+
+/// Migration 0065's array-aware actor-type backfill: array-typed actors
+/// classify by the documented priority, while scalar/missing types fall
+/// back exactly as the migration contract states.
+#[tokio::test]
+async fn migration_0065_backfills_actor_types_with_priority() {
+    let _permit = harness::acquire().await;
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+
+    // Return to the pre-groups schema, seed pre-migration-shaped rows,
+    // then replay 0065.
+    db::migrate::revert(&pool, Some(64)).await.unwrap();
+    for (username, actor_type) in [
+        ("group_string", serde_json::json!("Group")),
+        ("person_group", serde_json::json!(["Person", "Group"])),
+        ("org_group", serde_json::json!(["Organization", "Group"])),
+        ("person", serde_json::json!("Person")),
+        ("missing", serde_json::Value::Null),
+    ] {
+        let actor_data = if actor_type.is_null() {
+            serde_json::json!({"inbox": "https://remote.example/inbox"})
+        } else {
+            serde_json::json!({"type": actor_type})
+        };
+        sqlx::query(
+            "INSERT INTO accounts (domain, username, actor_id, actor_data) \
+             VALUES ('remote.example', $1, $2, $3)",
+        )
+        .bind(username)
+        .bind(format!("https://remote.example/users/{username}"))
+        .bind(actor_data)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    db::migrate::run(&pool).await.unwrap();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT username, actor_type FROM accounts WHERE username LIKE '%group%' OR username = 'person' OR username = 'missing' ORDER BY username")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let actual: std::collections::HashMap<String, String> = rows.into_iter().collect();
+    assert_eq!(
+        actual.get("group_string").map(String::as_str),
+        Some("Group")
+    );
+    assert_eq!(
+        actual.get("person_group").map(String::as_str),
+        Some("Group")
+    );
+    assert_eq!(actual.get("org_group").map(String::as_str), Some("Group"));
+    assert_eq!(actual.get("person").map(String::as_str), Some("Person"));
+    assert_eq!(actual.get("missing").map(String::as_str), Some("Person"));
+
+    // The additive columns the row layer reads are present after reapply.
+    let probe: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns \
+              WHERE table_name = 'statuses' AND column_name = 'remote_counts_stale') \
+         AND EXISTS(SELECT 1 FROM information_schema.columns \
+              WHERE table_name = 'status_groups' AND column_name = 'followers_addressed')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(probe);
+}
+
 /// `config_overlays` rows flow through the epic-01 read path into the
 /// effective configuration.
 #[tokio::test]

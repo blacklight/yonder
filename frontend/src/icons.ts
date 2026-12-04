@@ -4,6 +4,7 @@
 import { library } from "@fortawesome/fontawesome-svg-core";
 import { FontAwesomeIcon } from "@fortawesome/vue-fontawesome";
 import {
+  faArrowDown,
   faArrowLeft,
   faArrowUp,
   faArrowUpRightFromSquare,
@@ -138,6 +139,7 @@ import {
 } from "@fortawesome/free-regular-svg-icons";
 
 library.add(
+  faArrowDown,
   faArrowLeft,
   faArrowUp,
   faArrowUpRightFromSquare,

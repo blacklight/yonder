@@ -52,18 +52,29 @@ fn s_cols() -> String {
 /// The inlined `can_see` + visibility predicate for one traversal
 /// branch — aliases `s` (statuses) and `a` (accounts), viewer at `$1`.
 fn visible_sql(viewer: Option<i64>) -> String {
-    let mut p = String::from(
-        "(s.account_id = $1 OR s.visibility IN ('public', 'unlisted') \
-         OR (s.visibility = 'local' AND $1 IS NOT NULL) \
-         OR (s.visibility IN ('followers_only', 'private') \
-             AND (EXISTS (SELECT 1 FROM follows f \
-                          WHERE f.account_id = $1 \
-                            AND f.target_account_id = s.account_id) \
+    let followers_only = format!(
+        "(s.visibility IN ('followers_only', 'private') \
+             AND ({} \
                   OR EXISTS (SELECT 1 FROM status_mentions sm2 \
-                             WHERE sm2.status_id = s.id AND sm2.account_id = $1))) \
+                             WHERE sm2.status_id = s.id AND sm2.account_id = $1)))",
+        crate::posts::followers_only_gate("s", "$1")
+    );
+    let local = format!(
+        "(s.visibility = 'local' \
+             AND ({} \
+                  OR (EXISTS (SELECT 1 FROM accounts va \
+                              WHERE va.id = $1 AND va.domain IS NULL) \
+                      AND EXISTS (SELECT 1 FROM status_mentions sm3 \
+                                  WHERE sm3.status_id = s.id AND sm3.account_id = $1))))",
+        crate::posts::local_gate("s", "$1")
+    );
+    let mut p = format!(
+        "(s.account_id = $1 OR s.visibility IN ('public', 'unlisted') \
+         OR {local} \
+         OR {followers_only} \
          OR (s.visibility = 'direct' \
              AND EXISTS (SELECT 1 FROM status_mentions sm \
-                         WHERE sm.status_id = s.id AND sm.account_id = $1)))",
+                         WHERE sm.status_id = s.id AND sm.account_id = $1)))"
     );
     p.push_str(&format!(" AND ({})", visibility::VISIBLE));
     // Instance moderation: suspended authors' domains vanish

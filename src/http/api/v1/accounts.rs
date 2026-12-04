@@ -207,6 +207,44 @@ pub async fn verify_email(
     Ok(Json(json!({ "verified": true })))
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct ResetPasswordParams {
+    /// One-time token from the `/auth/password-reset/{token}` link.
+    pub token: String,
+    /// Replacement password (minimum 8 characters).
+    pub new_password: String,
+}
+
+/// `POST /api/v1/accounts/password_reset` — consume an emailed reset
+/// token. Anonymous by design: this is the account-recovery flow, so
+/// no bearer credential is required or trusted. A successful reset
+/// revokes every existing token and session for the account.
+#[utoipa::path(
+    post,
+    path = "/api/v1/accounts/password_reset",
+    tag = "accounts",
+    request_body = ResetPasswordParams,
+    responses(
+        (status = 200, description = "Password reset; all existing sessions revoked"),
+        (status = 422, description = "Invalid/expired token or invalid password", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn redeem_password_reset(
+    State(state): State<Arc<AppState>>,
+    Json(params): Json<ResetPasswordParams>,
+) -> Result<Json<Value>> {
+    if !crate::auth::password::reset_password_with_token(
+        &state,
+        &params.token,
+        &params.new_password,
+    )
+    .await?
+    {
+        return Err(Error::Validation("invalid or expired token".into()));
+    }
+    Ok(Json(json!({ "reset": true })))
+}
+
 // ---------------------------------------------------------------------------
 // Profile pages (epic 18)
 // ---------------------------------------------------------------------------
@@ -499,7 +537,8 @@ async fn public_account_entity(state: &AppState, id: i64) -> Result<Value> {
 /// bucket at the router.
 ///
 /// Accepted `acct` shapes: `user`, `@user`, `user@domain`,
-/// `@user@domain`; a domain equal to `instance.domain` normalizes to
+/// `@user@domain` (the search-only `!group@domain` sigil is rejected);
+/// a domain equal to `instance.domain` normalizes to
 /// the bare local handle (local rows carry `domain IS NULL`).
 ///
 /// Error contract the SPA relies on: malformed or missing `acct` →
@@ -532,6 +571,11 @@ pub async fn lookup(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Error::Validation("acct is required".into()))?;
+    // The Threadiverse `!group@domain` sigil is a search extension;
+    // Mastodon's account lookup grammar does not accept it.
+    if acct.starts_with('!') {
+        return Err(Error::Validation("invalid acct".into()));
+    }
     // `user@<our-domain>` is the local account — normalize to the
     // bare handle *before* full parsing: local rows carry
     // `domain IS NULL`, and the instance domain may fail the
@@ -590,7 +634,7 @@ pub async fn lookup(
         // sign-in rather than rendering "not found".
         return Err(Error::Unauthorized);
     };
-    match crate::search::resolve::lookup_fqn(&state, &username, &domain).await? {
+    match crate::search::resolve::lookup_fqn(&state, &username, &domain, false).await? {
         Some(id) => Ok(Json(public_account_entity(&state, id).await?)),
         None => Err(Error::NotFound("account".into())),
     }

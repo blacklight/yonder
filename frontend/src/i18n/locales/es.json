@@ -24,7 +24,8 @@
     "messages": "Mensajes",
     "signUp": "Registrarse",
     "restricted": "Tus datos",
-    "events": "Eventos"
+    "events": "Eventos",
+    "communities": "Comunidades"
   },
   "settingsNav": {
     "label": "Secciones de ajustes",
@@ -452,6 +453,9 @@
     "verify-email": {
       "title": "Verificación de correo"
     },
+    "password-reset": {
+      "title": "Restablecer contraseña"
+    },
     "status-boosts": {
       "title": "Impulsos"
     },
@@ -630,7 +634,11 @@
       "boosts": "Impulsos",
       "quotes": "Citas",
       "likes": "Me gusta"
-    }
+    },
+    "inGroup": "en {group}",
+    "missingBoostTarget": "No se pudo cargar esta publicación.",
+    "upvote": "Voto positivo",
+    "downvote": "Voto negativo"
   },
   "timeline": {
     "empty": "Nada por aquí todavía.",
@@ -654,6 +662,12 @@
     "language": "Idioma",
     "detect": "Detectar",
     "visibility": "Visibilidad",
+    "groupAudience": "Audiencia en la comunidad",
+    "groupAudience_community": "Seguidores de la comunidad",
+    "groupAudience_author": "Seguidores del autor",
+    "groupAudience_combined": "Seguidores del autor + comunidad",
+    "groupAudience_localCommunity": "Miembros locales de la comunidad",
+    "groupAudience_localInstance": "Toda la instancia local",
     "vis_public": "Público",
     "vis_unlisted": "No listado",
     "vis_private": "Solo seguidores",
@@ -761,7 +775,18 @@
     "postType_event": "Evento",
     "eventRescheduleConfirm": "Cambiar la hora de inicio marcará el evento como reprogramado. ¿Continuar?",
     "eventLocSearch": "Buscar dirección…",
-    "eventLocGeoCredit": "Geodatos © colaboradores de OpenStreetMap"
+    "eventLocGeoCredit": "Geodatos © colaboradores de OpenStreetMap",
+    "channel": "Canal",
+    "channelPickerTitle": "Elegir un canal",
+    "channelEmpty": "No se encontraron comunidades.",
+    "channelChip": "Publicando en {group}",
+    "channelRemove": "Quitar canal",
+    "threadTitlePlaceholder": "Título del hilo",
+    "threadTitle": "Título del hilo",
+    "threadTitleCwPlaceholder": "Título del hilo (o aviso de contenido)",
+    "groupCwTitleHint": "En un hilo de comunidad, este aviso se convierte en el título cuando el campo de título está vacío.",
+    "groupSuggestions": "Sugerencias de comunidades",
+    "channelSearchPlaceholder": "Buscar comunidades…"
   },
   "moderation": {
     "showResolved": "Mostrar resueltos",
@@ -1101,6 +1126,7 @@
   "common": {
     "loading": "Cargando…",
     "loadMore": "Cargar más",
+    "retry": "Reintentar",
     "confirm": "Confirmar",
     "save": "Guardar",
     "delete": "Eliminar",
@@ -1115,7 +1141,9 @@
     "hashtags": "Etiquetas",
     "signInRequired": "Inicia sesión para buscar en esta instancia.",
     "remoteHint": "Inicia sesión para buscar cuentas y publicaciones remotas.",
-    "resultTypes": "Tipos de resultados de búsqueda"
+    "resultTypes": "Tipos de resultados de búsqueda",
+    "channel": "canal",
+    "channelHint": "Usa !nombre{'@'}dominio para mencionar una comunidad."
   },
   "lists": {
     "empty": "Aquí no hay nada todavía.",
@@ -1150,6 +1178,8 @@
     "type": {
       "follow": "{name} te siguió",
       "follow_request": "{name} solicitó seguirte",
+      "group_follow": "{name} empezó a seguir a {group}",
+      "group_follow_request": "{name} solicitó seguir a {group}",
       "mention": "{name} te mencionó",
       "favourite": "A {name} le gustó tu publicación",
       "reblog": "{name} impulsó tu publicación",
@@ -1287,6 +1317,18 @@
     "signIn": "Iniciar sesión",
     "failed": "Este enlace de verificación no es válido o ha caducado.",
     "failedHint": "Si el enlace ha caducado, pide a un administrador de la instancia que verifique tu dirección, o regístrate de nuevo."
+  },
+  "passwordReset": {
+    "title": "Restablecer contraseña",
+    "hint": "Elige una nueva contraseña para tu cuenta. Este enlace solo puede usarse una vez.",
+    "password": "Nueva contraseña",
+    "confirmPassword": "Confirmar nueva contraseña",
+    "tooShort": "La contraseña debe tener al menos 8 caracteres.",
+    "passwordMismatch": "Las contraseñas no coinciden.",
+    "submit": "Restablecer contraseña",
+    "success": "Tu contraseña se ha restablecido. Inicia sesión con tu nueva contraseña.",
+    "signIn": "Iniciar sesión",
+    "failed": "Este enlace de restablecimiento no es válido o ha caducado."
   },
   "footer": {
     "links": "Enlaces",
@@ -1585,5 +1627,99 @@
     "nearClear": "Borrar",
     "nearFailed": "Ubicación no disponible",
     "empty": "No se encontraron eventos."
+  },
+  "groups": {
+    "title": "Comunidades",
+    "syntaxHint": "Usa !nombre{'@'}dominio para mencionar una comunidad.",
+    "empty": "No se encontraron comunidades.",
+    "follow": "Seguir",
+    "unfollow": "Dejar de seguir",
+    "requested": "Solicitado",
+    "notify": "Notificar",
+    "notificationsOn": "Notificaciones activadas",
+    "members": "{count} miembros",
+    "posts": "{count} publicaciones",
+    "actions": "Acciones",
+    "notificationsOff": "Desactivar notificaciones",
+    "newThread": "Nuevo hilo",
+    "forum": "Hilos",
+    "forumEmpty": "Todavía no hay hilos aquí.",
+    "notFound": "Comunidad no encontrada.",
+    "loadError": "No se pudo cargar la comunidad.",
+    "search": "Buscar comunidades",
+    "searchPlaceholder": "Nombre o dominio…",
+    "tabs": {
+      "communities": "Comunidades",
+      "threads": "Hilos",
+      "label": "Vistas de comunidades"
+    },
+    "filters": {
+      "all": "Todas",
+      "subscribed": "Suscritas",
+      "local": "Esta instancia",
+      "mine": "Mías",
+      "label": "Filtros de comunidades"
+    },
+    "create": {
+      "open": "Nueva comunidad",
+      "title": "Crear una comunidad",
+      "username": "Nombre de usuario",
+      "usernameRequired": "Se requiere un nombre de usuario.",
+      "usernameInvalid": "Solo se permiten letras, números y guiones bajos.",
+      "displayName": "Nombre visible",
+      "bio": "Biografía",
+      "rules": "Reglas",
+      "locked": "Requerir aprobación para unirse",
+      "discoverable": "Mostrar en el directorio",
+      "postingPolicy": "Quién puede publicar",
+      "submit": "Crear"
+    },
+    "policy": {
+      "anyone": "Cualquiera",
+      "members": "Miembros",
+      "moderators": "Moderadores"
+    },
+    "threads": {
+      "help": "Los hilos seguidos reúnen aquí las respuestas nuevas; al activar notificaciones también recibes avisos de cada respuesta.",
+      "signIn": "Inicia sesión para ver los hilos que sigues.",
+      "empty": "Aún no sigues ningún hilo.",
+      "untitled": "Hilo sin título",
+      "notify": "notificaciones",
+      "inTimeline": "en la cronología principal"
+    },
+    "settings": {
+      "open": "Ajustes de la comunidad",
+      "title": "Ajustes de la comunidad",
+      "downvotePolicy": "Votos negativos",
+      "avatar": "Avatar",
+      "header": "Cabecera",
+      "moderators": "Moderadores",
+      "remove": "Eliminar",
+      "addModerator": "Añadir moderador por handle",
+      "add": "Añadir",
+      "followRequests": "Solicitudes de seguimiento",
+      "authorize": "Autorizar",
+      "reject": "Rechazar"
+    },
+    "downvotes": {
+      "all": "Todos",
+      "local": "Usuarios locales",
+      "subscribed": "Miembros",
+      "disabled": "Desactivados"
+    },
+    "transfer": {
+      "open": "Transferir propiedad",
+      "title": "Transferir propiedad",
+      "help": "Entrega esta comunidad a otra cuenta local. El propietario actual permanece como moderador.",
+      "newOwner": "Nuevo propietario",
+      "confirm": "Transferir",
+      "required": "Elige primero al nuevo propietario."
+    }
+  },
+  "threads": {
+    "follow": "Seguir hilo",
+    "following": "Siguiendo el hilo",
+    "subscribe": "Suscribirse a actualizaciones",
+    "subscribed": "Suscrito"
   }
 }

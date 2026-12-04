@@ -3,10 +3,12 @@
 //! (the hook runs after signature verification, before pubby's
 //! dispatch).
 //!
-//! `Like`/`Announce` and their `Undo`s answer [`PassThrough`] so
-//! pubby's generic `interactions`-table bookkeeping (and the
-//! `on_interaction_received` → `NotificationFanout` fan-out it
-//! already drives) keeps running. `EmojiReact` — unknown to pubby's
+//! `Like`s, bare-object `Announce`s and their `Undo`s answer
+//! [`PassThrough`] so pubby's generic `interactions`-table bookkeeping
+//! (and the `on_interaction_received` → `NotificationFanout` fan-out it
+//! already drives) keeps running. Group Announces wrapping nested
+//! activities are consumed by the Threadiverse trust pipeline instead.
+//! `EmojiReact` — unknown to pubby's
 //! `ActivityType` — is consumed here (`Handled`), including
 //! `Undo(EmojiReact)` which pubby's Undo arm would silently drop.
 //! `Accept` answers carrying a `QuoteAuthorization` (the reply to our
@@ -61,9 +63,28 @@ async fn inner(
             like_inbound(core, activity, raw).await?;
             Ok(ActivityDisposition::PassThrough)
         }
-        "Announce" => {
-            announce_inbound(core, activity, raw).await?;
+        "Dislike" => {
+            dislike_inbound(core, activity, raw).await?;
             Ok(ActivityDisposition::PassThrough)
+        }
+        "Announce" => {
+            // Nested activity payloads (`Create`, `Update`, votes and
+            // moderation verbs) are consumed by the group trust pipeline:
+            // pubby must not bookkeep the wrapper as a boost of the inner
+            // activity id. Bare object/URI Announces still pass through so
+            // ordinary interaction bookkeeping and notification fan-out run.
+            let nested_group_payload = matches!(
+                crate::groups::announce::classify(activity),
+                crate::groups::announce::Announced::Content {
+                    create: Some(_),
+                    ..
+                } | crate::groups::announce::Announced::Interaction { .. }
+            );
+            if announce_inbound(core, activity, raw).await? && nested_group_payload {
+                Ok(ActivityDisposition::Handled)
+            } else {
+                Ok(ActivityDisposition::PassThrough)
+            }
         }
         "EmojiReact" => {
             react_inbound(core, activity, raw).await?;
@@ -114,32 +135,55 @@ async fn like_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Result
     if blocked_on_target(&core.db, target.account_id, actor).await? {
         return Ok(());
     }
-    let mut tx = core.db.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO favourites (account_id, status_id) VALUES ($1,$2) \
-         ON CONFLICT (account_id, status_id) DO NOTHING",
-    )
-    .bind(actor)
-    .bind(target.id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if inserted > 0 {
-        sqlx::query("UPDATE statuses SET favourites_count = favourites_count + 1 WHERE id = $1")
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_like(&core.db, actor, &target).await?;
     Ok(())
 }
 
-async fn announce_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Result<()> {
+async fn dislike_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Result<()> {
     let Some(uri) = object_uri(raw.get("object")) else {
         return Ok(());
     };
     let Some(target) = local_target(core, &uri).await? else {
         return Ok(());
+    };
+    let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
+        return Ok(());
+    };
+    if blocked_on_target(&core.db, target.account_id, actor).await? {
+        return Ok(());
+    }
+    // A verified local community's downvote policy applies to federated
+    // voters too. Remote actors can satisfy `all` and (when they follow
+    // the community) `subscribed`; they can never satisfy `local` on a
+    // Yonder-hosted group. Unverified audience claims do not install a
+    // policy owner, so non-group local statuses keep the ordinary
+    // inbound vote behavior.
+    if let Some(group) = super::vote::vote_group(&core.db, &target).await? {
+        if group.local {
+            let subscribed =
+                super::vote::account_follows_group(&core.db, actor, group.account_id).await?;
+            if !super::vote::inbound_remote_downvote_allowed(&group.policy, subscribed) {
+                return Ok(());
+            }
+        }
+    }
+    super::vote::apply_inbound_dislike(&core.db, actor, &target).await?;
+    Ok(())
+}
+
+async fn announce_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Result<bool> {
+    // Threadiverse group Announces have their own trust pipeline. A
+    // recognized one never falls through to the ordinary boost path —
+    // embedded content, non-content interactions and boost-row writes
+    // each follow the group rules instead.
+    if crate::groups::announce::ingest_announce(core, activity).await? {
+        return Ok(true);
+    }
+    let Some(uri) = object_uri(raw.get("object")) else {
+        return Ok(false);
+    };
+    let Some(target) = local_target(core, &uri).await? else {
+        return Ok(false);
     };
     // Reblog-of-reblog normalizes to the original.
     let target = match target.reblog_of_id {
@@ -149,18 +193,25 @@ async fn announce_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Re
             .unwrap_or(target),
         None => target,
     };
+    // Mastodon boost semantics: only world-readable targets can be
+    // re-shared. Without this gate a remote Announce of a followers-only
+    // or instance-local post would write a boost row and fan it out to
+    // the announcer's followers — a privacy leak through any booster.
+    if !matches!(target.visibility.as_str(), "public" | "unlisted") {
+        return Ok(false);
+    }
     let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if blocked_on_target(&core.db, target.account_id, actor).await? {
-        return Ok(());
+        return Ok(false);
     }
     let mut tx = core.db.begin().await?;
     let boost_id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO statuses (id, account_id, content, content_html, content_type, visibility, \
              local, reblog_of_id, uri, url, created_at) \
          VALUES (timestamp_id('statuses', LEAST(COALESCE($5, now()), now())), \
-                 $1,'','','text/plain','public',false,$2,$3,$4, \
+                 $1,'','','text/plain',$6,false,$2,$3,$4, \
                  LEAST(COALESCE($5, now()), now())) \
          ON CONFLICT (account_id, reblog_of_id) WHERE reblog_of_id IS NOT NULL AND NOT tombstone \
          DO NOTHING RETURNING id",
@@ -174,6 +225,7 @@ async fn announce_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Re
     })
     .bind(&uri)
     .bind(activity.published)
+    .bind(&target.visibility)
     .fetch_optional(&mut *tx)
     .await?;
     if boost_id.is_some() {
@@ -194,7 +246,7 @@ async fn announce_inbound(core: &ApCore, activity: &Activity, raw: &Value) -> Re
             crate::timelines::stream::publish_update(&ctx, &boost).await;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 async fn undo_inbound(
@@ -210,6 +262,10 @@ async fn undo_inbound(
     match inner_type {
         "Like" => {
             undo_like_inbound(core, activity, &inner).await?;
+            Ok(ActivityDisposition::PassThrough)
+        }
+        "Dislike" => {
+            undo_dislike_inbound(core, activity, &inner).await?;
             Ok(ActivityDisposition::PassThrough)
         }
         "Announce" => {
@@ -246,27 +302,29 @@ async fn undo_like_inbound(core: &ApCore, activity: &Activity, inner: &Value) ->
     let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
         return Ok(());
     };
-    let mut tx = core.db.begin().await?;
-    let removed = sqlx::query("DELETE FROM favourites WHERE account_id = $1 AND status_id = $2")
-        .bind(actor)
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if removed > 0 {
-        sqlx::query(
-            "UPDATE statuses SET favourites_count = GREATEST(favourites_count - 1, 0) WHERE id = $1",
-        )
-        .bind(target.id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    super::vote::apply_inbound_undo_like(&core.db, actor, &target).await?;
+    Ok(())
+}
+
+async fn undo_dislike_inbound(core: &ApCore, activity: &Activity, inner: &Value) -> Result<()> {
+    let Some(uri) = object_uri(inner.get("object")) else {
+        return Ok(());
+    };
+    let Some(target) = local_target(core, &uri).await? else {
+        return Ok(());
+    };
+    let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
+        return Ok(());
+    };
+    super::vote::apply_inbound_undo_dislike(&core.db, actor, &target).await?;
     Ok(())
 }
 
 async fn undo_announce_inbound(core: &ApCore, activity: &Activity, inner: &Value) -> Result<()> {
-    let inner_id = inner.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+    // The boost row stores the canonical Announce id, so an Undo naming
+    // either variant of a group Announce resolves to the same row.
+    let raw_id = inner.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+    let inner_id = crate::groups::announce::canonical_announce_id(raw_id);
     let Some(actor) = ensure_actor_account(core, &activity.actor).await? else {
         return Ok(());
     };
@@ -328,6 +386,10 @@ async fn undo_announce_inbound(core: &ApCore, activity: &Activity, inner: &Value
             .execute(&mut *tx)
             .await?;
         }
+        sqlx::query("DELETE FROM status_groups WHERE status_id = $1")
+            .bind(boost.id)
+            .execute(&mut *tx)
+            .await?;
         crate::notifications::delete_for_status(&mut *tx, boost.id).await?;
     }
     tx.commit().await?;

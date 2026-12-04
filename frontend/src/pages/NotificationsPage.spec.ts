@@ -26,6 +26,16 @@ const BOB: Account = {
   emojis: [],
 };
 
+const GROUP: Account = {
+  ...BOB,
+  id: "20",
+  acct: "rust",
+  username: "rust",
+  display_name: "Rustaceans",
+  url: "https://x.test/c/rust",
+  group: true,
+};
+
 class FakeObserver {
   static instances: FakeObserver[] = [];
   cb: IntersectionObserverCallback;
@@ -51,10 +61,12 @@ class FakeObserver {
   }
 }
 
-function setup(items: unknown[]) {
-  vi.spyOn(globalThis, "fetch").mockImplementation(() =>
-    Promise.resolve(new Response(JSON.stringify(items), { status: 200 })),
-  );
+function setup(items: unknown[], moderatedGroups: unknown[] = []) {
+  vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    const url = String(input);
+    const body = url.includes("/yonder/groups") ? moderatedGroups : items;
+    return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  });
   useAuthStore().setToken("tk");
 }
 
@@ -199,6 +211,17 @@ describe("NotificationsPage", () => {
     expect(labels()).toContain("Follow requests");
   });
 
+  it("shows Follow requests for a moderator of a group", async () => {
+    setup([], [{ ...GROUP, locked: true }]);
+    const auth = useAuthStore();
+    auth.account = { locked: false } as never;
+    const { wrapper } = mountWith(NotificationsPage);
+    await flushPromises();
+    expect(wrapper.findAll(".tabs button").map((b) => b.text())).toContain(
+      "Follow requests",
+    );
+  });
+
   it("maps the follow filters to backend types[]", async () => {
     setup([]);
     const auth = useAuthStore();
@@ -219,11 +242,11 @@ describe("NotificationsPage", () => {
         .find((u) => u.includes("/notifications?"));
     }
 
-    expect(await clickAndRequestUrl("Followers")).toMatch(
-      /types%5B%5D=follow$/,
+    expect(await clickAndRequestUrl("Followers")).toContain(
+      "types%5B%5D=follow&types%5B%5D=group_follow",
     );
-    expect(await clickAndRequestUrl("Follow requests")).toMatch(
-      /types%5B%5D=follow_request$/,
+    expect(await clickAndRequestUrl("Follow requests")).toContain(
+      "types%5B%5D=follow_request&types%5B%5D=group_follow_request",
     );
   });
 
@@ -273,6 +296,38 @@ describe("NotificationsPage", () => {
     expect(
       wrapper.findAll("button").some((b) => b.text().includes("Mark all")),
     ).toBe(false);
+  });
+
+  it("renders a group follow with the group target linked", async () => {
+    setup([notif({ type: "group_follow", target: GROUP })]);
+    const { wrapper } = mountWith(NotificationsPage);
+    await flushPromises();
+    expect(wrapper.get(".notif-label").text()).toContain(
+      "Bob Loblaw followed Rustaceans",
+    );
+    const links = wrapper.get(".notif-label").findAll("a");
+    expect(links[1].attributes("href")).toBe("/c/rust");
+  });
+
+  it("decides group follow requests through the group endpoint", async () => {
+    setup([notif({ type: "group_follow_request", target: GROUP })]);
+    const { wrapper } = mountWith(NotificationsPage);
+    await flushPromises();
+    expect(wrapper.get(".notif-label").text()).toContain(
+      "Bob Loblaw requested to follow Rustaceans",
+    );
+    vi.mocked(globalThis.fetch).mockClear();
+    await wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Accept")!
+      .trigger("click");
+    await flushPromises();
+    const call = vi
+      .mocked(globalThis.fetch)
+      .mock.calls.find((c) => String(c[0]).includes("/follow_requests/"));
+    expect(String(call![0])).toBe(
+      "/api/v1/yonder/groups/20/follow_requests/9/authorize",
+    );
   });
 
   it("live events prepend a row while the page is open", async () => {

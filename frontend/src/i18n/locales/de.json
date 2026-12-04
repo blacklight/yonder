@@ -24,7 +24,8 @@
     "messages": "Nachrichten",
     "signUp": "Registrieren",
     "restricted": "Deine Daten",
-    "events": "Veranstaltungen"
+    "events": "Veranstaltungen",
+    "communities": "Communities"
   },
   "settingsNav": {
     "label": "Einstellungsbereiche",
@@ -452,6 +453,9 @@
     "verify-email": {
       "title": "E-Mail-Bestätigung"
     },
+    "password-reset": {
+      "title": "Passwort zurücksetzen"
+    },
     "status-boosts": {
       "title": "Boosts"
     },
@@ -630,7 +634,11 @@
       "boosts": "Boosts",
       "quotes": "Zitate",
       "likes": "Gefällt mir"
-    }
+    },
+    "inGroup": "in {group}",
+    "missingBoostTarget": "Dieser Beitrag konnte nicht geladen werden.",
+    "upvote": "Hochwählen",
+    "downvote": "Runterwählen"
   },
   "timeline": {
     "empty": "Hier ist noch nichts.",
@@ -654,6 +662,12 @@
     "language": "Sprache",
     "detect": "Erkennen",
     "visibility": "Sichtbarkeit",
+    "groupAudience": "Publikum in der Community",
+    "groupAudience_community": "Community-Follower",
+    "groupAudience_author": "Follower des Autors",
+    "groupAudience_combined": "Autoren- + Community-Follower",
+    "groupAudience_localCommunity": "Lokale Community-Mitglieder",
+    "groupAudience_localInstance": "Gesamte lokale Instanz",
     "vis_public": "Öffentlich",
     "vis_unlisted": "Ungelistet",
     "vis_private": "Nur Follower",
@@ -761,7 +775,18 @@
     "postType_event": "Veranstaltung",
     "eventRescheduleConfirm": "Wenn die Startzeit geändert wird, wird die Veranstaltung als verschoben markiert. Fortfahren?",
     "eventLocSearch": "Adresse suchen…",
-    "eventLocGeoCredit": "Geodaten © OpenStreetMap-Mitwirkende"
+    "eventLocGeoCredit": "Geodaten © OpenStreetMap-Mitwirkende",
+    "channel": "Channel",
+    "channelPickerTitle": "Channel wählen",
+    "channelEmpty": "Keine Communities gefunden.",
+    "channelChip": "Posten in {group}",
+    "channelRemove": "Channel entfernen",
+    "threadTitlePlaceholder": "Thread-Titel",
+    "threadTitle": "Thread-Titel",
+    "threadTitleCwPlaceholder": "Thread-Titel (oder Inhaltswarnung)",
+    "groupCwTitleHint": "In einem Community-Thread wird diese Warnung zum Titel, wenn das Titelfeld leer ist.",
+    "groupSuggestions": "Community-Vorschläge",
+    "channelSearchPlaceholder": "Communities suchen…"
   },
   "moderation": {
     "showResolved": "Erledigte anzeigen",
@@ -1101,6 +1126,7 @@
   "common": {
     "loading": "Laden…",
     "loadMore": "Mehr laden",
+    "retry": "Erneut versuchen",
     "confirm": "Bestätigen",
     "save": "Speichern",
     "delete": "Löschen",
@@ -1115,7 +1141,9 @@
     "hashtags": "Hashtags",
     "signInRequired": "Zum Suchen auf dieser Instanz anmelden.",
     "remoteHint": "Anmelden, um entfernte Konten und Beiträge zu finden.",
-    "resultTypes": "Suchergebnistypen"
+    "resultTypes": "Suchergebnistypen",
+    "channel": "Channel",
+    "channelHint": "Verwende !name{'@'}domain, um eine Community zu erwähnen."
   },
   "lists": {
     "empty": "Hier ist noch nichts.",
@@ -1150,6 +1178,8 @@
     "type": {
       "follow": "{name} folgt dir",
       "follow_request": "{name} möchte dir folgen",
+      "group_follow": "{name} folgt jetzt {group}",
+      "group_follow_request": "{name} möchte {group} folgen",
       "mention": "{name} hat dich erwähnt",
       "favourite": "{name} gefällt dein Beitrag",
       "reblog": "{name} hat deinen Beitrag geteilt",
@@ -1287,6 +1317,18 @@
     "signIn": "Anmelden",
     "failed": "Dieser Bestätigungslink ist ungültig oder abgelaufen.",
     "failedHint": "Wenn der Link abgelaufen ist, bitte einen Instanz-Administrator, deine Adresse zu bestätigen, oder registriere dich erneut."
+  },
+  "passwordReset": {
+    "title": "Passwort zurücksetzen",
+    "hint": "Wähle ein neues Passwort für dein Konto. Dieser Link kann nur einmal verwendet werden.",
+    "password": "Neues Passwort",
+    "confirmPassword": "Neues Passwort bestätigen",
+    "tooShort": "Das Passwort muss mindestens 8 Zeichen lang sein.",
+    "passwordMismatch": "Die Passwörter stimmen nicht überein.",
+    "submit": "Passwort zurücksetzen",
+    "success": "Dein Passwort wurde zurückgesetzt. Melde dich mit deinem neuen Passwort an.",
+    "signIn": "Anmelden",
+    "failed": "Dieser Link zum Zurücksetzen des Passworts ist ungültig oder abgelaufen."
   },
   "footer": {
     "links": "Links",
@@ -1585,5 +1627,99 @@
     "nearClear": "Zurücksetzen",
     "nearFailed": "Standort nicht verfügbar",
     "empty": "Keine Veranstaltungen gefunden."
+  },
+  "groups": {
+    "title": "Communities",
+    "syntaxHint": "Verwende !name{'@'}domain, um eine Community zu erwähnen.",
+    "empty": "Keine Communities gefunden.",
+    "follow": "Folgen",
+    "unfollow": "Entfolgen",
+    "requested": "Angefragt",
+    "notify": "Benachrichtigen",
+    "notificationsOn": "Benachrichtigungen an",
+    "members": "{count} Mitglieder",
+    "posts": "{count} Beiträge",
+    "actions": "Aktionen",
+    "notificationsOff": "Benachrichtigungen deaktivieren",
+    "newThread": "Neuer Thread",
+    "forum": "Threads",
+    "forumEmpty": "Hier gibt es noch keine Threads.",
+    "notFound": "Community nicht gefunden.",
+    "loadError": "Die Community konnte nicht geladen werden.",
+    "search": "Communities suchen",
+    "searchPlaceholder": "Name oder Domain…",
+    "tabs": {
+      "communities": "Communities",
+      "threads": "Threads",
+      "label": "Community-Ansichten"
+    },
+    "filters": {
+      "all": "Alle",
+      "subscribed": "Abonniert",
+      "local": "Diese Instanz",
+      "mine": "Meine",
+      "label": "Community-Filter"
+    },
+    "create": {
+      "open": "Neue Community",
+      "title": "Community erstellen",
+      "username": "Benutzername",
+      "usernameRequired": "Ein Benutzername ist erforderlich.",
+      "usernameInvalid": "Nur Buchstaben, Zahlen und Unterstriche sind erlaubt.",
+      "displayName": "Anzeigename",
+      "bio": "Beschreibung",
+      "rules": "Regeln",
+      "locked": "Beitritt nur nach Genehmigung",
+      "discoverable": "Im Verzeichnis anzeigen",
+      "postingPolicy": "Wer posten darf",
+      "submit": "Erstellen"
+    },
+    "policy": {
+      "anyone": "Alle",
+      "members": "Mitglieder",
+      "moderators": "Moderator:innen"
+    },
+    "threads": {
+      "help": "Gefolgte Threads sammeln hier neue Antworten; mit Benachrichtigungen erhältst du zusätzlich Hinweise auf jede Antwort.",
+      "signIn": "Melde dich an, um gefolgte Threads zu sehen.",
+      "empty": "Du folgst noch keinen Threads.",
+      "untitled": "Thread ohne Titel",
+      "notify": "Benachrichtigungen",
+      "inTimeline": "in der Home-Timeline"
+    },
+    "settings": {
+      "open": "Community-Einstellungen",
+      "title": "Community-Einstellungen",
+      "downvotePolicy": "Downvotes",
+      "avatar": "Avatar",
+      "header": "Header",
+      "moderators": "Moderator:innen",
+      "remove": "Entfernen",
+      "addModerator": "Moderator:in per Handle hinzufügen",
+      "add": "Hinzufügen",
+      "followRequests": "Follow-Anfragen",
+      "authorize": "Annehmen",
+      "reject": "Ablehnen"
+    },
+    "downvotes": {
+      "all": "Alle",
+      "local": "Lokale Nutzer:innen",
+      "subscribed": "Mitglieder",
+      "disabled": "Deaktiviert"
+    },
+    "transfer": {
+      "open": "Eigentümerschaft übertragen",
+      "title": "Eigentümerschaft übertragen",
+      "help": "Übergib diese Community an ein anderes lokales Konto. Der bisherige Eigentümer bleibt Moderator.",
+      "newOwner": "Neuer Eigentümer",
+      "confirm": "Übertragen",
+      "required": "Wähle zuerst den neuen Eigentümer."
+    }
+  },
+  "threads": {
+    "follow": "Thread folgen",
+    "following": "Thread gefolgt",
+    "subscribe": "Updates abonnieren",
+    "subscribed": "Abonniert"
   }
 }

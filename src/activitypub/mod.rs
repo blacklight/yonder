@@ -25,6 +25,7 @@ pub mod inbox;
 pub mod incoming;
 pub(crate) mod lookup;
 pub mod moderation;
+pub mod moderators;
 pub mod nodeinfo;
 pub mod outbox;
 pub mod permalinks;
@@ -375,6 +376,11 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/ap/users/{username}/collections/upcoming_events",
             get(upcoming::serve_upcoming_events),
+        )
+        // FEP-1b12 group moderators collection — public, groups only.
+        .route(
+            "/ap/users/{username}/collections/moderators",
+            get(moderators::serve_moderators),
         )
         // FEP-8a8e attendees/organizers collections — custom handlers
         // (attendees_visibility gating isn't expressible in pubby's

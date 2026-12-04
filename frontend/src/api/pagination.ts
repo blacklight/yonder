@@ -29,3 +29,11 @@ export function paginated<T>(response: Response, items: T[]): Page<T> {
   const links = parseLinkHeader(response.headers.get("link"));
   return { items, next: links.next, prev: links.prev };
 }
+
+/** Extract the `max_id` cursor parameter from a `next` link. */
+export function cursorMaxId(cursor: string | undefined): string | undefined {
+  if (!cursor) return undefined;
+  return (
+    new URL(cursor, location.origin).searchParams.get("max_id") ?? undefined
+  );
+}

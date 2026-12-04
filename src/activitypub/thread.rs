@@ -38,7 +38,7 @@
 //! partial report, never a hung request. Anything not reached stays
 //! lazy: opening that status expands its own context.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -53,6 +53,46 @@ use crate::{Error, Result};
 use super::lookup::{self, RemoteFetch};
 use super::outbox::{self, PageRef};
 use super::ApContext;
+
+/// Which remote implementation family hydrates a thread's descendants.
+/// Ancestors always stay on ActivityPub; this selection only chooses
+/// the descendant/counter backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThreadBackend {
+    /// ActivityPub `replies` collections (Mastodon-compatible).
+    Mastodon,
+    /// Lemmy-compatible REST (`lemmy`/`piefed` NodeInfo software).
+    LemmyLike,
+}
+
+/// Select the descendant backend for `host` from its cached/fetched
+/// NodeInfo software. Unknown software deliberately takes the AP
+/// backend — REST hydration is capability-gated, never speculative.
+pub(crate) async fn backend_for(ap: &ApContext, host: &str, walk: &mut Walk) -> ThreadBackend {
+    let software = match super::nodeinfo::cached_software_of(&ap.core, host).await {
+        Some(software) => software,
+        None => {
+            if !probe_pair_fits(walk) {
+                return ThreadBackend::Mastodon;
+            }
+            let lookup =
+                super::nodeinfo::software_lookup_within(&ap.core, host, walk.deadline).await;
+            walk.fetches = walk.fetches.saturating_add(lookup.requests);
+            if !lookup.completed {
+                // A deadline-truncated probe is incomplete work, not a
+                // negative answer: the walk could not finish the backend
+                // selection inside its budget.
+                walk.partial = true;
+            }
+            lookup.software
+        }
+    };
+    if crate::groups::lemmy::is_lemmy_like_software(software.as_deref()) {
+        ThreadBackend::LemmyLike
+    } else {
+        ThreadBackend::Mastodon
+    }
+}
 
 /// Whole-walk wall clock for `fetch_remote_context` — the endpoint
 /// answers within it; what was materialized stays materialized
@@ -296,7 +336,7 @@ async fn fetch(ap: &ApContext, url: &str, walk: &mut Walk) -> Result<Fetch> {
     walk.fetches += 1;
     match outbox::fetch_doc(ap, url, walk.deadline).await? {
         RemoteFetch::Doc(f) => Ok(Fetch::Doc(f.doc, f.url)),
-        RemoteFetch::Gone => Ok(Fetch::Gone),
+        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => Ok(Fetch::Gone),
         RemoteFetch::RateLimited | RemoteFetch::Failed => Ok(Fetch::Transient),
     }
 }
@@ -507,7 +547,7 @@ pub(crate) async fn expand_replies(
                         }
                         // A permanently dead page keeps what we have;
                         // a retry can't heal it, so it isn't partial.
-                        RemoteFetch::Gone => break,
+                        RemoteFetch::Gone | RemoteFetch::Deleted { .. } => break,
                     }
                 }
             };
@@ -600,6 +640,329 @@ pub(crate) async fn expand_replies(
     Ok(())
 }
 
+/// Store the vote totals carried by a `CommentView` as display-only
+/// remote counts. These writes intentionally preserve
+/// `remote_counts_stale`: an announced vote may postdate the snapshot,
+/// so only the authoritative single-object refresh clears that flag.
+/// Both totals come from one payload; a half-populated row is skipped
+/// so `remote_counts_fetched_at` never advances on partial data.
+///
+/// The write is guarded so `/context` re-reads do not churn the row:
+/// it only lands when a total changed, when the row's snapshot is
+/// past `grace_seconds` (a re-confirmation that refreshes
+/// `remote_counts_fetched_at`, the documented grace-window semantics),
+/// or when `fetched_at` is NULL — the first observation must record
+/// its time even when the totals happen to match the import-time
+/// provenance counts the render otherwise ignores. An unchanged row
+/// inside the grace window keeps its timestamp and tuple version.
+async fn store_rest_display_counts(
+    db: &sqlx::PgPool,
+    view: &crate::groups::lemmy::CommentViewData,
+    grace_seconds: u64,
+) -> Result<()> {
+    let (Some(upvotes), Some(downvotes)) = (view.upvotes, view.downvotes) else {
+        return Ok(());
+    };
+    let cutoff = Utc::now() - chrono::Duration::seconds(grace_seconds as i64);
+    sqlx::query(
+        "UPDATE statuses SET \
+             remote_likes_count = $2, \
+             remote_downvotes_count = $3, \
+             remote_counts_fetched_at = now() \
+         WHERE uri = $1 AND NOT local AND NOT tombstone \
+           AND (remote_likes_count IS DISTINCT FROM $2 \
+                OR remote_downvotes_count IS DISTINCT FROM $3 \
+                OR remote_counts_fetched_at IS NULL \
+                OR remote_counts_fetched_at < $4)",
+    )
+    .bind(&view.ap_id)
+    .bind(upvotes)
+    .bind(downvotes)
+    .bind(cutoff)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The queue's trusted `/post/{n}` anchor — a document whose `id`
+/// parses as a Lemmy post id *and* is same-origin with the URL it was
+/// actually fetched from, the same boundary `resolve::trusted_note`
+/// applies to fetched Notes. A claimed id alone must never pick the
+/// REST origin or the backend host: a remote document could otherwise
+/// aim unsigned REST GETs at a third-party origin.
+fn post_anchor(queue: &VecDeque<(Value, String, u32)>) -> Option<&str> {
+    queue.iter().find_map(|(doc, url, _)| {
+        let id = doc.get("id").and_then(Value::as_str)?;
+        (crate::groups::lemmy::post_id_from_ap_id(id).is_some()
+            && crate::search::resolve::same_origin(url, id))
+        .then_some(id)
+    })
+}
+
+/// Whether the walk can afford a v3->v4 probe pair. The v3->v4 probe
+/// may cost two GETs, so both must fit under the fetch cap and the
+/// deadline must still be open. A miss marks the walk partial, so a
+/// budget artifact never reads as a negative capability answer.
+fn probe_pair_fits(walk: &mut Walk) -> bool {
+    if walk.exhausted() || walk.fetches.saturating_add(2) > walk.max_fetches {
+        walk.partial = true;
+        return false;
+    }
+    true
+}
+
+/// Remaining deadline window for a REST probe, or `None` — with the walk
+/// marked partial — when the probe pair does not fit or the deadline
+/// already passed, so a local budget artifact never charges the domain's
+/// status circuit with an instant transport failure.
+fn probe_window(walk: &mut Walk) -> Option<Duration> {
+    if !probe_pair_fits(walk) {
+        return None;
+    }
+    let timeout = walk.deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        // `exhausted()` raced the deadline above: a zero timeout would
+        // fail instantly for a local budget artifact.
+        walk.partial = true;
+        return None;
+    }
+    Some(timeout)
+}
+
+/// Hydrate a Lemmy-like thread through the origin host's REST comment
+/// index. Returns `false` when the backend cannot apply or complete
+/// here (no `/post/{n}` anchor, a budget-short or failed probe, or both
+/// API versions absent), in which case the caller falls back to
+/// ordinary AP `replies` expansion.
+///
+/// The REST payload is not trusted as federated content: same-host rows
+/// are converted to synthetic Notes, foreign rows are only dereferenced
+/// through signed AP fetches, and mixed-origin rows are discarded.
+async fn expand_lemmy_replies(
+    ap: &ApContext,
+    queue: &VecDeque<(Value, String, u32)>,
+    walk: &mut Walk,
+) -> Result<bool> {
+    let Some(post_ap_id) = post_anchor(queue) else {
+        return Ok(false);
+    };
+    let Some(post_id) = crate::groups::lemmy::post_id_from_ap_id(post_ap_id) else {
+        return Ok(false);
+    };
+    let Some(origin) = crate::groups::lemmy::origin_of(post_ap_id) else {
+        return Ok(false);
+    };
+    let cfg = &ap.core.config.remote_context;
+    let depth = walk.max_depth.max(1);
+    // Lemmy caps `limit` at 50. Use one breadth allowance per depth
+    // level plus the root level; exact API enforcement still happens
+    // remotely, and path depth is re-checked locally below.
+    let limit = walk
+        .max_breadth
+        .min(cfg.descendant_breadth)
+        .saturating_mul(depth.saturating_add(1))
+        .clamp(1, 50);
+    let Some(timeout) = probe_window(walk) else {
+        return Ok(false);
+    };
+    let (outcome, requests) =
+        crate::groups::lemmy::comment_list(&ap.core, &origin, post_id, depth, limit, timeout)
+            .await?;
+    walk.fetches = walk.fetches.saturating_add(requests);
+
+    let (mut comments, skipped, served_url) = match outcome {
+        crate::groups::lemmy::CommentListOutcome::Comments {
+            comments,
+            skipped,
+            served_url,
+        } => (comments, skipped, served_url),
+        crate::groups::lemmy::CommentListOutcome::Unsupported => return Ok(false),
+        crate::groups::lemmy::CommentListOutcome::Failed => {
+            // AP expansion may still reach part of the thread, but the
+            // selected backend did not complete its own pass.
+            walk.partial = true;
+            return Ok(false);
+        }
+    };
+    if !crate::search::resolve::same_origin(&served_url, &origin) {
+        walk.partial = true;
+        return Ok(false);
+    }
+    if skipped > 0 {
+        // Rows without usable ids cannot be indexed, so the page is
+        // incomplete even though the rest of it hydrates.
+        walk.partial = true;
+    }
+
+    comments.sort_by_key(|view| crate::groups::lemmy::path_depth(&view.path));
+    if comments.len() >= limit as usize {
+        // The API has no reliable cursor contract across the versions
+        // supported here, so a full page is conservative evidence of
+        // truncation. Some versions also ignore `limit` when
+        // `max_depth` is set — enforce the local cap regardless, after
+        // sorting so the shallowest parents survive truncation.
+        walk.partial = true;
+        comments.truncate(limit as usize);
+    }
+    // Classify each row once: the parent index, the materialization
+    // decision and the display-count guard must never diverge.
+    let rows: Vec<(
+        crate::groups::lemmy::CommentViewData,
+        crate::groups::lemmy::PayloadTrust,
+    )> = comments
+        .into_iter()
+        .map(|view| {
+            let trust = crate::groups::lemmy::payload_trust(&view, &origin);
+            (view, trust)
+        })
+        .collect();
+    let page = RestPage {
+        origin: &origin,
+        served_url: &served_url,
+        post_ap_id,
+        ap_ids_by_local_id: rows
+            .iter()
+            // Deleted/removed rows are never materialized, so they stay out
+            // of the parent index too — a child pointing at a skipped row's
+            // AP id would be an orphan link this walk never repairs.
+            .filter(|(view, trust)| {
+                !view.deleted
+                    && !view.removed
+                    && *trust != crate::groups::lemmy::PayloadTrust::Reject
+            })
+            .map(|(view, _)| (view.local_id, view.ap_id.clone()))
+            .collect(),
+    };
+    for (view, trust) in rows {
+        walk.scanned += 1;
+        if walk.exhausted() {
+            walk.partial = true;
+            break;
+        }
+        // `0.{id}` is depth 1. A hostile or drifting server can ignore
+        // `max_depth`, so enforce the configured depth locally too.
+        let comment_depth = crate::groups::lemmy::path_depth(&view.path).saturating_sub(1) as u32;
+        if comment_depth > depth {
+            walk.partial = true;
+            continue;
+        }
+        if view.deleted || view.removed {
+            continue;
+        }
+        hydrate_rest_comment(ap, &page, &view, trust, walk).await?;
+        // Vote totals in the index are display-only even when the
+        // comment body itself had to be dereferenced from another
+        // origin. A rejected mixed-origin row receives nothing at all.
+        if trust != crate::groups::lemmy::PayloadTrust::Reject {
+            store_rest_display_counts(
+                &ap.core.db,
+                &view,
+                ap.core.config.remote_context.counts_grace_seconds,
+            )
+            .await?;
+        }
+    }
+    Ok(true)
+}
+
+/// Shared context for the rows of one `comment/list` response.
+struct RestPage<'a> {
+    /// The post's origin — the only host whose rows may materialize.
+    origin: &'a str,
+    /// The URL the list was served from, the trust base for same-host
+    /// synthetic Notes.
+    served_url: &'a str,
+    post_ap_id: &'a str,
+    /// Parent index: host-local comment id -> canonical AP id.
+    ap_ids_by_local_id: HashMap<u64, String>,
+}
+
+/// Record a REST-derived ingest outcome. A failed ingest leaves the walk
+/// partial so a later walk or continuation can retry the row.
+fn record_rest_ingest(walk: &mut Walk, result: Result<bool>, what: &str) {
+    match result {
+        Ok(true) => walk.imported += 1,
+        Ok(false) => {}
+        Err(e) => {
+            walk.partial = true;
+            tracing::warn!(error = %e, what, "lemmy REST ingest failed");
+        }
+    }
+}
+
+/// Whether a synthetic same-host Note should be written. New rows always
+/// are. An existing row is only rewritten while it is an orphan whose
+/// parent has since become local (the repair): re-ingesting a linked row
+/// would bump `updated_at` on every `/context` read, and edits already
+/// arrive through AP `Update` delivery. An orphan whose parent is still
+/// absent is left untouched, so unresolved threads cause no write churn.
+async fn rest_note_needs_write(
+    db: &sqlx::PgPool,
+    existing: Option<&StatusRow>,
+    doc: &Value,
+) -> Result<bool> {
+    let Some(row) = existing else {
+        return Ok(true);
+    };
+    if row.in_reply_to_id.is_some() {
+        return Ok(false);
+    }
+    let Some(parent) = doc.get("inReplyTo").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    Ok(posts::load_by_uri(db, parent)
+        .await?
+        .is_some_and(|parent| !parent.tombstone))
+}
+
+/// Materialize (same-host) or dereference (foreign) one trusted REST row.
+/// Mixed-origin rows never reach here; tombstones are never resurrected.
+async fn hydrate_rest_comment(
+    ap: &ApContext,
+    page: &RestPage<'_>,
+    view: &crate::groups::lemmy::CommentViewData,
+    trust: crate::groups::lemmy::PayloadTrust,
+    walk: &mut Walk,
+) -> Result<()> {
+    use crate::groups::lemmy::PayloadTrust;
+    let existing = posts::load_by_uri(&ap.core.db, &view.ap_id).await?;
+    if existing.as_ref().is_some_and(|row| row.tombstone) {
+        return Ok(());
+    }
+    match trust {
+        PayloadTrust::Materialize => {
+            let indexed_parent_ap_id = crate::groups::lemmy::parent_comment_number(&view.path)
+                .and_then(|id| id.parse::<u64>().ok())
+                .and_then(|id| page.ap_ids_by_local_id.get(&id))
+                .map(String::as_str);
+            let doc = crate::groups::lemmy::synthetic_note(
+                view,
+                page.origin,
+                page.post_ap_id,
+                indexed_parent_ap_id,
+            );
+            if rest_note_needs_write(&ap.core.db, existing.as_ref(), &doc).await? {
+                let result = ingest(ap, page.served_url, &doc).await;
+                record_rest_ingest(walk, result, "same-host comment");
+            }
+        }
+        PayloadTrust::Dereference => {
+            if existing.is_none() {
+                match fetch(ap, &view.ap_id, walk).await? {
+                    Fetch::Doc(doc, url) => {
+                        let result = ingest(ap, &url, &doc).await;
+                        record_rest_ingest(walk, result, "foreign comment");
+                    }
+                    Fetch::Gone => {}
+                    Fetch::Transient => walk.partial = true,
+                }
+            }
+        }
+        PayloadTrust::Reject => {}
+    }
+    Ok(())
+}
+
 async fn run(ap: &ApContext, uri: &str, status_id: i64) -> Result<ThreadReport> {
     let mut walk = Walk::full();
     let out = expand(ap, uri, status_id, &mut walk).await?;
@@ -659,6 +1022,29 @@ async fn expand(
     let climbed = walk_ancestors(ap, AncestorStart::Doc(&target, &target_url), walk).await?;
     let mut queue = climbed.queue;
 
+    // Backend ownership belongs to the thread's post origin, not
+    // necessarily to the selected object: a Lemmy thread can be
+    // entered through a comment object hosted on the comment author's
+    // instance. Prefer the trusted `/post/{n}` anchor in the climbed
+    // chain; absent one, use the target's *fetch* origin — a claimed
+    // `id` naming another host is never trusted for backend selection.
+    let backend_host = post_anchor(&queue)
+        .or_else(|| {
+            let id = target.get("id").and_then(Value::as_str)?;
+            // Only a Lemmy-shaped target id (`/post/{n}` or `/comment/{n}`)
+            // can ever use the REST backend: the probe paths are parsed
+            // from that shape. Gating here keeps pure-AP threads — the
+            // common case — from paying a NodeInfo probe at all.
+            let shaped = crate::groups::lemmy::post_id_from_ap_id(id).is_some()
+                || crate::groups::lemmy::comment_id_from_ap_id(id).is_some();
+            (shaped && crate::search::resolve::same_origin(&target_url, id)).then_some(id)
+        })
+        .and_then(crate::groups::lemmy::host_with_port);
+    let backend = match backend_host {
+        Some(host) => backend_for(ap, &host, walk).await,
+        None => ThreadBackend::Mastodon,
+    };
+
     // Ingest ancestors root-first — every child materializes with its
     // parent already local, so `in_reply_to_id` links land.
     for (doc, url) in climbed.ancestors.iter().rev() {
@@ -673,13 +1059,44 @@ async fn expand(
     if let Err(e) = ingest(ap, &target_url, &target).await {
         tracing::warn!(error = %e, "thread target re-ingest failed");
     }
+    // A subscription keyed to the target while it was the orphan chain
+    // top can now move to the real root. This is housekeeping only —
+    // fan-out matches the whole chain even before the move — so a
+    // failure here must not fail the expansion or trigger a retry.
+    if status_id != 0 {
+        if let Err(e) = crate::groups::threads::rekey_subscriptions_for_tree(
+            &ap.core.db,
+            status_id,
+            ap.core.config.remote_context.path_max,
+        )
+        .await
+        {
+            tracing::warn!(status_id, error = %e, "thread subscription rekey failed");
+        }
+    }
+    let rest_hydrated = if backend == ThreadBackend::LemmyLike {
+        match expand_lemmy_replies(ap, &queue, walk).await {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::warn!(status_id, error = %e, "lemmy REST hydration failed");
+                walk.partial = true;
+                false
+            }
+        }
+    } else {
+        false
+    };
     // Engagement counters ride the expansion — the target doc carries
-    // the `likes`/`shares` collection refs.
-    if let Err(e) = maybe_refresh_counts(ap, status_id, &target, walk).await {
+    // the `likes`/`shares` collection refs, while Lemmy-like software
+    // exposes up/down votes through its REST backend. They run after
+    // the REST comment list so a count probe cannot starve descendants
+    // of the walk's fetch budget.
+    if let Err(e) = maybe_refresh_counts(ap, status_id, &target, &target_url, backend, walk).await {
         tracing::warn!(status_id, error = %e, "remote counts refresh failed");
     }
-
-    expand_replies(ap, &mut queue, walk).await?;
+    if !rest_hydrated {
+        expand_replies(ap, &mut queue, walk).await?;
+    }
 
     Ok(SelectionOutcome {
         imported: walk.imported,
@@ -847,33 +1264,106 @@ pub(crate) async fn expand_for_selection(
 // Remote engagement counters — `likes`/`shares`/`quotes` totals.
 // ---------------------------------------------------------------------------
 
-/// Refresh the remote like/boost/quote totals on `status_id` from its
-/// freshly fetched document — at most once per `counts_grace_seconds`.
-/// `likes`/`shares`/`quotes` may carry `totalItems` inline (no GET
-/// needed); a bare collection link costs one GET each, charged to
-/// `walk`'s fetch budget. Unreached collections stay NULL — never 0
-/// — and a refresh that fetched nothing leaves the row alone so the
-/// next expansion retries.
+/// The Lemmy REST count probe for a budgeted walk — `None` leaves the
+/// decision to the AP `likes`/`shares`/`quotes` fallback. The probe
+/// goes to the target id's own origin, so the claimed id must be
+/// same-origin with the fetch URL: the same anchor rule the replies
+/// backend applies.
+async fn lemmy_rest_counts(
+    ap: &ApContext,
+    target_doc: &Value,
+    target_url: &str,
+    walk: &mut Walk,
+) -> Result<Option<crate::groups::lemmy::VoteCounts>> {
+    let Some(ap_id) = target_doc.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if !crate::search::resolve::same_origin(target_url, ap_id) {
+        return Ok(None);
+    }
+    let Some(timeout) = probe_window(walk) else {
+        return Ok(None);
+    };
+    let (outcome, requests) = crate::groups::lemmy::vote_counts(&ap.core, ap_id, timeout).await?;
+    walk.fetches = walk.fetches.saturating_add(requests);
+    Ok(match outcome {
+        crate::groups::lemmy::CountsOutcome::Counts(counts) => Some(counts),
+        crate::groups::lemmy::CountsOutcome::Failed => {
+            walk.partial = true;
+            None
+        }
+        crate::groups::lemmy::CountsOutcome::Unsupported => None,
+    })
+}
+
+/// Refresh the remote engagement totals on `status_id` — at most once
+/// per `counts_grace_seconds`, unless `remote_counts_stale` was set by
+/// an announced vote, in which case the row is treated as past grace.
+/// Lemmy-like software supplies up/down votes through its REST backend
+/// only: its AP objects do not carry comparable vote collections, and a
+/// collection total must never overwrite a REST total. AP backends use
+/// `likes`/`shares`/`quotes` collections, whose `totalItems` may be
+/// inline or cost one GET each. Unreached collections stay NULL — never
+/// 0 — and a refresh that fetched nothing leaves the row (and the stale
+/// flag) alone so the next expansion retries.
+///
+/// A stale mark carries its set time (`remote_counts_stale_at`): a
+/// refresh only clears a mark that predates its probe, so a vote
+/// announced while the probe was in flight keeps the row stale instead
+/// of being silently erased by the snapshot write.
 async fn maybe_refresh_counts(
     ap: &ApContext,
     status_id: i64,
     target_doc: &Value,
+    target_url: &str,
+    backend: ThreadBackend,
     walk: &mut Walk,
 ) -> Result<()> {
     if status_id == 0 {
         return Ok(());
     }
-    let fetched_at: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT remote_counts_fetched_at FROM statuses WHERE id = $1")
-            .bind(status_id)
-            .fetch_optional(&ap.core.db)
-            .await?
-            .flatten();
+    // The DB clock at read time bounds the probe window: a stale mark
+    // set after this instant (a vote announced during the probe) must
+    // survive the write below.
+    let freshness: Option<(Option<DateTime<Utc>>, bool, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT remote_counts_fetched_at, remote_counts_stale, now() \
+         FROM statuses WHERE id = $1",
+    )
+    .bind(status_id)
+    .fetch_optional(&ap.core.db)
+    .await?;
+    let (fetched_at, stale, probe_started) = freshness.unwrap_or((None, false, Utc::now()));
     let grace = ap.core.config.remote_context.counts_grace_seconds as i64;
-    if let Some(ts) = fetched_at {
-        if (Utc::now() - ts).num_seconds() < grace {
-            return Ok(());
+    if !stale && fetched_at.is_some_and(|ts| (Utc::now() - ts).num_seconds() < grace) {
+        return Ok(());
+    }
+
+    if backend == ThreadBackend::LemmyLike {
+        if let Some(counts) = lemmy_rest_counts(ap, target_doc, target_url, walk).await? {
+            // `score` is deliberately never read: it is a net total
+            // that can be negative, not an upvote count. The stale
+            // guard skips the whole write when a vote was announced
+            // during the probe — the snapshot may predate it, and a
+            // stale row refreshes on the next expansion anyway.
+            sqlx::query(
+                "UPDATE statuses SET \
+                     remote_likes_count = $2, \
+                     remote_downvotes_count = $3, \
+                     remote_counts_fetched_at = now(), \
+                     remote_counts_stale = false, \
+                     remote_counts_stale_at = NULL \
+                 WHERE id = $1 \
+                   AND (remote_counts_stale_at IS NULL \
+                        OR remote_counts_stale_at <= $4)",
+            )
+            .bind(status_id)
+            .bind(counts.upvotes)
+            .bind(counts.downvotes)
+            .bind(probe_started)
+            .execute(&ap.core.db)
+            .await?;
         }
+        return Ok(());
     }
     let mut likes = None;
     let mut shares = None;
@@ -917,18 +1407,24 @@ async fn maybe_refresh_counts(
     }
     // COALESCE keeps the last fetched total when a refresh misses one
     // collection — a dead `shares` link must not erase a prior count.
+    // The stale guard matches the REST write above: a vote announced
+    // during the collections walk keeps the row stale.
     sqlx::query(
         "UPDATE statuses SET \
              remote_likes_count = COALESCE($2, remote_likes_count), \
              remote_shares_count = COALESCE($3, remote_shares_count), \
              remote_quotes_count = COALESCE($4, remote_quotes_count), \
-             remote_counts_fetched_at = now() \
-         WHERE id = $1",
+             remote_counts_fetched_at = now(), \
+             remote_counts_stale = false, \
+             remote_counts_stale_at = NULL \
+         WHERE id = $1 \
+           AND (remote_counts_stale_at IS NULL OR remote_counts_stale_at <= $5)",
     )
     .bind(status_id)
     .bind(likes)
     .bind(shares)
     .bind(quotes)
+    .bind(probe_started)
     .execute(&ap.core.db)
     .await?;
     Ok(())
@@ -1078,6 +1574,17 @@ impl JobHandler for ThreadPathJob {
                     .await?;
             }
             tx.commit().await?;
+            if let Some(parent_id) = relinked {
+                if let Err(e) = crate::groups::threads::rekey_subscriptions_for_tree(
+                    &ctx.db,
+                    parent_id,
+                    ctx.config.remote_context.path_max,
+                )
+                .await
+                {
+                    tracing::warn!(status_id, error = %e, "thread subscription rekey failed");
+                }
+            }
             record_path_done(&ctx.db, status_id).await?;
             Ok(())
         }
@@ -1097,8 +1604,101 @@ impl JobHandler for ThreadPathJob {
     }
 }
 
+/// `JobKind::ThreadRefresh` — the config-gated periodic sweep for
+/// subscribed remote roots. The sweep only fans out `ThreadExpand`
+/// jobs; each expansion keeps the normal per-status lock, walk caps
+/// and domain circuit breaker. The batch is bounded so an oversized
+/// subscription table cannot turn one cron tick into an unbounded
+/// fan-out, and least-recently-expanded roots go first so the cap does
+/// not permanently starve older rows.
+pub struct ThreadRefreshJob {
+    ap: ApContext,
+}
+
+impl ThreadRefreshJob {
+    /// Create the handler.
+    pub fn new(ap: ApContext) -> Self {
+        ThreadRefreshJob { ap }
+    }
+}
+
+#[async_trait::async_trait]
+impl JobHandler for ThreadRefreshJob {
+    async fn run(&self, ctx: &JobContext, _payload: &Value) -> Result<()> {
+        const BATCH: i64 = 100;
+        let roots = sqlx::query_scalar::<_, i64>(
+            "SELECT s.id FROM thread_subscriptions ts \
+             JOIN statuses s ON s.id = ts.root_status_id \
+             LEFT JOIN status_expansions se ON se.status_id = s.id \
+             WHERE NOT s.local AND s.uri IS NOT NULL AND NOT s.tombstone \
+             GROUP BY s.id \
+             ORDER BY MIN(se.subtree_done_at) NULLS FIRST, s.id DESC LIMIT $1",
+        )
+        .bind(BATCH)
+        .fetch_all(&ctx.db)
+        .await?;
+        for root in roots {
+            self.ap
+                .core
+                .dispatcher
+                .enqueue(
+                    JobKind::ThreadExpand,
+                    json!({"status_id": root, "round": 0}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Register this module's job handlers.
 pub(crate) fn register(registry: &mut crate::jobs::Registry, ap: &ApContext) {
     registry.register(JobKind::ThreadExpand, ThreadExpandJob::new(ap.clone()));
     registry.register(JobKind::ThreadPath, ThreadPathJob::new(ap.clone()));
+    registry.register(JobKind::ThreadRefresh, ThreadRefreshJob::new(ap.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walk(deadline: Instant, fetches: u32, max_fetches: u32) -> Walk {
+        Walk {
+            deadline,
+            fetches,
+            pages: 0,
+            scanned: 0,
+            imported: 0,
+            partial: false,
+            max_fetches,
+            max_pages: 0,
+            max_chain: 0,
+            max_depth: 0,
+            max_breadth: 0,
+        }
+    }
+
+    #[test]
+    fn probe_window_fails_closed_on_expired_deadline() {
+        let mut walk = walk(Instant::now() - Duration::from_secs(1), 0, 10);
+        assert!(probe_window(&mut walk).is_none());
+        assert!(walk.partial);
+    }
+
+    #[test]
+    fn probe_window_fails_closed_when_the_probe_pair_does_not_fit() {
+        // One fetch of headroom is not enough for the reserved v3/v4 pair.
+        let mut walk = walk(Instant::now() + Duration::from_secs(10), 9, 10);
+        assert!(probe_window(&mut walk).is_none());
+        assert!(walk.partial);
+    }
+
+    #[test]
+    fn probe_window_returns_the_remaining_deadline_when_budget_fits() {
+        let mut walk = walk(Instant::now() + Duration::from_secs(10), 8, 10);
+        let timeout = probe_window(&mut walk).expect("probe window");
+        assert!(!timeout.is_zero());
+        assert!(timeout <= Duration::from_secs(10));
+        assert!(!walk.partial);
+    }
 }

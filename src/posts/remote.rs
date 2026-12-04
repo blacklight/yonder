@@ -32,16 +32,24 @@ pub(crate) const NOTE_TYPES: &[&str] = &[
     "Note", "Question", "Article", "Page", "Audio", "Video", "Event",
 ];
 
-/// Where a remote object came from — inbox delivery vs a fetch
-/// (context expansion, search resolve, outbox sync). Fetched objects
-/// skip the inbox-only side effects: mention notifications (a
-/// backfilled thread must not notify about years-old replies) and
-/// the `ThreadPath` trigger (the walk that fetched them already
-/// materializes their path — a trigger per ingested ancestor would
-/// cascade past `path_max`).
+/// Where a remote object came from — author inbox delivery, verified
+/// group redistribution, or a fetch (context expansion, search resolve,
+/// outbox sync). Provenance controls inbox-only side effects:
+/// notification fan-out and the `ThreadPath` ancestor-fetch trigger.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IngestOrigin {
     Inbox,
+    /// Verified redistribution by a group Announce. It is not author
+    /// inbox delivery, so mention fan-out and `ThreadPath` stay closed —
+    /// a group's redistribution must not cause remote ancestor fetches
+    /// the author did not initiate. It is also not a backfill: explicit
+    /// thread subscribers may notify because the redistribution itself
+    /// is the delivery signal.
+    Announce,
+    /// Context expansion, search resolve, outbox sync or another
+    /// backfill. Fetched objects skip mention and thread notifications,
+    /// and skip `ThreadPath` because the walk that fetched them already
+    /// materializes their path.
     Fetch,
 }
 
@@ -62,6 +70,20 @@ pub(crate) async fn handle_as(
     raw: &Value,
     origin: IngestOrigin,
 ) -> bool {
+    handle_as_with_group_hint(core, activity, raw, origin, None).await
+}
+
+/// [`handle_as`] with the announcing group that was already verified by
+/// the group ingestion pipeline. The hint only chooses which author
+/// audience claim is materialized first; provenance remains `audience`
+/// until the Announce ingester upgrades it.
+pub(crate) async fn handle_as_with_group_hint(
+    core: &ApCore,
+    activity: &pubby_sdk::Activity,
+    raw: &Value,
+    origin: IngestOrigin,
+    group_hint: Option<&crate::groups::context::GroupContext>,
+) -> bool {
     let object = raw.get("object").cloned().unwrap_or(Value::Null);
     match activity.activity_type.as_str() {
         "Create" | "Update" => {
@@ -74,7 +96,7 @@ pub(crate) async fn handle_as(
             {
                 return true;
             }
-            match upsert(core, activity, &object).await {
+            match upsert(core, activity, &object, group_hint).await {
                 Err(e) => tracing::warn!(error = %e, "remote status upsert failed"),
                 Ok(outcome) => {
                     if let Some(uri) = object.get("id").and_then(|v| v.as_str()) {
@@ -107,9 +129,15 @@ pub(crate) async fn handle_as(
                                         // objects skip the gate —
                                         // the walk that fetched them
                                         // already materializes their
-                                        // path.
+                                        // path. Group Announce
+                                        // redistribution skips it
+                                        // too: the ancestor walk is
+                                        // an author-delivery
+                                        // concept, and redistribution
+                                        // is not author delivery.
                                         let fetched = origin == IngestOrigin::Fetch;
-                                        let path_job_claimed = !fetched
+                                        let author_delivered = origin == IngestOrigin::Inbox;
+                                        let path_job_claimed = author_delivered
                                             && reply_needs_path(&status)
                                             && path_audience(core, &status).await.unwrap_or(false)
                                             && !thread_path_throttled(core, status.account_id)
@@ -127,7 +155,7 @@ pub(crate) async fn handle_as(
                                                         .dispatcher
                                                         .enqueue_delayed(
                                                             JobKind::TimelineFanOut,
-                                                            json!({ "status_id": status.id }),
+                                                            json!({ "status_id": status.id, "thread_notify": true }),
                                                             Duration::from_secs(10),
                                                         )
                                                         .await;
@@ -143,20 +171,23 @@ pub(crate) async fn handle_as(
                                                 }
                                             };
                                         if !path_job_claimed {
-                                            crate::timelines::fanout::enqueue(
+                                            crate::timelines::fanout::enqueue_with_thread_notify(
                                                 &core.dispatcher,
                                                 status.id,
+                                                !fetched,
                                             )
                                             .await;
                                             crate::timelines::stream::publish_update(&ctx, &status)
                                                 .await;
                                         }
                                         // Mention notifications are
-                                        // inbox-only — a
-                                        // fetched/backfilled thread
-                                        // must not re-notify about
-                                        // old replies.
-                                        if !fetched {
+                                        // author-inbox-only. A verified
+                                        // group Announce may notify
+                                        // explicit thread subscribers,
+                                        // but redistribution still is
+                                        // not proof the author meant
+                                        // to deliver mentions here.
+                                        if author_delivered {
                                             let res = crate::notifications::emit::emit_for_status(
                                                 &core.db,
                                                 &core.dispatcher,
@@ -616,6 +647,7 @@ fn infer_visibility(
     activity: &pubby_sdk::Activity,
     object: &Value,
     actor_id: &str,
+    group: Option<&crate::groups::context::GroupContext>,
 ) -> &'static str {
     // Activity addressing is parsed on the `Activity`; object
     // addressing supplements it (some servers address only the inner
@@ -634,6 +666,17 @@ fn infer_visibility(
     let followers = followers_url(actor_id);
     if to.iter().chain(cc.iter()).any(|u| *u == followers) {
         return "followers_only";
+    }
+    // Threadiverse private communities address the *group's* followers
+    // collection rather than the author's (which group posts may not
+    // even have). The URL comes from the stored actor document for
+    // remote groups — never a synthesized guess.
+    if let Some(group) = group {
+        if let Some(group_followers) = &group.followers_url {
+            if to.iter().chain(cc.iter()).any(|u| u == group_followers) {
+                return "followers_only";
+            }
+        }
     }
     "direct"
 }
@@ -670,7 +713,12 @@ enum Upsert {
 /// `Person` while `attributedTo` is the `Group` — the actor may be the
 /// attributedTo, the object-level `actor`, or a disclosed organizer,
 /// provided its host matches the object id's host.
-async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -> Result<Upsert> {
+async fn upsert(
+    core: &ApCore,
+    activity: &pubby_sdk::Activity,
+    object: &Value,
+    group_hint: Option<&crate::groups::context::GroupContext>,
+) -> Result<Upsert> {
     let Some(author) = attributed_to(object) else {
         return Ok(Upsert::Ignored);
     };
@@ -750,9 +798,26 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
         // (some servers never send the Create).
     }
 
+    // Group context is detected before the write transaction: resolving
+    // an unknown remote group may perform a bounded signed fetch, which
+    // must never happen while rows are locked. A verified group Announce
+    // supplies the group here so a multi-community object cannot have its
+    // initial audience claim stolen by whichever community sorts first.
+    let group_context = if let Some(group) = group_hint {
+        Some(group.clone())
+    } else {
+        match crate::groups::context::detect(core, activity, object).await {
+            Ok(group) => group,
+            Err(e) => {
+                tracing::warn!(uri = %object_id, error = %e, "group context detection failed");
+                None
+            }
+        }
+    };
     let account_id = ensure_account(core, &author).await?;
-    let visibility = infer_visibility(activity, object, &author);
+    let visibility = infer_visibility(activity, object, &author, group_context.as_ref());
     let is_event_obj = object_type == "Event";
+    let article_meta = matches!(object_type, "Article" | "Page");
     // Parsed once here — pure — and reused for media resolution and
     // the post-upsert `events` sync inside the transaction.
     let parsed_event =
@@ -794,7 +859,8 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
     // Events are NOT folded like Mastodon "converted" types: the name
     // lives in `statuses.title`, the structured fields in the `events`
     // table, and `summary` never becomes body text or a CW.
-    let converted = matches!(object_type, "Article" | "Page" | "Audio" | "Video");
+    let converted =
+        matches!(object_type, "Article" | "Page" | "Audio" | "Video") && group_context.is_none();
     // Inline `<img>`s in remote HTML are only trusted when the same
     // object also delivers the image as an attachment (Yonder/Mastodon
     // style) — or, for the converted long-form types, unconditionally:
@@ -905,8 +971,8 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
     // when/where/description preamble (Yonder emits it for
     // Mastodon-style clients, Gancio repeats the description there),
     // which the event card already renders structured.
-    let spoiler =
-        (!converted && !is_event_obj && !summary_text.is_empty()).then_some(summary_text.clone());
+    let spoiler = (!converted && !article_meta && !is_event_obj && !summary_text.is_empty())
+        .then_some(summary_text.clone());
     let sensitive = object
         .get("sensitive")
         .and_then(|v| v.as_bool())
@@ -984,7 +1050,6 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
     // text, already bounded by the column CHECKs. Events share the
     // `title` column (the event name); `summary` keeps the remote AS2
     // summary for search but is never rendered.
-    let article_meta = matches!(object_type, "Article" | "Page");
     let has_meta = article_meta || is_event_obj;
     let title_col = if is_event_obj {
         // The parser already resolved `name`/`nameMap` (event
@@ -1407,6 +1472,27 @@ async fn upsert(core: &ApCore, activity: &pubby_sdk::Activity, object: &Value) -
                 .bind(new_q)
                 .execute(&mut *tx)
                 .await?;
+        }
+    }
+    // Author-claimed group audience. Only remote groups are written
+    // here: local-group admission is policy-checked by `groups::inbound`
+    // before the verified `local` row is written. `announce` rows are
+    // written (or upgrade this row) by the Announce ingester.
+    if let Some(group) = &group_context {
+        if !group.local {
+            let followers_addressed = crate::groups::context::followers_addressed(group, object);
+            let audience_scope = matches!(visibility, "followers_only" | "private")
+                .then(|| crate::groups::context::infer_audience_scope(group, object, &author));
+            crate::groups::context::write_status_group(
+                &mut tx,
+                status_id,
+                group,
+                "audience",
+                followers_addressed,
+                audience_scope,
+                false,
+            )
+            .await?;
         }
     }
     tx.commit().await?;
@@ -1890,6 +1976,12 @@ async fn tombstone(core: &ApCore, activity: &pubby_sdk::Activity, object_id: &st
         .execute(&core.db)
         .await?;
     }
+    let post_ctx = crate::timelines::stream::post_ctx_for_core(core);
+    if let Err(e) =
+        crate::groups::announce::tombstone_group_boosts_for_target(&post_ctx, existing.id).await
+    {
+        tracing::warn!(status_id = existing.id, error = %e, "group boost tombstone failed");
+    }
     crate::timelines::fanout::remove_quiet(
         &core.db,
         &core.redis,
@@ -2227,7 +2319,7 @@ impl RemoteStatusFetchJob {
             }
         }
         let fetched = match lookup::fetch_remote_object_detailed(ap, uri).await? {
-            lookup::RemoteFetch::Gone => {
+            lookup::RemoteFetch::Gone | lookup::RemoteFetch::Deleted { .. } => {
                 let _ = cache
                     .set(&key, &json!({"s": "fail"}), FAIL_MARKER_TTL)
                     .await;

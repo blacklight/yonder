@@ -19,6 +19,9 @@ pub struct AccountRow {
     pub bio: Option<String>,
     pub locked: bool,
     pub bot: bool,
+    /// `accounts.actor_type` (`Person`/`Group`/…). Only `Group` maps to
+    /// the Mastodon entity's `group` flag.
+    pub actor_type: String,
     pub discoverable: bool,
     pub avatar_path: Option<String>,
     pub banner_path: Option<String>,
@@ -48,7 +51,7 @@ pub struct AccountRow {
 
 /// The `accounts`/`users` projection [`load`] and [`load_many`] share.
 const ACCOUNT_COLS: &str = "a.id, a.username, a.domain, a.actor_id, a.url, a.display_name, \
-        a.bio, a.locked, a.bot, a.discoverable, a.avatar_path, \
+        a.bio, a.locked, a.bot, a.actor_type, a.discoverable, a.avatar_path, \
         a.banner_path, a.avatar_remote_url, a.banner_remote_url, \
         a.avatar_blurhash, a.header_blurhash, \
         a.profile_fields, a.followers_count, a.following_count, \
@@ -216,6 +219,7 @@ fn account_row(r: &sqlx::postgres::PgRow) -> AccountRow {
         bio: r.get("bio"),
         locked: r.get("locked"),
         bot: r.get("bot"),
+        actor_type: r.get("actor_type"),
         discoverable: r.get("discoverable"),
         avatar_path: r.get("avatar_path"),
         banner_path: r.get("banner_path"),
@@ -385,7 +389,7 @@ pub fn to_account(account: &AccountRow, base_url: &str, config: &crate::config::
         "header_static": media_url(config, base_url, &account.banner_path, &account.banner_remote_url),
         "locked": account.locked,
         "bot": account.bot,
-        "group": false,
+        "group": account.actor_type == "Group",
         "discoverable": account.discoverable,
         // Local accounts honor the search-engine opt-out; remote rows
         // carry no users.indexable and stay unmarked.
@@ -436,6 +440,90 @@ pub(crate) fn emoji_texts(account: &AccountRow) -> Vec<&str> {
     texts
 }
 
+/// Batch-load the `yonder.group` metadata for a page of accounts.
+/// Local groups expose their posting policy, owner and moderator ids;
+/// remote groups only expose `is_local: false`. Missing local settings
+/// (an inconsistent partial row) degrade to the same minimal shape.
+async fn load_group_meta(
+    db: &sqlx::PgPool,
+    accounts: &[AccountRow],
+) -> Result<std::collections::HashMap<i64, Value>> {
+    use sqlx::Row;
+    let ids: Vec<i64> = accounts
+        .iter()
+        .filter(|a| a.actor_type == "Group")
+        .map(|a| a.id)
+        .collect();
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for account in accounts.iter().filter(|a| a.actor_type == "Group") {
+        out.insert(account.id, json!({"is_local": account.domain.is_none()}));
+    }
+    let local_rows =
+        sqlx::query("SELECT account_id, posting_policy, downvote_policy, rules FROM groups WHERE account_id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+    for row in &local_rows {
+        let id: i64 = row.get("account_id");
+        if let Some(meta) = out.get_mut(&id) {
+            meta["posting_policy"] = row.get::<String, _>("posting_policy").into();
+            meta["downvote_policy"] = row.get::<String, _>("downvote_policy").into();
+            meta["rules"] = row
+                .get::<Option<String>, _>("rules")
+                .map(Into::into)
+                .unwrap_or(Value::Null);
+        }
+    }
+    // Raw bio for owner/moderator edit forms — the public `note` field is
+    // rendered HTML and must not round-trip through a textarea. Only local
+    // groups are editable through this instance, so remote groups do not
+    // expose a second copy of their stored bio here.
+    for account in accounts
+        .iter()
+        .filter(|a| a.actor_type == "Group" && a.domain.is_none())
+    {
+        if let Some(meta) = out.get_mut(&account.id) {
+            meta["note"] = account.bio.clone().map(Into::into).unwrap_or(Value::Null);
+        }
+    }
+    let moderator_rows = sqlx::query(
+        "SELECT gm.group_account_id, gm.account_id, gm.role FROM group_moderators gm \
+         JOIN accounts a ON a.id = gm.account_id \
+         WHERE gm.group_account_id = ANY($1) AND a.deleted_at IS NULL \
+           AND a.suspended_at IS NULL \
+         ORDER BY gm.created_at, gm.account_id",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await?;
+    let mut moderators: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    for row in &moderator_rows {
+        let group_id: i64 = row.get("group_account_id");
+        let account_id: i64 = row.get("account_id");
+        let role: String = row.get("role");
+        if let Some(meta) = out.get_mut(&group_id) {
+            if role == "owner" {
+                meta["owner"] = json!(account_id.to_string());
+            } else {
+                moderators
+                    .entry(group_id)
+                    .or_default()
+                    .push(account_id.to_string());
+            }
+        }
+    }
+    for (group_id, ids) in moderators {
+        if let Some(meta) = out.get_mut(&group_id) {
+            meta["moderators"] = json!(ids);
+        }
+    }
+    Ok(out)
+}
+
 /// The full Account entity every API surface should emit:
 /// `to_account` + the nested `moved` target + the epic-20 emoji
 /// pass (`note`/`fields` `<img>` substitution and the `emojis`
@@ -471,6 +559,7 @@ pub async fn account_entities(
     let mut maps: std::collections::HashMap<Option<String>, EmojiMap> =
         std::collections::HashMap::new();
     let mut out = Vec::with_capacity(accounts.len());
+    let group_meta = load_group_meta(db, accounts).await?;
     for account in accounts {
         let mut entity = to_account(account, base_url, config);
         entity["moved"] =
@@ -480,6 +569,12 @@ pub async fn account_entities(
         // flag it so a client can still show "moved to unavailable".
         if account.moved_to_account_id.is_some() && entity["moved"].is_null() {
             entity["yonder"]["moved_unavailable"] = json!(true);
+        }
+        if account.actor_type == "Group" {
+            entity["yonder"]["group"] = group_meta
+                .get(&account.id)
+                .cloned()
+                .unwrap_or_else(|| json!({"is_local": account.domain.is_none()}));
         }
         if emoji_texts(account)
             .iter()

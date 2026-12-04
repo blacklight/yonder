@@ -21,7 +21,9 @@ import { ApiError } from "@/api/errors";
 import { customEmojis } from "@/api/emojis";
 import { composeLimits } from "@/api/instance";
 import { search } from "@/api/search";
+import { listGroups } from "@/api/groups";
 import { useComposeStore, emptyEventDraft } from "@/stores/compose";
+import type { GroupAudience } from "@/stores/compose";
 import { useInstanceStore } from "@/stores/instance";
 import { useToastsStore } from "@/stores/toasts";
 import { useSettingsStore } from "@/stores/settings";
@@ -123,6 +125,14 @@ function scheduledIsPast() {
 const schedulePast = computed(scheduledIsPast);
 const isArticle = computed(() => d.value.postType === "article");
 const isEvent = computed(() => d.value.postType === "event");
+const isGroupTarget = computed(() => Boolean(d.value.groupId));
+// A channel target is a thread starter: explicit title wins, otherwise
+// the backend consumes the CW as the title (and finally the first line).
+const groupTitleHint = computed(() =>
+  isGroupTarget.value && d.value.cwEnabled && !d.value.title.trim()
+    ? t("compose.groupCwTitleHint")
+    : null,
+);
 // Event authoring needs a name (shared `title`), a start time in a
 // valid zone, and — unless postponed — nothing else mandatory; the
 // server re-validates the full payload.
@@ -145,6 +155,13 @@ const canPost = computed(
     (!isArticle.value || d.value.title.trim().length > 0) &&
     (d.value.text.trim().length > 0 ||
       media.value.length > 0 ||
+      // A channel thread may be title-only: the explicit title wins,
+      // otherwise the backend consumes the CW as its title.
+      (isGroupTarget.value &&
+        Boolean(
+          d.value.title.trim() ||
+          (d.value.cwEnabled && d.value.spoilerText.trim()),
+        )) ||
       (isEvent.value && Boolean(d.value.event))),
 );
 
@@ -222,8 +239,43 @@ const VISIBILITIES: StatusVisibility[] = [
 ];
 const CONTENT_TYPES = ["text/plain", "text/markdown"];
 const POST_TYPES = ["note", "article", "event"];
+const isGroup = computed(() => Boolean(d.value.groupId || d.value.groupAcct));
 const postTypeOptions = computed(() =>
-  POST_TYPES.filter((pt) => pt !== "event" || eventsEnabled.value),
+  POST_TYPES.filter(
+    (pt) =>
+      (!isGroup.value || pt === "note") &&
+      (pt !== "event" || eventsEnabled.value),
+  ),
+);
+const visibilityOptions = computed(() =>
+  VISIBILITIES.filter(
+    (v) =>
+      (!isGroup.value || v !== "direct") &&
+      (!d.value.groupThreadVisibility || v === d.value.groupThreadVisibility),
+  ),
+);
+const GROUP_AUDIENCES: GroupAudience[] = ["community", "author", "combined"];
+const groupAudienceOptions = computed(() =>
+  GROUP_AUDIENCES.filter(
+    (a) =>
+      (d.value.visibility !== "local" || a !== "combined") &&
+      (!d.value.groupThreadAudience || a === d.value.groupAudience),
+  ),
+);
+
+function groupAudienceLabel(audience: GroupAudience): string {
+  if (d.value.visibility === "local") {
+    return audience === "community"
+      ? "compose.groupAudience_localCommunity"
+      : "compose.groupAudience_localInstance";
+  }
+  return `compose.groupAudience_${audience}`;
+}
+
+const groupAudienceVisible = computed(
+  () =>
+    isGroup.value &&
+    (d.value.visibility === "private" || d.value.visibility === "local"),
 );
 // `<option>` can't carry SVG icons — emoji glyphs stand in so the
 // choices are still visually distinguished inside the native picker.
@@ -277,20 +329,23 @@ onMounted(async () => {
       const s = await getStatus(edit);
       editId.value = edit;
       media.value = s.media_attachments;
+      const group = s.in_reply_to_id ? null : (s.yonder?.group ?? null);
       // A dirty draft is parked, not destroyed — restored after the
       // edit is submitted (see `unstash` in the reset path below).
       if (compose.isDirty) compose.stash();
       compose.update({
         text: s.yonder?.source ?? s.content.replace(/<[^>]+>/g, ""),
         contentType: s.yonder?.content_type ?? "text/plain",
-        postType: s.yonder?.article
-          ? "article"
-          : s.yonder?.event
-            ? "event"
-            : "note",
+        postType: group
+          ? "note"
+          : s.yonder?.article
+            ? "article"
+            : s.yonder?.event
+              ? "event"
+              : "note",
         title: s.yonder?.article?.title ?? s.yonder?.event?.name ?? "",
-        summary: s.yonder?.article?.summary ?? "",
-        coverMediaId: s.yonder?.article?.cover?.id ?? null,
+        summary: group ? "" : (s.yonder?.article?.summary ?? ""),
+        coverMediaId: group ? null : (s.yonder?.article?.cover?.id ?? null),
         event: s.yonder?.event ? eventDraftFromStatus(s) : null,
         visibility: s.visibility,
         language: s.language,
@@ -298,6 +353,9 @@ onMounted(async () => {
         cwEnabled: Boolean(s.spoiler_text),
         spoilerText: s.spoiler_text,
         mediaIds: s.media_attachments.map((m) => m.id),
+        groupId: group?.id ?? null,
+        groupAcct: group?.acct ?? null,
+        groupAudience: group?.audience_scope ?? null,
         // An edit never carries reply/quote context.
         inReplyToId: null,
         replyToAcct: null,
@@ -314,7 +372,7 @@ onMounted(async () => {
   }
   // A fresh standalone window drops stale reply/quote/DM context
   // (persisted from a previous session — no live opener owns it).
-  // Typed text, media and settings survive; only the targeting goes.
+  // Typed text, media, settings and an explicit channel target survive.
   if (props.standalone && compose.hasContext && !compose.contextIsLive) {
     compose.clearContext();
   }
@@ -507,6 +565,71 @@ function toggleEvent() {
   }
 }
 
+// Channel picker — followed/moderated groups. The explicit id is
+// submitted, so the text doesn't need a `!mention` seed.
+const channelOpen = ref(false);
+const channelLoading = ref(false);
+const channelGroups = ref<Account[]>([]);
+const channelQuery = ref("");
+const channelError = ref<string | null>(null);
+let channelSearchSeq = 0;
+let channelSearchTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function loadChannelPickerRows(query = "") {
+  const seq = ++channelSearchSeq;
+  channelLoading.value = true;
+  channelError.value = null;
+  try {
+    const rows = query
+      ? // The directory endpoint scopes over local and known remote groups;
+        // `q` matches name/display name/domain server-side.
+        [(await listGroups({ scope: "all", q: query, limit: 20 })).items]
+      : await Promise.all([
+          listGroups({ scope: "subscribed", limit: 40 }).then((p) => p.items),
+          listGroups({ scope: "mine", limit: 40 }).then((p) => p.items),
+        ]);
+    if (seq !== channelSearchSeq) return;
+    const seen = new Set<string>();
+    channelGroups.value = rows.flat().filter((g) => {
+      if (seen.has(g.id)) return false;
+      seen.add(g.id);
+      return true;
+    });
+  } catch (e) {
+    if (seq === channelSearchSeq) {
+      channelGroups.value = [];
+      channelError.value = e instanceof Error ? e.message : String(e);
+    }
+  } finally {
+    if (seq === channelSearchSeq) channelLoading.value = false;
+  }
+}
+
+async function openChannelPicker() {
+  channelOpen.value = true;
+  channelQuery.value = "";
+  await loadChannelPickerRows();
+}
+
+function onChannelQuery(value: string) {
+  channelQuery.value = value;
+  clearTimeout(channelSearchTimer);
+  channelSearchTimer = setTimeout(() => {
+    void loadChannelPickerRows(value.trim());
+  }, 250);
+}
+
+function pickChannel(group: Account) {
+  compose.update({
+    groupId: group.id,
+    groupAcct: group.acct,
+    visibility: "private",
+    groupAudience: "community",
+    postType: "note",
+  });
+  channelOpen.value = false;
+}
+
 /** `yonder.event` entity → `EventDraft` for `?edit=` hydration.
  * Wall times are re-zoned into `datetime-local` strings; `invitees`
  * comes back on the entity for the organizer so an edit doesn't
@@ -624,10 +747,11 @@ function insertEmoji(emoji: EmojiSelection) {
 // query the search endpoint (debounced); `:` filters the uploaded
 // emoji plus the named unicode set entirely locally.
 const MENTION_RE = /(?:^|[\s([{"'])@([A-Za-z0-9_.]+(?:@[A-Za-z0-9_.-]*)?)$/;
+const GROUP_RE = /(?:^|[\s([{"'])!([A-Za-z0-9_.]+(?:@[A-Za-z0-9_.-]*)?)$/;
 const EMOJI_RE = /(?:^|[\s([{"']):([A-Za-z0-9_+-]*)$/;
 const HASHTAG_RE = /(?:^|[\s([{"'])#([\p{L}\p{N}_]*)$/u;
 
-type AcKind = "mention" | "emoji" | "hashtag";
+type AcKind = "mention" | "group" | "emoji" | "hashtag";
 const acKind = ref<AcKind | null>(null);
 const acToken = ref<{ start: number; token: string } | null>(null);
 const acItems = ref<AcItem[]>([]);
@@ -649,6 +773,16 @@ const accountItem = (a: Account): AcItem => ({
   label: a.display_name || a.username,
   labelEmojis: a.emojis,
   detail: `@${a.acct}`,
+});
+
+const groupItem = (a: Account): AcItem => ({
+  id: `g:${a.id}`,
+  insert: `!${a.acct} `,
+  img: a.avatar,
+  label: a.display_name || a.username,
+  labelEmojis: a.emojis,
+  detail: `!${a.acct}`,
+  badge: t("search.channel"),
 });
 
 async function ensureEmojiList() {
@@ -710,15 +844,18 @@ function updateAutocomplete() {
   const caret = el.selectionStart ?? d.value.text.length;
   const before = d.value.text.slice(0, caret);
   const m = before.match(MENTION_RE);
+  const g = before.match(GROUP_RE);
   const e = before.match(EMOJI_RE);
   const h = before.match(HASHTAG_RE);
   const hit: { kind: AcKind; token: string } | null = m
     ? { kind: "mention", token: m[1] }
-    : e
-      ? { kind: "emoji", token: e[1] }
-      : h
-        ? { kind: "hashtag", token: h[1] }
-        : null;
+    : g
+      ? { kind: "group", token: g[1] }
+      : e
+        ? { kind: "emoji", token: e[1] }
+        : h
+          ? { kind: "hashtag", token: h[1] }
+          : null;
   if (!hit || acDismissed.value === `${caret}:${hit.kind}:${hit.token}`) {
     if (!hit) closeAc();
     return;
@@ -748,7 +885,7 @@ function updateAutocomplete() {
     acItems.value = emojiMatches(hit.token);
     return;
   }
-  // Bare `#` — nothing to query yet.
+  // Bare `#`/`!` — nothing to query yet.
   if (hit.token === "") {
     acItems.value = [];
     return;
@@ -758,18 +895,24 @@ function updateAutocomplete() {
       const res = await search(
         hit.kind === "mention"
           ? { q: hit.token, type: "accounts", limit: 6 }
-          : { q: hit.token, type: "hashtags", limit: 6 },
+          : hit.kind === "group"
+            ? // The sigil stays in the query: the backend uses it to
+              // prefer exact group resolution, then ranks group actors.
+              { q: `!${hit.token}`, type: "accounts", limit: 6 }
+            : { q: hit.token, type: "hashtags", limit: 6 },
       );
       // A later keystroke made this response stale — drop it.
       if (seq !== acSeq) return;
       acItems.value =
         hit.kind === "mention"
           ? res.accounts.map(accountItem)
-          : res.hashtags.map((t) => ({
-              id: `#${t.name}`,
-              insert: `#${t.name} `,
-              label: `#${t.name}`,
-            }));
+          : hit.kind === "group"
+            ? res.accounts.filter((a) => a.group).map(groupItem)
+            : res.hashtags.map((t) => ({
+                id: `#${t.name}`,
+                insert: `#${t.name} `,
+                label: `#${t.name}`,
+              }));
     } catch {
       if (seq === acSeq) acItems.value = [];
     }
@@ -780,9 +923,23 @@ function pickAc(item: AcItem) {
   const tk = acToken.value;
   if (!tk) return;
   const end = tk.start + tk.token.length + 1;
+  // A group mention picked for a top-level draft is a channel target,
+  // not a decorative mention. Replies are excluded because the backend
+  // deliberately leaves those mentions untargeted.
+  const groupPick =
+    item.id.startsWith("g:") && !d.value.inReplyToId && !editId.value
+      ? {
+          groupId: item.id.slice(2),
+          groupAcct: (item.detail ?? "").replace(/^!/, "").trim(),
+          visibility: "private" as StatusVisibility,
+          groupAudience: "community" as GroupAudience,
+          postType: "note",
+        }
+      : {};
   compose.update({
     text:
       d.value.text.slice(0, tk.start) + item.insert + d.value.text.slice(end),
+    ...groupPick,
   });
   closeAc();
   void nextTick(() => {
@@ -795,9 +952,11 @@ function pickAc(item: AcItem) {
 const acLabel = computed(() =>
   acKind.value === "mention"
     ? t("compose.mentionSuggestions")
-    : acKind.value === "emoji"
-      ? t("compose.emojiSuggestions")
-      : t("compose.hashtagSuggestions"),
+    : acKind.value === "group"
+      ? t("compose.groupSuggestions")
+      : acKind.value === "emoji"
+        ? t("compose.emojiSuggestions")
+        : t("compose.hashtagSuggestions"),
 );
 
 /** Textarea keydown: Ctrl/Cmd+Enter submits; while the suggestion
@@ -862,10 +1021,26 @@ async function submit() {
           }
         : undefined,
       quote_id: d.value.quoteId ?? undefined,
+      // The draft invariant already drops the channel target when the
+      // visibility becomes `direct`; the `isDirect` guard also covers a
+      // thread composer pinned to DM (`props.direct`), where the draft
+      // visibility itself never flips.
+      group_id:
+        editId.value || isDirect.value
+          ? undefined
+          : (d.value.groupId ?? undefined),
+      group_audience:
+        !isDirect.value &&
+        isGroupTarget.value &&
+        (d.value.visibility === "private" || d.value.visibility === "local")
+          ? (d.value.groupAudience ?? "community")
+          : undefined,
       scheduled_at: d.value.scheduledAt ?? undefined,
       post_type: d.value.postType,
       title:
-        isArticle.value || isEvent.value ? d.value.title.trim() : undefined,
+        isArticle.value || isEvent.value || isGroupTarget.value
+          ? d.value.title.trim() || undefined
+          : undefined,
       summary: isArticle.value ? d.value.summary.trim() : undefined,
       cover_media_id: isArticle.value
         ? (d.value.coverMediaId ?? undefined)
@@ -971,17 +1146,57 @@ async function submit() {
         </button>
       </div>
 
+      <div
+        v-if="d.groupAcct"
+        class="compose__channel"
+        data-testid="channel-chip"
+      >
+        <span>{{
+          t("compose.channelChip", { group: `!${d.groupAcct}` })
+        }}</span>
+        <button
+          v-if="!editId"
+          type="button"
+          class="compose__banner-x"
+          :aria-label="t('compose.channelRemove')"
+          @click="compose.clearGroup()"
+        >
+          ×
+        </button>
+      </div>
+
+      <div v-if="isGroupTarget" class="compose__group-title">
+        <input
+          :value="d.title"
+          class="compose__title"
+          :placeholder="t('compose.threadTitlePlaceholder')"
+          :maxlength="TITLE_MAX"
+          :aria-label="t('compose.threadTitle')"
+          data-testid="thread-title"
+          @input="
+            compose.update({
+              title: ($event.target as HTMLInputElement).value,
+            })
+          "
+        />
+      </div>
+
       <div v-if="d.cwEnabled" class="compose__cw">
         <input
           :value="d.spoilerText"
           class="compose__cw-input"
-          :placeholder="t('compose.cwPlaceholder')"
+          :placeholder="
+            isGroupTarget
+              ? t('compose.threadTitleCwPlaceholder')
+              : t('compose.cwPlaceholder')
+          "
           @input="
             compose.update({
               spoilerText: ($event.target as HTMLInputElement).value,
             })
           "
         />
+        <p v-if="groupTitleHint" class="compose__hint">{{ groupTitleHint }}</p>
       </div>
 
       <template v-if="isArticle">
@@ -1113,6 +1328,18 @@ async function submit() {
 
     <div class="compose__bottom">
       <div class="compose__toolbar">
+        <button
+          type="button"
+          class="compose__ctl"
+          :class="{ 'compose__ctl--on': isGroupTarget }"
+          :aria-label="t('compose.channel')"
+          :title="t('compose.channel')"
+          :disabled="Boolean(editId) || Boolean(d.inReplyToId) || isDirect"
+          data-testid="channel-picker"
+          @click="openChannelPicker"
+        >
+          <FontAwesomeIcon icon="users" />
+        </button>
         <label
           class="compose__ctl"
           :title="t('compose.addMedia')"
@@ -1133,7 +1360,7 @@ async function submit() {
           class="compose__ctl"
           :class="{ 'compose__ctl--on': d.poll }"
           :aria-label="t('compose.pollAdd')"
-          :disabled="media.length > 0 || isArticle || isEvent"
+          :disabled="media.length > 0 || isArticle || isEvent || isGroupTarget"
           :title="
             isArticle
               ? t('compose.pollArticleHint')
@@ -1147,7 +1374,7 @@ async function submit() {
           <FontAwesomeIcon icon="square-poll-vertical" />
         </button>
         <button
-          v-if="eventsEnabled"
+          v-if="eventsEnabled && !isGroupTarget"
           type="button"
           class="compose__ctl"
           :class="{ 'compose__ctl--on': isEvent }"
@@ -1254,8 +1481,32 @@ async function submit() {
                 })
               "
             >
-              <option v-for="v in VISIBILITIES" :key="v" :value="v">
+              <option v-for="v in visibilityOptions" :key="v" :value="v">
                 {{ VISIBILITY_OPTION_ICONS[v] }} {{ t(`compose.vis_${v}`) }}
+              </option>
+            </select>
+            <FontAwesomeIcon
+              icon="chevron-down"
+              class="compose__select-caret"
+            />
+          </span>
+        </label>
+        <label v-if="groupAudienceVisible" class="compose__field">
+          <span class="compose__select">
+            <select
+              :value="d.groupAudience ?? 'community'"
+              :aria-label="t('compose.groupAudience')"
+              :title="t('compose.groupAudience')"
+              data-testid="group-audience"
+              @change="
+                compose.update({
+                  groupAudience: ($event.target as HTMLSelectElement)
+                    .value as GroupAudience,
+                })
+              "
+            >
+              <option v-for="a in groupAudienceOptions" :key="a" :value="a">
+                {{ t(groupAudienceLabel(a)) }}
               </option>
             </select>
             <FontAwesomeIcon
@@ -1385,6 +1636,43 @@ async function submit() {
       <p v-if="done" class="compose__done">{{ done }}</p>
       <p v-if="error" class="compose__error">{{ error }}</p>
     </div>
+
+    <Modal
+      v-if="channelOpen"
+      :title="t('compose.channelPickerTitle')"
+      @close="channelOpen = false"
+    >
+      <input
+        :value="channelQuery"
+        class="channel-list__search"
+        type="search"
+        :placeholder="t('compose.channelSearchPlaceholder')"
+        :aria-label="t('compose.channelSearchPlaceholder')"
+        data-testid="channel-search"
+        @input="onChannelQuery(($event.target as HTMLInputElement).value)"
+      />
+      <p v-if="channelError" class="compose__error" role="alert">
+        {{ channelError }}
+      </p>
+      <div v-else-if="channelLoading" role="status">
+        {{ t("common.loading") }}
+      </div>
+      <p v-else-if="!channelGroups.length">{{ t("compose.channelEmpty") }}</p>
+      <ul v-else class="channel-list">
+        <li v-for="group in channelGroups" :key="group.id">
+          <button
+            type="button"
+            class="channel-list__row"
+            @click="pickChannel(group)"
+          >
+            <span class="channel-list__name">{{
+              group.display_name || group.username
+            }}</span>
+            <span class="channel-list__acct">!{{ group.acct }}</span>
+          </button>
+        </li>
+      </ul>
+    </Modal>
 
     <Modal v-if="altEditing" :title="t('status.altText')" @close="closeAlt">
       <div class="altmodal">
@@ -1728,5 +2016,57 @@ async function submit() {
   color: var(--accent-link);
   margin: 0;
   font-size: var(--text-sm);
+}
+
+.compose__channel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.compose__hint {
+  margin: var(--space-1) 0 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.channel-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.channel-list__row {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.channel-list__name {
+  font-weight: 600;
+}
+.channel-list__acct {
+  color: var(--text-muted);
+}
+
+.channel-list__search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text);
 }
 </style>

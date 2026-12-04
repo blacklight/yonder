@@ -44,6 +44,10 @@ use crate::{
 pub enum NotificationType {
     Follow,
     FollowRequest,
+    /// Yonder extension: a follow of a group the recipient moderates.
+    GroupFollow,
+    /// Yonder extension: a pending follow of a moderated group.
+    GroupFollowRequest,
     Mention,
     Favourite,
     Reblog,
@@ -72,6 +76,8 @@ impl NotificationType {
         match self {
             Self::Follow => "follow",
             Self::FollowRequest => "follow_request",
+            Self::GroupFollow => "group_follow",
+            Self::GroupFollowRequest => "group_follow_request",
             Self::Mention => "mention",
             Self::Favourite => "favourite",
             Self::Reblog => "reblog",
@@ -96,6 +102,8 @@ impl NotificationType {
         Some(match s {
             "follow" => Self::Follow,
             "follow_request" => Self::FollowRequest,
+            "group_follow" => Self::GroupFollow,
+            "group_follow_request" => Self::GroupFollowRequest,
             "mention" => Self::Mention,
             "favourite" => Self::Favourite,
             "reblog" => Self::Reblog,
@@ -120,8 +128,8 @@ impl NotificationType {
     /// any (reactions, `status` and `admin.report` send no email).
     pub fn email_flag(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Follow => "email_notif_follow",
-            Self::FollowRequest => "email_notif_follow_request",
+            Self::Follow | Self::GroupFollow => "email_notif_follow",
+            Self::FollowRequest | Self::GroupFollowRequest => "email_notif_follow_request",
             Self::Reblog => "email_notif_reblog",
             Self::Favourite => "email_notif_favourite",
             Self::Mention => "email_notif_mention",
@@ -142,7 +150,8 @@ pub struct NotificationRow {
     pub kind: NotificationType,
     pub status_id: Option<i64>,
     pub report_id: Option<i64>,
-    /// `move` only: the account the origin moved to.
+    /// Contextual target account: the destination for `move`, the
+    /// moderated group for `group_follow`/`group_follow_request`.
     pub target_account_id: Option<i64>,
     pub read: bool,
     pub created_at: DateTime<Utc>,
@@ -184,10 +193,8 @@ fn status_visible(alias: &str) -> String {
              vs.account_id = $1 OR vs.visibility IN ('public', 'unlisted', 'local') \
              OR EXISTS (SELECT 1 FROM status_mentions vsm \
                         WHERE vsm.status_id = vs.id AND vsm.account_id = $1) \
-             OR (vs.visibility IN ('followers_only', 'private') \
-                 AND EXISTS (SELECT 1 FROM follows vf \
-                             WHERE vf.account_id = $1 \
-                               AND vf.target_account_id = vs.account_id)))))"
+             OR {})))",
+        crate::posts::followers_only_predicate("vs")
     )
 }
 
@@ -226,9 +233,9 @@ fn conversation_unmuted(alias: &str) -> String {
 }
 
 /// The `ON CONFLICT` arbiter — must mirror `ix_notifications_dedupe`
-/// (migration 0047) exactly, including the `COALESCE` expression.
+/// (migration 0069) exactly, including the `COALESCE` expressions.
 const DEDUPE_TARGET: &str = "(account_id, from_account_id, type, \
-     COALESCE(status_id, migration_event_id, 0))";
+     COALESCE(status_id, migration_event_id, 0), COALESCE(target_account_id, 0))";
 
 /// Idempotent insert — `Ok(None)` when the event already exists.
 pub async fn insert(
@@ -238,10 +245,12 @@ pub async fn insert(
     kind: NotificationType,
     status_id: Option<i64>,
     report_id: Option<i64>,
+    target_account_id: Option<i64>,
 ) -> Result<Option<i64>> {
     sqlx::query_scalar(&format!(
-        "INSERT INTO notifications (account_id, from_account_id, type, status_id, report_id) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO notifications \
+         (account_id, from_account_id, type, status_id, report_id, target_account_id) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT {DEDUPE_TARGET} DO NOTHING \
          RETURNING id"
     ))
@@ -250,6 +259,7 @@ pub async fn insert(
     .bind(kind.as_str())
     .bind(status_id)
     .bind(report_id)
+    .bind(target_account_id)
     .fetch_optional(db)
     .await
     .map_err(Into::into)
@@ -692,8 +702,8 @@ pub async fn entities(
                     .cloned()
                     .unwrap_or(Value::Null);
             }
-            // `move` carries the destination account the origin went
-            // to (Yonder/Akkoma extension projection).
+            // Contextual target: the destination for `move`, or the
+            // moderated group for group relationship notifications.
             if let Some(target_id) = row.target_account_id {
                 out["target"] = account_values
                     .get(&target_id)
@@ -732,6 +742,11 @@ pub async fn notify_report(db: &PgPool, dispatcher: &Dispatcher, report_id: i64)
     else {
         return Err(Error::NotFound("report".into()));
     };
+    // Reports stay staff-only until group-scoped report access and
+    // moderation actions exist: the notification entity embeds the
+    // reporter identity and report comment, so fanning it out to group
+    // owners/moderators would disclose the full report to people who
+    // cannot currently act on it through any report surface.
     let recipients: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM accounts \
          WHERE domain IS NULL AND role IN ('admin', 'moderator') \
@@ -774,6 +789,8 @@ mod tests {
         for kind in [
             NotificationType::Follow,
             NotificationType::FollowRequest,
+            NotificationType::GroupFollow,
+            NotificationType::GroupFollowRequest,
             NotificationType::Mention,
             NotificationType::Favourite,
             NotificationType::Reblog,

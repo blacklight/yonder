@@ -85,6 +85,24 @@ async fn local_account_id_for(pool: &PgPool, actor_id: &str) -> Result<Option<i6
         .map_err(db_err)
 }
 
+/// Extract the authoritative actor type from an actor document.
+///
+/// `type` may be a string or an array (`["Person","Group"]`). Array
+/// claims use the same priority as migration 0065's SQL backfill —
+/// Group > Organization > Service > Application > Person — so ingest
+/// and migration can never disagree. Unknown/missing claims return
+/// `None`, letting an update preserve the row's existing value.
+pub(crate) fn actor_type_from_document(actor_data: &Value) -> Option<&'static str> {
+    const PRIORITY: [&str; 5] = ["Group", "Organization", "Service", "Application", "Person"];
+    match actor_data.get("type") {
+        Some(Value::String(t)) => PRIORITY.into_iter().find(|known| t == known),
+        Some(Value::Array(types)) => PRIORITY
+            .into_iter()
+            .find(|known| types.iter().any(|t| t.as_str() == Some(known))),
+        _ => None,
+    }
+}
+
 /// Extract a flat string field out of a remote actor document.
 pub(crate) fn doc_str(doc: &Value, key: &str) -> Option<String> {
     match doc.get(key) {
@@ -325,6 +343,41 @@ async fn upsert_remote_account(
             .await
             .map_err(db_err)?
         {
+            // Remote acct collision fail-safe (plan §4.4 caveat 3): one
+            // acct per `(username, domain)` — typically a Lemmy-style
+            // user/community pair sharing a name. The holder keeps the
+            // acct; this actor is still stored keyed by its `actor_id`
+            // under a disambiguated username, so it stays reachable by
+            // canonical URL and group-aware WebFinger resolution but
+            // never answers the bare acct. Cached handle lookups match
+            // the stored username, so the disambiguated handle is what
+            // clients see until the unresolved Q7 remote-collision
+            // policy is decided. The collision is logged because it is
+            // the visible symptom of that policy gap.
+            let holder: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, actor_type FROM accounts \
+                 WHERE lower(username) = lower($1) \
+                   AND lower(COALESCE(domain, '')) = lower($2) \
+                   AND actor_id <> $3 \
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(&username)
+            .bind(domain)
+            .bind(actor_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+            if let Some((holder_id, holder_type)) = holder {
+                tracing::debug!(
+                    holder_account_id = holder_id,
+                    holder_actor_type = %holder_type,
+                    claimed_username = %username,
+                    domain = %domain,
+                    actor = %actor_id,
+                    colliding_actor_type = actor_data.get("type").and_then(|v| v.as_str()).unwrap_or("unknown"),
+                    "remote acct collision: actor stored under a disambiguated username"
+                );
+            }
             username = super::lookup::free_username(pool, domain, &username, actor_id)
                 .await
                 .map_err(db_err)?;
@@ -351,9 +404,9 @@ async fn upsert_remote_account(
         .map(String::from);
     let display_name = doc_str(actor_data, "name");
     let summary = doc_str(actor_data, "summary");
-    let bot = actor_data
-        .get("type")
-        .and_then(|v| v.as_str())
+    let actor_type = actor_type_from_document(actor_data).map(str::to_string);
+    let bot = actor_type
+        .as_deref()
         .map(|t| matches!(t, "Service" | "Application"))
         .unwrap_or(false);
     let avatar = actor_data
@@ -409,6 +462,23 @@ async fn upsert_remote_account(
     // document actually claims (`preferredUsername`), only when free.
     let preferred_username =
         doc_str(actor_data, "preferredUsername").map(|u| u.chars().take(200).collect::<String>());
+    let group_vote_policy = if actor_type.as_deref() == Some("Group") {
+        let post = crate::interactions::vote::actor_downvote_policy(actor_data, false);
+        let comment = crate::interactions::vote::actor_downvote_policy(actor_data, true);
+        // `remote_group_settings` has one policy column while Lemmy
+        // distinguishes posts and comments. For remote voters `local`
+        // and `disabled` are both hard denials; otherwise the more
+        // restrictive dimension is the safe effective policy. Missing
+        // keys are Lemmy's default (`all`).
+        Some(match (post.unwrap_or("all"), comment.unwrap_or("all")) {
+            ("disabled", _) | (_, "disabled") => "disabled",
+            ("local", _) | (_, "local") => "local",
+            ("subscribed", _) | (_, "subscribed") => "subscribed",
+            _ => "all",
+        })
+    } else {
+        None
+    };
 
     let result = sqlx::query_scalar::<_, i64>(
         r#"
@@ -417,10 +487,11 @@ async fn upsert_remote_account(
             outbox_url, public_key, actor_data, display_name, bio, bot,
             avatar_remote_url, banner_remote_url,
             followers_count, following_count, statuses_count,
-            profile_fields, created_at
+            profile_fields, created_at, actor_type
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
                   COALESCE($15, 0), COALESCE($16, 0), COALESCE($17, 0),
-                  COALESCE($18, '[]'::jsonb), COALESCE($19, now()))
+                  COALESCE($18, '[]'::jsonb), COALESCE($19, now()),
+                  COALESCE($20, 'Person'))
         ON CONFLICT (actor_id) DO UPDATE SET
             url = EXCLUDED.url,
             inbox = EXCLUDED.inbox,
@@ -438,6 +509,7 @@ async fn upsert_remote_account(
             banner_remote_url = COALESCE(EXCLUDED.banner_remote_url, accounts.banner_remote_url),
             profile_fields = COALESCE($18, accounts.profile_fields),
             created_at = COALESCE($19, accounts.created_at),
+            actor_type = COALESCE($20, accounts.actor_type),
             updated_at = now()
         RETURNING id
         "#,
@@ -461,6 +533,7 @@ async fn upsert_remote_account(
     .bind(statuses_count)
     .bind(&profile_fields)
     .bind(published)
+    .bind(actor_type)
     .fetch_one(pool)
     .await
     .map(Some)
@@ -491,6 +564,22 @@ async fn upsert_remote_account(
             tracing::warn!(actor = %actor_id, error = %e, "remote username sync failed");
         }
     }
+    if let (Ok(Some(account_id)), Some(policy)) = (&result, group_vote_policy) {
+        if let Err(e) = sqlx::query(
+            "INSERT INTO remote_group_settings (account_id, downvote_policy, fetched_at) \
+             VALUES ($1,$2,now()) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+               downvote_policy=EXCLUDED.downvote_policy, fetched_at=now()",
+        )
+        .bind(account_id)
+        .bind(policy)
+        .execute(pool)
+        .await
+        {
+            tracing::warn!(actor = %actor_id, error = %e, "remote group policy cache write failed");
+        }
+    }
+
     // Epic 20 — actor-level `Emoji` tags (bio/display-name emoji)
     // recorded best-effort, same as status-level tags in
     // `posts::remote`. Never fails the upsert.
@@ -1305,8 +1394,11 @@ impl ActivityPubStorage for PgActivityPubStorage {
 }
 
 /// Upsert a remote actor row for callers outside the trait (the
-/// `RemoteActorFetch` job, `on_activity` side-effects).
-pub(crate) async fn upsert_remote_actor_row(
+/// `RemoteActorFetch` job, `on_activity` side-effects). `pub` so the
+/// e2e suite can exercise the acct-collision fail-safe directly, but
+/// hidden because it is not part of the supported library surface.
+#[doc(hidden)]
+pub async fn upsert_remote_actor_row(
     pool: &PgPool,
     config: &crate::config::Config,
     actor_id: &str,
@@ -1461,5 +1553,42 @@ mod tests {
         let clause = established_remote_clause("a");
         assert!(clause.contains("COALESCE(a.inbox, '') <> ''"));
         assert!(!clause.contains("a.actor_data->>'inbox'"));
+    }
+
+    #[test]
+    fn actor_type_extraction_matches_the_migration_priority() {
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Group"})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Person", "Group"]})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Person", "Application", "Service"]})),
+            Some("Service")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Organization", "Group"]})),
+            Some("Group")
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Organization"})),
+            Some("Organization")
+        );
+    }
+
+    #[test]
+    fn actor_type_extraction_ignores_missing_or_unknown_claims() {
+        assert_eq!(actor_type_from_document(&json!({})), None);
+        assert_eq!(
+            actor_type_from_document(&json!({"type": "Tombstone"})),
+            None
+        );
+        assert_eq!(
+            actor_type_from_document(&json!({"type": ["Tombstone"]})),
+            None
+        );
     }
 }

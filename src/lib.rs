@@ -18,6 +18,7 @@ pub mod events;
 pub mod feeds;
 pub mod filters;
 pub mod frontends;
+pub mod groups;
 pub mod http;
 pub mod i18n;
 pub mod instance_stats;

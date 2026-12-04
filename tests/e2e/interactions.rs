@@ -150,6 +150,73 @@ async fn post(app: &Router, token: &str, status: &str, visibility: &str) -> (Str
     )
 }
 
+async fn create_group(app: &Router, token: &str, username: &str) -> Value {
+    let (status, body) = request(
+        app,
+        "POST",
+        "/api/v1/yonder/groups",
+        Some(token),
+        Some(json!({
+            "username": username,
+            "display_name": "Test Group",
+            "locked": false,
+            "posting_policy": "anyone",
+            "downvote_policy": "all",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn insert_remote_actor(
+    db: &sqlx::PgPool,
+    domain: &str,
+    username: &str,
+    actor_id: &str,
+    actor_type: &str,
+    extra_actor_data: Value,
+) -> i64 {
+    let inbox = format!("{}/inbox", actor_id.trim_end_matches('/'));
+    let mut actor_data = json!({
+        "id": actor_id,
+        "type": actor_type,
+        "preferredUsername": username,
+        "inbox": inbox,
+        "endpoints": {"sharedInbox": format!("https://{domain}/inbox")},
+    });
+    if let (Some(target), Some(extra)) = (actor_data.as_object_mut(), extra_actor_data.as_object())
+    {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type, actor_data)          VALUES ($1,$2,$3,$3,$4,$5,$6) RETURNING id",
+    )
+    .bind(domain)
+    .bind(username)
+    .bind(actor_id)
+    .bind(&inbox)
+    .bind(actor_type)
+    .bind(actor_data)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn announced_downvote_state(db: &sqlx::PgPool, status_id: i64) -> (i32, i32, i64) {
+    sqlx::query_as::<_, (i32, i32, i64)>(
+        "SELECT favourites_count, downvotes_count, \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1) \
+         FROM statuses WHERE id=$1",
+    )
+    .bind(status_id)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 fn activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activity, Value) {
     let a = pubby_sdk::Activity {
         id: format!("{}/activities/{}", actor, uuid::Uuid::new_v4()),
@@ -160,6 +227,7 @@ fn activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activity, Value
         cc: vec![],
         published: None,
         signature: None,
+        audience: Vec::new(),
     };
     let raw = json!({
         "@context": PUBLIC,
@@ -2366,6 +2434,8 @@ async fn inbound_interactions_respect_author_blocks() {
     for actor in [actors[0].0, actors[1].0] {
         let (act, raw) = activity("Like", actor, json!(uri));
         interactions::inbound::handle(&core, &act, &raw).unwrap();
+        let (act, raw) = activity("Dislike", actor, json!(uri));
+        interactions::inbound::handle(&core, &act, &raw).unwrap();
         let (act, raw) = activity("Announce", actor, json!(uri));
         interactions::inbound::handle(&core, &act, &raw).unwrap();
         let (act, mut raw) = activity("EmojiReact", actor, json!(uri));
@@ -2375,6 +2445,7 @@ async fn inbound_interactions_respect_author_blocks() {
 
     let count: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM favourites WHERE status_id = $1) + \
+                (SELECT count(*) FROM downvotes WHERE status_id = $1) + \
                 (SELECT count(*) FROM emoji_reactions WHERE status_id = $1) + \
                 (SELECT count(*) FROM statuses WHERE reblog_of_id = $1)",
     )
@@ -2552,8 +2623,13 @@ async fn viewer_blocks_hide_authors_everywhere() {
     // blocked original inside it is suppressed; carol sees it whole.
     let (_, body) = request(&env.app, "GET", &boost_path, Some(&alice), None).await;
     assert!(body["reblog"].is_null(), "{body}");
+    assert_eq!(body["yonder"]["reblog_target_missing"], true, "{body}");
     let (_, body) = request(&env.app, "GET", &boost_path, Some(&carol), None).await;
     assert!(body["reblog"].is_object(), "{body}");
+    assert!(
+        body["yonder"].get("reblog_target_missing").is_none(),
+        "{body}"
+    );
 
     // Listings filter per viewer; anonymous is unaffected.
     let (_, body) = request(&env.app, "GET", &followers_path, Some(&alice), None).await;
@@ -2591,4 +2667,1187 @@ async fn viewer_blocks_hide_authors_everywhere() {
     .await
     .unwrap();
     assert_eq!(rows, 7, "shared rows must not be deleted");
+}
+
+/// Section 14: group statuses accept one vote per user. Downvoting an
+/// upvoted status swaps the rows in one transaction, the entity exposes
+/// the derived score and `my_vote`, and explicit unvote is idempotent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_downvote_roundtrip_and_vote_switching() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner", "owner@x.com").await;
+    let voter = register(&env.app, "voter", "voter@x.com").await;
+    let group = create_group(&env.app, &owner, "votes").await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let (code, posted) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&owner),
+        Some(json!({"status": "vote target", "group_id": group_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{posted}");
+    let id = posted["id"].as_str().unwrap();
+    let status_id: i64 = id.parse().unwrap();
+
+    // A plain status has no downvote control or score extension.
+    let (plain_id, _) = post(&env.app, &owner, "plain", "public").await;
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{plain_id}/downvote"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{plain_id}"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(body["yonder"].get("votes").is_none(), "{body}");
+
+    // Upvote first; downvoting must replace it rather than double-count.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{id}/favourite"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["votes"]["my_vote"], 1);
+    assert_eq!(body["yonder"]["votes"]["score"], 1);
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{id}/downvote"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["favourites_count"], 0);
+    assert_eq!(
+        body["yonder"]["votes"],
+        json!({"up":0,"down":1,"score":-1,"my_vote":-1})
+    );
+    let (likes, dislikes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1)",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!((likes, dislikes), (0, 1));
+
+    // Repeat downvote is a replay, not a second row or activity edge.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{id}/downvote"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["votes"]["down"], 1);
+
+    // The reverse switch likewise removes the downvote.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{id}/favourite"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["yonder"]["votes"],
+        json!({"up":1,"down":0,"score":1,"my_vote":1})
+    );
+    let (likes, dislikes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1)",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!((likes, dislikes), (1, 0));
+
+    // Downvote once more, then explicit un-vote twice.
+    request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{id}/downvote"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    for _ in 0..2 {
+        let (code, body) = request(
+            &env.app,
+            "DELETE",
+            &format!("/api/v1/yonder/statuses/{id}/downvote"),
+            Some(&voter),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["yonder"]["votes"],
+            json!({"up":0,"down":0,"score":0,"my_vote":0})
+        );
+    }
+
+    // Concurrent opposite votes are serialized per voter/status. The row
+    // unique constraints live in separate tables, so without that lock a
+    // racing pair could otherwise leave both a Like and a Dislike.
+    let favourite_path = format!("/api/v1/statuses/{id}/favourite");
+    let downvote_path = format!("/api/v1/yonder/statuses/{id}/downvote");
+    let favourite = request(&env.app, "POST", &favourite_path, Some(&voter), None);
+    let downvote = request(&env.app, "POST", &downvote_path, Some(&voter), None);
+    let ((fav_code, fav_body), (down_code, down_body)) = tokio::join!(favourite, downvote);
+    assert_eq!(fav_code, StatusCode::OK, "{fav_body}");
+    assert_eq!(down_code, StatusCode::OK, "{down_body}");
+    let (likes, dislikes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1)",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        likes + dislikes,
+        1,
+        "concurrent votes must leave exactly one row"
+    );
+}
+
+/// Section 14 policy gates: `disabled` always rejects, remote-style
+/// `local` is satisfiable for a local group, and `subscribed` requires
+/// the viewer's follow row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_downvote_policy_gates() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner", "owner@x.com").await;
+    let voter = register(&env.app, "voter", "voter@x.com").await;
+    let group = create_group(&env.app, &owner, "policy").await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let (code, posted) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&owner),
+        Some(json!({"status": "policy target", "group_id": group_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{posted}");
+    let id = posted["id"].as_str().unwrap();
+
+    for policy in ["disabled", "subscribed"] {
+        sqlx::query("UPDATE groups SET downvote_policy=$2 WHERE account_id=$1")
+            .bind(group_id)
+            .bind(policy)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        let (code, body) = request(
+            &env.app,
+            "POST",
+            &format!("/api/v1/yonder/statuses/{id}/downvote"),
+            Some(&voter),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{policy}: {body}");
+        let (code, body) = request(
+            &env.app,
+            "GET",
+            &format!("/api/v1/statuses/{id}"),
+            Some(&voter),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body["yonder"].get("votes").is_none(), "{policy}: {body}");
+    }
+
+    let voter_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username='voter' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(voter_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{id}/downvote"),
+        Some(&voter),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["votes"]["my_vote"], -1);
+}
+
+/// An `audience` group claim is only author-supplied evidence. Until the
+/// group verifies it through `local`/`announce`, it must not enable
+/// downvotes, render vote controls, or enrol the claimed group inbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_audience_group_claim_does_not_enable_votes_or_delivery() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let bob = register(&env.app, "bob", "b@x.com").await;
+    let bob_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username='bob' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let author = "https://mastodon.example/users/eve";
+    let group_actor = "https://lemmy.example/c/claimed";
+    let object = "https://mastodon.example/objects/audience-claim";
+    insert_remote_actor(
+        &env.state.db,
+        "mastodon.example",
+        "eve",
+        author,
+        "Person",
+        json!({}),
+    )
+    .await;
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "claimed",
+        group_actor,
+        "Group",
+        json!({"postDownvotes": "all", "commentDownvotes": "all"}),
+    )
+    .await;
+    let (act, raw) = activity(
+        "Create",
+        author,
+        json!({
+            "id": object,
+            "type": "Note",
+            "attributedTo": author,
+            "content": "<p>audience claim</p>",
+            "to": [PUBLIC],
+            "audience": group_actor,
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'audience') \
+         ON CONFLICT (status_id) DO UPDATE SET group_id=EXCLUDED.group_id, source='audience'",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{status_id}/downvote"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{status_id}"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(body["yonder"].get("votes").is_none(), "{body}");
+    assert_eq!(body["yonder"]["group"]["acct"], "claimed@lemmy.example");
+    assert_eq!(body["yonder"]["group"]["is_local"], false);
+
+    // Ordinary favourites still work on the remote object, but the
+    // unverified claim neither addresses the activity to the group nor
+    // explicitly enrols the group inbox.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{status_id}/favourite"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let like_uri: String = sqlx::query_scalar(
+        "SELECT activity_uri FROM favourites WHERE account_id=$1 AND status_id=$2",
+    )
+    .bind(bob_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let like: Value = sqlx::query_scalar("SELECT object FROM activities WHERE activity_id=$1")
+        .bind(&like_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(like.get("audience").is_none(), "{like}");
+    assert!(
+        !like["cc"].as_array().unwrap().contains(&json!(group_actor)),
+        "{like}"
+    );
+    let group_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.activity_id=$1 AND d.inbox_url LIKE '%lemmy.example%'",
+    )
+    .bind(&like_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(group_deliveries, 0);
+}
+
+/// Inbound remote voters are subject to a verified local community's
+/// downvote policy: `disabled`/`local` reject them, while `subscribed`
+/// requires their follow of the group account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_dislike_enforces_local_group_policy() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner", "owner@x.com").await;
+    let group = create_group(&env.app, &owner, "inboundpolicy").await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+    let (code, posted) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&owner),
+        Some(json!({"status": "inbound policy target", "group_id": group_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{posted}");
+    let status_id: i64 = posted["id"].as_str().unwrap().parse().unwrap();
+    let uri = posted["uri"].as_str().unwrap().to_string();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let remote_actor = "https://remote.test/users/eve";
+
+    for policy in ["disabled", "local", "subscribed"] {
+        sqlx::query("UPDATE groups SET downvote_policy=$2 WHERE account_id=$1")
+            .bind(group_id)
+            .bind(policy)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        let (act, raw) = activity("Dislike", remote_actor, json!(uri));
+        interactions::inbound::handle(&core, &act, &raw).unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM downvotes WHERE status_id=$1")
+            .bind(status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{policy} must reject an unqualified remote vote");
+    }
+
+    let actor_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id=$1")
+        .bind(remote_actor)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1,$2)")
+        .bind(actor_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (act, raw) = activity("Dislike", remote_actor, json!(uri));
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM downvotes WHERE status_id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "subscribed remote voter must be accepted");
+}
+
+/// Section 14 inbound: a verified remote `Dislike` inserts exactly one
+/// row, replaces a prior Like, `Undo{Dislike}` retracts it, and no
+/// favourite-style notification side effect is produced here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_dislike_roundtrip_and_vote_replacement() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let (id, uri) = post(&env.app, &alice, "dislike me", "public").await;
+    let status_id: i64 = id.parse().unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let remote_actor = "https://remote.test/users/eve";
+
+    let (act, raw) = activity("Like", remote_actor, json!(uri));
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let (act, raw) = activity("Dislike", remote_actor, json!(uri));
+    let disp = interactions::inbound::handle(&core, &act, &raw).unwrap();
+    assert!(matches!(disp, pubby_sdk::ActivityDisposition::PassThrough));
+    let (likes, dislikes, fav_count, down_count): (i64, i64, i32, i32) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1), \
+                (SELECT favourites_count FROM statuses WHERE id=$1), \
+                (SELECT downvotes_count FROM statuses WHERE id=$1)",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!((likes, dislikes, fav_count, down_count), (0, 1, 0, 1));
+
+    // Replay is idempotent; a Like afterwards replaces the Dislike even
+    // without a prior Undo (Lemmy's replacement semantics).
+    let (act, raw) = activity("Dislike", remote_actor, json!(uri));
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let (act, raw) = activity("Like", remote_actor, json!(uri));
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let (likes, dislikes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                (SELECT count(*) FROM downvotes WHERE status_id=$1)",
+    )
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!((likes, dislikes), (1, 0));
+
+    // Explicit Undo{Dislike} is a no-op after the replacement but must
+    // not error; re-cast and undo for the row-removal path.
+    let dislike =
+        pubby_sdk::build_dislike_activity(remote_actor, &uri, None, None, None, None, None);
+    let (act, raw) = activity("Undo", remote_actor, dislike.clone());
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let (act, raw) = activity("Dislike", remote_actor, json!(uri));
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let (act, raw) = activity("Undo", remote_actor, dislike);
+    interactions::inbound::handle(&core, &act, &raw).unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM downvotes WHERE status_id=$1")
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Section 14 federation ordering: the new vote uses the normal full
+/// fan-out, while a switch's `Undo` is selectively suppressed for the
+/// group and for recipients whose NodeInfo software replaces votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_vote_switch_selectively_federates_undo() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let bob = register(&env.app, "bob", "b@x.com").await;
+    let bob_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username='bob' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let author = "https://mastodon.example/users/eve";
+    let group_actor = "https://lemmy.example/c/rust";
+    let object = "https://mastodon.example/objects/1";
+
+    insert_remote_actor(
+        &env.state.db,
+        "mastodon.example",
+        "eve",
+        author,
+        "Person",
+        json!({}),
+    )
+    .await;
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "rust",
+        group_actor,
+        "Group",
+        json!({"postDownvotes": "all", "commentDownvotes": "all"}),
+    )
+    .await;
+    for (domain, name) in [
+        ("mastodon.example", "fan"),
+        ("piefed.example", "pie"),
+        ("unknown.example", "unknown"),
+    ] {
+        let actor = format!("https://{domain}/users/{name}");
+        let account_id =
+            insert_remote_actor(&env.state.db, domain, name, &actor, "Person", json!({})).await;
+        sqlx::query(
+            "INSERT INTO follows (account_id, target_account_id, inbox, shared_inbox) \
+             VALUES ($1,$2,$3,$4)",
+        )
+        .bind(account_id)
+        .bind(bob_id)
+        .bind(format!("{actor}/inbox"))
+        .bind(format!("https://{domain}/inbox"))
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    }
+    // Seed the recipient-software cache so the selective-undo classifier
+    // is deterministic and no test depends on external HTTP.
+    let cache = yonder::cache::RedisCache::new(env.state.redis.clone());
+    for (host, software) in [
+        ("mastodon.example", "mastodon"),
+        ("piefed.example", "piefed"),
+        ("lemmy.example", "lemmy"),
+    ] {
+        cache
+            .set(
+                &format!("nodeinfo:software:{host}"),
+                &json!({"s": software}),
+                std::time::Duration::from_secs(3600),
+            )
+            .await
+            .unwrap();
+    }
+    // A completed but negative/unknown NodeInfo classification is not
+    // proof that the host lacks Lemmy-style replacement semantics.
+    cache
+        .set(
+            "nodeinfo:software:unknown.example",
+            &json!({"s": null}),
+            std::time::Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+
+    let (act, raw) = activity(
+        "Create",
+        author,
+        json!({
+            "id": object,
+            "type": "Note",
+            "attributedTo": author,
+            "content": "<p>remote vote target</p>",
+            "to": [PUBLIC],
+            "audience": group_actor,
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let status_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(object)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'announce') \
+         ON CONFLICT (status_id) DO UPDATE SET group_id=EXCLUDED.group_id, source='announce'",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    // Snapshot-backed display counts move with local vote edges: the
+    // snapshot necessarily predates the vote, and the next authoritative
+    // refresh replaces this estimate.
+    sqlx::query(
+        "UPDATE statuses SET remote_likes_count=5, remote_downvotes_count=2,              remote_counts_fetched_at=now() WHERE id=$1",
+    )
+    .bind(status_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    // Upvote first: full fan-out, group in `cc` and `audience`.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{status_id}/favourite"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["yonder"]["votes"],
+        json!({"up":6,"down":2,"score":4,"my_vote":1})
+    );
+    assert_eq!(body["yonder"]["votes"]["up"], body["favourites_count"]);
+    let like_uri: String = sqlx::query_scalar(
+        "SELECT activity_uri FROM favourites WHERE account_id=$1 AND status_id=$2",
+    )
+    .bind(bob_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let like: Value = sqlx::query_scalar("SELECT object FROM activities WHERE activity_id=$1")
+        .bind(&like_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(like["type"], "Like");
+    assert_eq!(like["audience"], json!(group_actor));
+    assert!(like["cc"].as_array().unwrap().contains(&json!(group_actor)));
+
+    // Switch to downvote. The Dislike is full fan-out; Undo{Like} is not.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{status_id}/downvote"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["yonder"]["votes"],
+        json!({"up":5,"down":3,"score":2,"my_vote":-1})
+    );
+    let dislike_uri: String = sqlx::query_scalar(
+        "SELECT activity_uri FROM downvotes WHERE account_id=$1 AND status_id=$2",
+    )
+    .bind(bob_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let dislike: Value = sqlx::query_scalar("SELECT object FROM activities WHERE activity_id=$1")
+        .bind(&dislike_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(dislike["type"], "Dislike");
+    assert_eq!(dislike["audience"], json!(group_actor));
+
+    let undo_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.activity_id, d.inbox_url FROM deliveries d \
+         JOIN activities a ON a.id=d.activity_id \
+         WHERE a.object->>'type'='Undo' AND a.object->'object'->>'id'=$1",
+    )
+    .bind(&like_uri)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !undo_rows.is_empty(),
+        "selective Undo{{Like}} was not stored/delivered"
+    );
+    let undo_inboxes: Vec<&str> = undo_rows.iter().map(|(_, inbox)| inbox.as_str()).collect();
+    assert!(
+        undo_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("mastodon.example")),
+        "non-replacing recipients must receive Undo: {undo_inboxes:?}"
+    );
+    assert!(
+        !undo_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("lemmy.example")),
+        "the group host must never receive a switch Undo: {undo_inboxes:?}"
+    );
+    assert!(
+        !undo_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("piefed.example")),
+        "replacement-semantics software must not receive a switch Undo: {undo_inboxes:?}"
+    );
+    assert!(
+        !undo_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("unknown.example")),
+        "unknown software fails closed and must not receive a switch Undo: {undo_inboxes:?}"
+    );
+
+    // The new Dislike itself still goes to the Threadiverse audience —
+    // replacement software consumes it without the old vote's Undo.
+    let dislike_inboxes: Vec<String> = sqlx::query_scalar(
+        "SELECT d.inbox_url FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.activity_id=$1",
+    )
+    .bind(&dislike_uri)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        dislike_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("lemmy.example")),
+        "Dislike was not delivered to the group host: {dislike_inboxes:?}"
+    );
+
+    // Explicit un-vote is different from a switch: there is no replacement
+    // vote at risk, so Undo{Dislike} must reach the group host as well as
+    // ordinary replacement/non-replacement recipients.
+    let (code, body) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/yonder/statuses/{status_id}/downvote"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let undo_dislike_inboxes: Vec<String> = sqlx::query_scalar(
+        "SELECT d.inbox_url FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.object->>'type'='Undo' AND a.object->'object'->>'id'=$1",
+    )
+    .bind(&dislike_uri)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    for host in ["lemmy.example", "piefed.example", "mastodon.example"] {
+        assert!(
+            undo_dislike_inboxes
+                .iter()
+                .any(|inbox| inbox.contains(host)),
+            "explicit Undo{{Dislike}} missing {host}: {undo_dislike_inboxes:?}"
+        );
+    }
+}
+
+/// A locally-authored post in a remote community is still a remote
+/// Threadiverse vote target: the community host owns the group copy and
+/// must receive both the vote and its explicit retraction even though the
+/// object itself is local.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_status_in_remote_group_federates_downvote_and_undo() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let bob = register(&env.app, "bob", "b@x.com").await;
+    let bob_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username='bob' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let group_actor = "https://lemmy.example/c/localcopy";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "localcopy",
+        group_actor,
+        "Group",
+        json!({"postDownvotes": "all", "commentDownvotes": "all"}),
+    )
+    .await;
+    let (id, _) = post(&env.app, &bob, "local post in remote group", "public").await;
+    let status_id: i64 = id.parse().unwrap();
+    sqlx::query("INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'local')")
+        .bind(status_id)
+        .bind(group_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/yonder/statuses/{status_id}/downvote"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let dislike_uri: String = sqlx::query_scalar(
+        "SELECT activity_uri FROM downvotes WHERE account_id=$1 AND status_id=$2",
+    )
+    .bind(bob_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let dislike_inboxes: Vec<String> = sqlx::query_scalar(
+        "SELECT d.inbox_url FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.activity_id=$1",
+    )
+    .bind(&dislike_uri)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        dislike_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("lemmy.example")),
+        "remote group host did not receive Dislike: {dislike_inboxes:?}"
+    );
+
+    let (code, body) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/yonder/statuses/{status_id}/downvote"),
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let undo_inboxes: Vec<String> = sqlx::query_scalar(
+        "SELECT d.inbox_url FROM deliveries d JOIN activities a ON a.id=d.activity_id \
+         WHERE a.object->>'type'='Undo' AND a.object->'object'->>'id'=$1",
+    )
+    .bind(&dislike_uri)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        undo_inboxes
+            .iter()
+            .any(|inbox| inbox.contains("lemmy.example")),
+        "remote group host did not receive explicit Undo: {undo_inboxes:?}"
+    );
+}
+
+/// Acceptance regression: group redistribution is trusted only when the
+/// announcing community is already the verified vote owner of the local
+/// target. Missing associations, author-claimed `audience` associations,
+/// mismatched inner audiences, group/suspended/self-origin voters must
+/// not move local counters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_announced_dislike_does_not_move_local_counters() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let (id, uri) = post(&env.app, &alice, "local target", "public").await;
+    let status_id: i64 = id.parse().unwrap();
+    let group_actor = "https://lemmy.example/c/rust";
+    let voter_actor = "https://lemmy.example/users/eve";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "rust",
+        group_actor,
+        "Group",
+        json!({"postDownvotes": "all", "commentDownvotes": "all"}),
+    )
+    .await;
+    insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "eve",
+        voter_actor,
+        "Person",
+        json!({}),
+    )
+    .await;
+    let suspended_actor = "https://lemmy.example/users/suspended";
+    let suspended_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "suspended",
+        suspended_actor,
+        "Person",
+        json!({}),
+    )
+    .await;
+    sqlx::query("UPDATE accounts SET suspended_at=now() WHERE id=$1")
+        .bind(suspended_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    // No verified association at all.
+    let inner = json!({
+        "id": "https://lemmy.example/activities/dislike/1",
+        "type": "Dislike",
+        "actor": voter_actor,
+        "object": uri,
+        "audience": group_actor,
+    });
+    let (announce, _) = activity("Announce", group_actor, inner);
+    assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+        .await
+        .unwrap());
+    assert_eq!(
+        announced_downvote_state(&env.state.db, status_id).await,
+        (0, 0, 0)
+    );
+
+    // An author-claimed audience association is not group confirmation.
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'audience')",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let inner = json!({
+        "id": "https://lemmy.example/activities/dislike/2",
+        "type": "Dislike",
+        "actor": voter_actor,
+        "object": uri,
+        "audience": group_actor,
+    });
+    let (announce, _) = activity("Announce", group_actor, inner);
+    assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+        .await
+        .unwrap());
+    assert_eq!(
+        announced_downvote_state(&env.state.db, status_id).await,
+        (0, 0, 0)
+    );
+
+    // Even a verified association does not let a mismatched audience or
+    // the group itself pose as the voter.
+    sqlx::query("UPDATE status_groups SET source='announce' WHERE status_id=$1")
+        .bind(status_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    for inner in [
+        json!({
+            "id": "https://lemmy.example/activities/dislike/3",
+            "type": "Dislike",
+            "actor": voter_actor,
+            "object": uri,
+            "audience": "https://lemmy.example/c/other",
+        }),
+        json!({
+            "id": "https://lemmy.example/activities/dislike/4",
+            "type": "Dislike",
+            "actor": group_actor,
+            "object": uri,
+            "audience": group_actor,
+        }),
+        json!({
+            "id": "https://lemmy.example/activities/dislike/5",
+            "type": "Dislike",
+            "actor": suspended_actor,
+            "object": uri,
+            "audience": group_actor,
+        }),
+        json!({
+            "id": "https://lemmy.example/activities/dislike/6",
+            "type": "Dislike",
+            "actor": format!("{BASE}/ap/users/alice"),
+            "object": uri,
+            "audience": group_actor,
+        }),
+    ] {
+        let (announce, _) = activity("Announce", group_actor, inner);
+        assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+            .await
+            .unwrap());
+    }
+    assert_eq!(
+        announced_downvote_state(&env.state.db, status_id).await,
+        (0, 0, 0)
+    );
+}
+
+/// Lemmy communities redistribute member votes as signed Announces. Once
+/// the community is the target's verified owner, those votes use the same
+/// local one-vote replacement and Undo semantics as direct inbound votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_announced_votes_apply_to_local_targets() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let alice_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username='alice' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (id, uri) = post(&env.app, &alice, "local target", "public").await;
+    let status_id: i64 = id.parse().unwrap();
+    let group_actor = "https://lemmy.example/c/rust";
+    let voter_actor = "https://lemmy.example/users/eve";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "rust",
+        group_actor,
+        "Group",
+        json!({"postDownvotes": "all", "commentDownvotes": "all"}),
+    )
+    .await;
+    let voter_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "eve",
+        voter_actor,
+        "Person",
+        json!({}),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'announce')",
+    )
+    .bind(status_id)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    // A trusted announced Like creates the favourite edge exactly once
+    // and enqueues the ordinary favourite notification fan-out.
+    for suffix in ["1", "1-repeat"] {
+        let inner = json!({
+            "id": format!("https://lemmy.example/activities/like/{suffix}"),
+            "type": "Like",
+            "actor": voter_actor,
+            "object": uri,
+            "audience": group_actor,
+        });
+        let (announce, _) = activity("Announce", group_actor, inner);
+        assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+            .await
+            .unwrap());
+    }
+    let (favourites, downvotes, favourite_rows, downvote_rows): (i32, i32, i64, i64) =
+        sqlx::query_as(
+            "SELECT favourites_count, downvotes_count, \
+                    (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                    (SELECT count(*) FROM downvotes WHERE status_id=$1) \
+             FROM statuses WHERE id=$1",
+        )
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (favourites, downvotes, favourite_rows, downvote_rows),
+        (1, 0, 1, 0)
+    );
+    let jobs = queued_jobs(&env).await;
+    let fanout = jobs
+        .iter()
+        .find(|job| {
+            job.kind == JobKind::NotificationFanout
+                && job.payload["type"] == "favourite"
+                && job.payload["from_account_id"] == voter_id
+                && job.payload["status_id"] == status_id
+                && job.payload["account_id"] == alice_id
+        })
+        .unwrap_or_else(|| {
+            panic!("announced Like did not enqueue the favourite notification: {jobs:?}")
+        })
+        .payload
+        .clone();
+    yonder::notifications::fanout::NotificationFanoutJob
+        .run(&job_ctx(&env.state), &fanout)
+        .await
+        .unwrap();
+    let notification_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications \
+         WHERE type='favourite' AND account_id=$1 AND from_account_id=$2 AND status_id=$3",
+    )
+    .bind(alice_id)
+    .bind(voter_id)
+    .bind(status_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(notification_rows, 1);
+
+    // Like → Dislike replaces the prior vote without requiring an Undo.
+    let inner = json!({
+        "id": "https://lemmy.example/activities/dislike/1",
+        "type": "Dislike",
+        "actor": voter_actor,
+        "object": uri,
+        "audience": group_actor,
+    });
+    let (announce, _) = activity("Announce", group_actor, inner);
+    assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+        .await
+        .unwrap());
+    let (favourites, downvotes, favourite_rows, downvote_rows): (i32, i32, i64, i64) =
+        sqlx::query_as(
+            "SELECT favourites_count, downvotes_count, \
+                    (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                    (SELECT count(*) FROM downvotes WHERE status_id=$1) \
+             FROM statuses WHERE id=$1",
+        )
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (favourites, downvotes, favourite_rows, downvote_rows),
+        (0, 1, 0, 1)
+    );
+
+    // A strict embedded Undo{Dislike} retracts it; a repeat is idempotent.
+    for suffix in ["1", "1-repeat"] {
+        let vote = json!({
+            "id": "https://lemmy.example/activities/dislike/1",
+            "type": "Dislike",
+            "actor": voter_actor,
+            "object": uri,
+            "audience": group_actor,
+        });
+        let inner = json!({
+            "id": format!("https://lemmy.example/activities/undo-dislike/{suffix}"),
+            "type": "Undo",
+            "actor": voter_actor,
+            "object": vote,
+            "audience": group_actor,
+        });
+        let (announce, _) = activity("Announce", group_actor, inner);
+        assert!(yonder::groups::announce::ingest_announce(&core, &announce)
+            .await
+            .unwrap());
+    }
+    let (favourites, downvotes, favourite_rows, downvote_rows): (i32, i32, i64, i64) =
+        sqlx::query_as(
+            "SELECT favourites_count, downvotes_count, \
+                    (SELECT count(*) FROM favourites WHERE status_id=$1), \
+                    (SELECT count(*) FROM downvotes WHERE status_id=$1) \
+             FROM statuses WHERE id=$1",
+        )
+        .bind(status_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        (favourites, downvotes, favourite_rows, downvote_rows),
+        (0, 0, 0, 0)
+    );
 }

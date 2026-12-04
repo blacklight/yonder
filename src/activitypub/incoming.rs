@@ -2,13 +2,17 @@
 //! `on_activity` side-effect hook, `on_interaction_received` fan-out
 //! and the `RemoteActorFetch` job.
 //!
-//! The route side ([`super::inbox`]) validated, deduped and enqueued;
-//! the worker resolves the addressed handler
+//! The route side ([`super::inbox`]) validated, deduped and verified
+//! the signature at receipt; the worker resolves the addressed handler
 //! (`for_username`/`for_addressees` + the instance-actor fallback) and
-//! runs pubby's `process_inbox_activity` — signature verification,
-//! `on_activity`, then the built-in dispatch (Follow/Accept/Reject
-//! settling, Undo, Create, Like, Announce, Delete, Update,
-//! QuoteRequest) — inside `block_in_place` since every step is sync.
+//! runs pubby's `process_inbox_activity` — `on_activity`, then the
+//! built-in dispatch (Follow/Accept/Reject settling, Undo, Create,
+//! Like, Announce, Delete, Update, QuoteRequest) — inside
+//! `block_in_place` since every step is sync. Signature verification is
+//! repeated here only for jobs the route couldn't verify (`verified`
+//! absent or false — legacy rows, or a transient key-fetch failure at
+//! receipt); jobs verified at the edge skip it, so queue lag can no
+//! longer expire the 300-second signed-Date window.
 //!
 //! `on_activity` is the seam for the activity types pubby doesn't
 //! cover — `Move`, `Flag`, `Add`, `Remove`, `Block` land here and
@@ -77,6 +81,13 @@ impl JobHandler for FederationIncomingJob {
             },
         };
 
+        // `verified` is set by the inbox route when the signature
+        // checked out at receipt; jobs without it (legacy rows,
+        // transient key-fetch failures) are verified here instead.
+        let skip_verification = payload
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let result = sync_call(move || {
             handler.process_inbox_activity(
                 &activity,
@@ -84,7 +95,7 @@ impl JobHandler for FederationIncomingJob {
                 &path,
                 Some(&headers),
                 Some(&body),
-                false,
+                skip_verification,
             )
         })
         .await;
@@ -191,6 +202,18 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
             // `handle` logs its own failures and never errors the
             // hook — PassThrough keeps pubby's dispatch intact.
             sync_block(crate::posts::remote::handle(&core, activity, raw));
+            if activity.activity_type == "Create" {
+                if let Err(e) = sync_block(crate::groups::inbound::on_create(&core, activity, raw))
+                {
+                    tracing::warn!(error = %e, "group Create admission failed");
+                }
+            }
+            if activity.activity_type == "Delete" {
+                if let Err(e) = sync_block(crate::groups::inbound::on_delete(&core, activity, raw))
+                {
+                    tracing::warn!(error = %e, "group Delete handling failed");
+                }
+            }
             // Catodon-style `inviteTo` DMs — self-guards on the
             // extension property; logs and swallows its own errors.
             if activity.activity_type == "Create" {
@@ -222,14 +245,14 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
                 }
             }
         }
-        // Interactions (epic 13): Like/Announce/EmojiReact normalize
+        // Interactions (epic 13/§14): Like/Dislike/Announce/EmojiReact normalize
         // into favourites/boost/reaction rows + counters; EmojiReact
         // answers Handled (pubby's dispatch ignores unknown types).
         // Accept/Reject pass through after follow-response settlement
         // — event RSVP branches run first and claim their objects.
         if matches!(
             activity.activity_type.as_str(),
-            "Like" | "Announce" | "EmojiReact" | "Undo" | "Accept" | "Reject"
+            "Like" | "Dislike" | "Announce" | "EmojiReact" | "Undo" | "Accept" | "Reject"
         ) {
             if matches!(activity.activity_type.as_str(), "Accept" | "Reject") {
                 let kind = if activity.activity_type == "Accept" {
@@ -738,7 +761,7 @@ impl RemoteActorFetchJob {
                 clear_fetch_markers(&self.ctx.core.db, actor_url, account_id).await;
                 Ok(FetchOutcome::Remote)
             }
-            super::lookup::RemoteFetch::Gone => {
+            super::lookup::RemoteFetch::Gone | super::lookup::RemoteFetch::Deleted { .. } => {
                 // The remote says the actor doesn't exist (or the URL
                 // is unfetchable) — a retry can't help. Stamp the
                 // markers so reads and the sweep stop re-enqueueing,

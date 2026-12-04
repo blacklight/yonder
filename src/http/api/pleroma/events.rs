@@ -305,6 +305,8 @@ async fn status_params(
         scheduled_at: str_param(params, "scheduled_at")
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&chrono::Utc)),
+        group_id: None,
+        group_audience: None,
         post_type: Some("event".to_string()),
         title: name,
         summary: None,

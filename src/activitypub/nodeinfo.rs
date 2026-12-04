@@ -12,7 +12,7 @@
 //! 1 h negative.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -27,31 +27,70 @@ fn cache_key(host: &str) -> String {
     format!("nodeinfo:software:{host}")
 }
 
+pub(crate) struct SoftwareLookup {
+    pub software: Option<String>,
+    pub requests: u32,
+    /// `false` when the walk deadline truncated the probe — the caller
+    /// treats the lookup as incomplete rather than a negative answer.
+    pub completed: bool,
+}
+
+struct SoftwareProbe {
+    software: Option<String>,
+    requests: u32,
+    completed: bool,
+}
+
+pub(crate) async fn cached_software_of(core: &ApCore, host: &str) -> Option<Option<String>> {
+    let cache = RedisCache::new(core.redis.clone());
+    let cached = cache.get(&cache_key(host)).await.ok()??;
+    Some(cached.get("s").and_then(|v| v.as_str()).map(str::to_string))
+}
+
 /// The software name a host's NodeInfo advertises, or `None` when it
 /// can't be determined (fetch failed, no doc link, no `software.name`).
 /// Cached — repeat calls for the same host are Redis reads.
 pub async fn software_of(core: &ApCore, host: &str) -> Option<String> {
-    let cache = RedisCache::new(core.redis.clone());
-    let key = cache_key(host);
-    if let Ok(Some(cached)) = cache.get(&key).await {
-        // `{"s": null}` is the negative entry.
-        return cached.get("s").and_then(|v| v.as_str()).map(str::to_string);
+    software_lookup(core, host, None).await.software
+}
+
+pub(crate) async fn software_lookup_within(
+    core: &ApCore,
+    host: &str,
+    deadline: Instant,
+) -> SoftwareLookup {
+    software_lookup(core, host, Some(deadline)).await
+}
+
+async fn software_lookup(core: &ApCore, host: &str, deadline: Option<Instant>) -> SoftwareLookup {
+    if let Some(software) = cached_software_of(core, host).await {
+        return SoftwareLookup {
+            software,
+            requests: 0,
+            completed: true,
+        };
     }
-    let name = fetch_software(core, host).await;
-    let value = json!({"s": name});
-    let ttl = if name.is_some() {
-        POSITIVE_TTL
-    } else {
-        NEGATIVE_TTL
-    };
-    let _ = cache.set(&key, &value, ttl).await;
-    name
+    let probe = fetch_software(core, host, deadline).await;
+    if probe.completed {
+        let cache = RedisCache::new(core.redis.clone());
+        let value = json!({"s": probe.software});
+        let ttl = if probe.software.is_some() {
+            POSITIVE_TTL
+        } else {
+            NEGATIVE_TTL
+        };
+        let _ = cache.set(&cache_key(host), &value, ttl).await;
+    }
+    SoftwareLookup {
+        software: probe.software,
+        requests: probe.requests,
+        completed: probe.completed,
+    }
 }
 
 /// One SSRF-guarded GET → parsed JSON, or `None` on any failure.
-async fn fetch_json(core: &ApCore, url: &str) -> Option<Value> {
+async fn fetch_json(core: &ApCore, url: &str, timeout: Duration) -> Option<Value> {
     let url = url.to_string();
-    let timeout = Duration::from_secs(core.config.federation.request_timeout_seconds);
     let relaxed = core.config.federation.allow_private_targets;
     sync_call(move || {
         let http = if relaxed {
@@ -74,15 +113,53 @@ async fn fetch_json(core: &ApCore, url: &str) -> Option<Value> {
     .await
 }
 
-async fn fetch_software(core: &ApCore, host: &str) -> Option<String> {
+fn request_timeout(core: &ApCore, deadline: Option<Instant>) -> Option<Duration> {
+    let configured = Duration::from_secs(core.config.federation.request_timeout_seconds);
+    let Some(deadline) = deadline else {
+        return Some(configured);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(configured.min(remaining))
+    }
+}
+
+async fn fetch_software(core: &ApCore, host: &str, deadline: Option<Instant>) -> SoftwareProbe {
+    let mut probe = SoftwareProbe {
+        software: None,
+        requests: 0,
+        completed: false,
+    };
+    let Some(timeout) = request_timeout(core, deadline) else {
+        return probe;
+    };
     let well_known = format!("https://{host}/.well-known/nodeinfo");
-    let doc = fetch_json(core, &well_known).await?;
-    let href = nodeinfo_doc_href(&doc)?;
-    let doc2 = fetch_json(core, &href).await?;
-    doc2.get("software")
+    probe.requests += 1;
+    let Some(doc) = fetch_json(core, &well_known, timeout).await else {
+        probe.completed = deadline.is_none_or(|deadline| Instant::now() < deadline);
+        return probe;
+    };
+    let Some(href) = nodeinfo_doc_href(&doc) else {
+        probe.completed = true;
+        return probe;
+    };
+    let Some(timeout) = request_timeout(core, deadline) else {
+        return probe;
+    };
+    probe.requests += 1;
+    let Some(doc2) = fetch_json(core, &href, timeout).await else {
+        probe.completed = deadline.is_none_or(|deadline| Instant::now() < deadline);
+        return probe;
+    };
+    probe.completed = true;
+    probe.software = doc2
+        .get("software")
         .and_then(|s| s.get("name"))
         .and_then(Value::as_str)
-        .map(str::to_lowercase)
+        .map(str::to_lowercase);
+    probe
 }
 
 /// Pick the nodeinfo document link: prefer the 2.0 rel, else any

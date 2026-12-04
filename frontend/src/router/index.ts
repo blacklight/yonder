@@ -89,6 +89,29 @@ export const router = createRouter({
       props: { timeline: "public", stream: "public", emptyKey: "explore" },
     },
     {
+      // Threadiverse groups directory — plus the viewer's followed
+      // threads on its second tab.
+      path: "/groups",
+      name: "groups",
+      component: () => import("@/pages/GroupsPage.vue"),
+      meta: { dynamicTitle: true },
+    },
+    {
+      // `/c/name` / `/c/name@domain` — the canonical community URL.
+      path: "/c/:acct",
+      name: "group-acct",
+      component: () => import("@/pages/GroupPage.vue"),
+      meta: { dynamicTitle: true },
+    },
+    {
+      // Numeric group route used by directory cards and API ids.
+      path: "/groups/:id(\\d+)",
+      name: "group",
+      component: () => import("@/pages/GroupPage.vue"),
+      props: { forum: true },
+      meta: { dynamicTitle: true },
+    },
+    {
       path: "/tags",
       name: "tags",
       component: () => import("@/pages/TagsPage.vue"),
@@ -504,6 +527,14 @@ export const router = createRouter({
       path: "/verify-email/:token",
       name: "verify-email",
       component: () => import("@/pages/VerifyEmailPage.vue"),
+    },
+    {
+      // Admin-generated reset link. Redemption is deliberately a
+      // user-submitted POST (not page load), so prefetching the link
+      // can't consume the single-use token.
+      path: "/auth/password-reset/:token",
+      name: "password-reset",
+      component: () => import("@/pages/PasswordResetPage.vue"),
     },
     {
       // `*.atom`/`*.rss` documents are served by the backend — if the

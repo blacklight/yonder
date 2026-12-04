@@ -174,6 +174,7 @@ async fn malformed_and_missing_acct_422() {
         Some("a@b"),
         Some("a@b.c"),
         Some("bad!name@example.com"),
+        Some("!alice@example.com"),
         Some(&"a".repeat(300)),
     ] {
         let (status, body) = lookup(&env.app, acct, None).await;

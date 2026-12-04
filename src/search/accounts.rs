@@ -40,9 +40,20 @@ fn base_clauses(viewer: Option<i64>, binds: &mut Vec<Bind>) -> Vec<String> {
 /// Whether `account_id` passes the same base rules as search matches.
 /// Exact URL/FQN hits use this instead of search: they skip the
 /// discoverability opt-outs, but never the social-graph exclusions.
-pub(crate) async fn visible(db: &PgPool, viewer: Option<i64>, account_id: i64) -> Result<bool> {
+/// `groups_only` applies the Threadiverse communities filter to
+/// resolved hits too — a Person learned through WebFinger or a URL
+/// must not surface in a `type=groups` result.
+pub(crate) async fn visible(
+    db: &PgPool,
+    viewer: Option<i64>,
+    account_id: i64,
+    groups_only: bool,
+) -> Result<bool> {
     let mut binds: Vec<Bind> = Vec::new();
     let mut clauses = base_clauses(viewer, &mut binds);
+    if groups_only {
+        clauses.push("a.actor_type = 'Group'".to_string());
+    }
     binds.push(Bind::I64(account_id));
     clauses.push(format!("a.id = ${}", binds.len()));
     let sql = format!(
@@ -98,6 +109,11 @@ async fn search_inner(
 ) -> Result<Vec<i64>> {
     let mut binds: Vec<Bind> = Vec::new();
     let mut clauses = base_clauses(viewer, &mut binds);
+    // `group=true` / `type=groups` — the Threadiverse communities
+    // filter. Applies to FQN exact matches and text matches alike.
+    if params.groups_only {
+        clauses.push("a.actor_type = 'Group'".to_string());
+    }
     let mut alloc = |b: Bind| {
         binds.push(b);
         format!("${}", binds.len())
@@ -117,8 +133,10 @@ async fn search_inner(
                 let p = alloc(Bind::I64s(ids.to_vec()));
                 clauses.push(format!("a.id = ANY({p})"));
             }
-            // Mastodon strips a leading '@' from account queries.
-            let t = text.strip_prefix('@').unwrap_or(text);
+            // Mastodon strips a leading '@' from account queries; the
+            // Threadiverse '!' sigil is stripped the same way (the
+            // group-only filter is applied by the caller).
+            let t = text.strip_prefix(['@', '!']).unwrap_or(text);
             let prefix = is_prefix_mode(params, kind);
             let mut match_clauses = Vec::new();
             if ids.is_none() {

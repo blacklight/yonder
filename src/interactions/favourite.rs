@@ -4,22 +4,23 @@
 use sqlx::Row;
 
 use crate::{
-    activitypub::{delivery, ApContext},
     http::middleware::auth::AuthContext,
     posts::{self, PostContext, StatusRow},
     social::visibility::{BLOCKS_EXCLUSION, DOMAIN_BLOCKS_EXCLUSION, VISIBLE},
     Error, Result,
 };
 
-use super::{
-    account_parts, emit_notification_event, load_visible, new_activity_id, stored_activity,
-};
+use super::{emit_notification_event, load_visible, vote};
 
 /// `POST /api/v1/statuses/{id}/favourite`. Idempotent — a repeat
 /// favourite returns the current entity.
 pub async fn favourite(ctx: &PostContext, auth: &AuthContext, status_id: i64) -> Result<StatusRow> {
     let status = load_visible(ctx, status_id, Some(auth.account_id)).await?;
+    let group = vote::vote_group(&ctx.db, &status).await?;
+    let threadiverse = group.is_some();
+    let federates = vote::federates_vote(status.local, group.as_ref());
     let mut tx = ctx.db.begin().await?;
+    vote::lock_pair(&mut tx, auth.account_id, status.id).await?;
     let inserted = sqlx::query(
         "INSERT INTO favourites (account_id, status_id) VALUES ($1,$2) \
          ON CONFLICT (account_id, status_id) DO NOTHING",
@@ -29,19 +30,79 @@ pub async fn favourite(ctx: &PostContext, auth: &AuthContext, status_id: i64) ->
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let mut switched_downvote_uri = None;
+    let mut outgoing_vote_uri = None;
     if inserted > 0 {
         sqlx::query("UPDATE statuses SET favourites_count = favourites_count + 1 WHERE id = $1")
             .bind(status.id)
             .execute(&mut *tx)
             .await?;
+        vote::adjust_display_counts(&mut tx, status.id, 1, 0).await?;
+        if threadiverse {
+            let removed_downvote = sqlx::query(
+                "DELETE FROM downvotes WHERE account_id=$1 AND status_id=$2 RETURNING activity_uri",
+            )
+            .bind(auth.account_id)
+            .bind(status.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = removed_downvote {
+                switched_downvote_uri = row.get::<Option<String>, _>("activity_uri");
+                sqlx::query(
+                    "UPDATE statuses SET downvotes_count = GREATEST(downvotes_count - 1, 0) WHERE id=$1",
+                )
+                .bind(status.id)
+                .execute(&mut *tx)
+                .await?;
+                vote::adjust_display_counts(&mut tx, status.id, 0, -1).await?;
+            }
+        }
+        if federates {
+            let activity_uri = vote::mint_activity_uri(ctx, auth.account_id).await?;
+            sqlx::query(
+                "UPDATE favourites SET activity_uri=$3 WHERE account_id=$1 AND status_id=$2",
+            )
+            .bind(auth.account_id)
+            .bind(status.id)
+            .bind(&activity_uri)
+            .execute(&mut *tx)
+            .await?;
+            outgoing_vote_uri = Some(activity_uri);
+        }
     }
     tx.commit().await?;
 
     // Publish only on a new row — replayed favourites don't mint a
-    // second Like activity (matches the boost service's replay).
-    if let (Some(ap), false, true) = (&ctx.ap, status.local, inserted > 0) {
-        if let Err(e) = publish_like(ctx, ap, auth.account_id, &status).await {
-            tracing::error!(status_id = status.id, error = %e, "AP Like publish failed");
+    // second Like activity (matches the boost service's replay). The
+    // replacement-vote implementations receive only the new Like; the
+    // switch's Undo goes only to recipients that do not replace votes.
+    if let (Some(ap), Some(activity_uri)) = (&ctx.ap, outgoing_vote_uri.as_deref()) {
+        if let Err(e) = vote::publish_vote(
+            ctx,
+            ap,
+            auth.account_id,
+            &status,
+            vote::VoteKind::Up,
+            activity_uri,
+        )
+        .await
+        {
+            tracing::error!(status_id = status.id, error = %e, "AP Like publish failed")
+        }
+        if let Some(activity_uri) = switched_downvote_uri {
+            if let Err(e) = vote::publish_undo_vote(
+                ctx,
+                ap,
+                auth.account_id,
+                &status,
+                vote::VoteKind::Down,
+                &activity_uri,
+                true,
+            )
+            .await
+            {
+                tracing::error!(status_id = status.id, error = %e, "selective AP Undo(Dislike) publish failed");
+            }
         }
     }
     if inserted > 0 {
@@ -71,6 +132,8 @@ pub async fn unfavourite(
     status_id: i64,
 ) -> Result<StatusRow> {
     let status = load_visible(ctx, status_id, Some(auth.account_id)).await?;
+    let group = vote::vote_group(&ctx.db, &status).await?;
+    let federates = vote::federates_vote(status.local, group.as_ref());
     let mut tx = ctx.db.begin().await?;
     let removed = sqlx::query(
         "DELETE FROM favourites WHERE account_id = $1 AND status_id = $2 \
@@ -87,6 +150,7 @@ pub async fn unfavourite(
         .bind(status.id)
         .execute(&mut *tx)
         .await?;
+        vote::adjust_display_counts(&mut tx, status.id, -1, 0).await?;
     }
     tx.commit().await?;
 
@@ -94,12 +158,22 @@ pub async fn unfavourite(
         .as_ref()
         .map(|r| r.get::<Option<String>, _>("activity_uri"))
         .unwrap_or(None);
-    // `!status.local`: remote likes always published their `Like`
-    // (that's the only way `activity_uri` got set before C2S minted
-    // synthetic ids for local targets, which never went out on the
-    // wire and must not sprout an `Undo`).
-    if let (Some(ap), false, Some(activity_uri)) = (&ctx.ap, status.local, activity_uri) {
-        if let Err(e) = publish_undo_like(ctx, ap, auth.account_id, &status, &activity_uri).await {
+    // Remote targets always publish their `Like`; a local target in a
+    // remote community does too. Other local rows only carry synthetic
+    // C2S ids which never went out on the wire and must not sprout an
+    // `Undo`.
+    if let (Some(ap), true, Some(activity_uri)) = (&ctx.ap, federates, activity_uri) {
+        if let Err(e) = vote::publish_undo_vote(
+            ctx,
+            ap,
+            auth.account_id,
+            &status,
+            vote::VoteKind::Up,
+            &activity_uri,
+            false,
+        )
+        .await
+        {
             tracing::error!(status_id = status.id, error = %e, "AP Undo(Like) publish failed");
         }
     }
@@ -169,84 +243,4 @@ pub async fn favourited_by(
     .fetch_all(&ctx.db)
     .await?;
     Ok(rows)
-}
-
-/// `Like` addressed to the target's author (`to`), with
-/// `cc=[Public, followers]` — the Mastodon/Songhive convention.
-/// `favourites.activity_uri` records the sent id for `Undo(Like)`.
-async fn publish_like(
-    ctx: &PostContext,
-    ap: &ApContext,
-    account_id: i64,
-    status: &StatusRow,
-) -> Result<()> {
-    let Some(uri) = status.uri.clone() else {
-        return Ok(());
-    };
-    let (username, actor_id) = account_parts(ctx, account_id).await?;
-    let (_, author_actor) = account_parts(ctx, status.account_id).await?;
-    let activity = pubby_sdk::build_like_activity(
-        &actor_id,
-        &uri,
-        Some(vec![author_actor]),
-        Some(vec![
-            pubby_sdk::AS_PUBLIC.to_string(),
-            format!("{actor_id}/followers"),
-        ]),
-        Some(&new_activity_id(&actor_id)),
-        None,
-        None,
-    );
-    let stored = delivery::publish(ap, &username, &activity).await?;
-    if let Some(id) = stored.get("id").and_then(|v| v.as_str()) {
-        sqlx::query(
-            "UPDATE favourites SET activity_uri = $3 WHERE account_id = $1 AND status_id = $2",
-        )
-        .bind(account_id)
-        .bind(status.id)
-        .bind(id)
-        .execute(&ctx.db)
-        .await?;
-    }
-    Ok(())
-}
-
-/// `Undo(Like)` — rebuild the inner `Like` from the stored
-/// `activities` row, or deterministically when it is missing.
-async fn publish_undo_like(
-    ctx: &PostContext,
-    ap: &ApContext,
-    account_id: i64,
-    status: &StatusRow,
-    activity_uri: &str,
-) -> Result<()> {
-    let Some(uri) = status.uri.clone() else {
-        return Ok(());
-    };
-    let (username, actor_id) = account_parts(ctx, account_id).await?;
-    let (_, author_actor) = account_parts(ctx, status.account_id).await?;
-    let inner = stored_activity(&ctx.db, activity_uri)
-        .await?
-        .unwrap_or_else(|| {
-            pubby_sdk::build_like_activity(
-                &actor_id,
-                &uri,
-                Some(vec![author_actor.clone()]),
-                Some(vec![pubby_sdk::AS_PUBLIC.to_string()]),
-                Some(activity_uri),
-                None,
-                None,
-            )
-        });
-    let undo = pubby_sdk::build_undo_activity(
-        &inner,
-        &actor_id,
-        Some(&new_activity_id(&actor_id)),
-        None,
-        Some(vec![author_actor]),
-        Some(vec![pubby_sdk::AS_PUBLIC.to_string()]),
-        None,
-    );
-    delivery::publish(ap, &username, &undo).await?;
-    Ok(())
 }

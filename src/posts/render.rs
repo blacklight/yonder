@@ -764,8 +764,14 @@ pub(crate) fn scheme_allowed(url: &str, config: &Config) -> bool {
 /// Mastodon's mention-label rule: `@user`, unless another resolved
 /// mention shares the username under a different acct — then the
 /// domain stays on every colliding label so the links remain
-/// distinguishable.
+/// distinguishable. A Threadiverse `!group@domain` token is the
+/// exception: it renders as typed — the community sigil must survive
+/// rendering, and Lemmy's matching never reads the label anyway (it
+/// matches on `href`).
 fn mention_label(m: &MentionLink, mentions: &[MentionLink]) -> String {
+    if m.token.starts_with('!') {
+        return m.token.clone();
+    }
     let user = m.acct.split('@').next().unwrap_or(m.acct.as_str());
     let ambiguous = mentions.iter().any(|o| {
         o.acct != m.acct
@@ -850,7 +856,10 @@ fn enhance_segment(
             }
             continue;
         }
-        if c == b'@' {
+        if c == b'@' || c == b'!' {
+            // `@user`/`@user@domain` mentions and the Threadiverse
+            // `!group@domain` community form — the resolved token
+            // carries its own sigil, so one matcher covers both.
             if let Some(m) = mentions
                 .iter()
                 .find(|m| rest.starts_with(&m.token) && boundary_ok(segment, pos))
@@ -874,7 +883,7 @@ fn enhance_segment(
                     continue;
                 }
             }
-            out.push('@');
+            out.push(c as char);
             pos += 1;
             continue;
         }
@@ -1040,6 +1049,33 @@ mod tests {
         );
         assert!(r.html.contains(">@alice@a.example</a>"));
         assert!(r.html.contains(">@alice@b.example</a>"));
+    }
+
+    #[test]
+    fn bang_community_renders_as_typed() {
+        let mentions = vec![MentionLink {
+            token: "!selfhost@lemmy.ml".to_string(),
+            href: "https://lemmy.ml/c/selfhost".to_string(),
+            acct: "selfhost@lemmy.ml".to_string(),
+        }];
+        let r = render(
+            "posting to !selfhost@lemmy.ml now",
+            "text/plain",
+            &mentions,
+            "https://y.test",
+            &cfg(),
+        );
+        assert!(r.html.contains(
+            "<a href=\"https://lemmy.ml/c/selfhost\" class=\"u-url mention\">!selfhost@lemmy.ml</a>"
+        ));
+    }
+
+    #[test]
+    fn unresolved_bang_stays_plain_text() {
+        // No resolved mention — the sigil is ordinary text.
+        let r = render("wow! amazing", "text/plain", &[], "https://y.test", &cfg());
+        assert!(!r.html.contains("<a"));
+        assert!(r.html.contains("wow! amazing"));
     }
 
     #[test]

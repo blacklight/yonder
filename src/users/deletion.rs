@@ -227,6 +227,12 @@ async fn schedule_inner(
     }
     tx.commit().await?;
 
+    // Owned groups are deliberately untouched while the deletion is
+    // still pending: scheduling is cancellable, and a handoff or
+    // tombstone published here could not be undone by
+    // [`cancel_account_deletion`]. The purge job runs the ownership
+    // handoff (or orphan tombstone + `Delete{Group}`) once the
+    // deletion is final.
     if enqueue_immediate {
         state
             .dispatcher
@@ -420,6 +426,29 @@ pub async fn purge_account(
     let username: String = row.get("username");
     let actor_id: String = row.get("actor_id");
 
+    // The deletion is final now: hand owned groups to their oldest
+    // remaining moderator, tombstoning the groups without one. This
+    // runs before the owner's own tombstone and inside its own
+    // transaction — the orphan `Delete{Group}` publishes while the
+    // pre-tombstone group rows are still visible outside it, as late
+    // as possible before commit (after commit the actor resolver
+    // correctly refuses deleted rows). Idempotent: a re-run finds no
+    // owner rows left and does nothing.
+    {
+        let mut tx = ctx.db.begin().await?;
+        let orphaned_groups =
+            crate::groups::api::reassign_owned_groups_conn(&mut tx, account_id, true).await?;
+        for group in &orphaned_groups {
+            crate::groups::api::publish_delete_ap(ap, &group.username, &group.actor_id, group.id)
+                .await;
+        }
+        tx.commit().await?;
+        let dispatcher = crate::jobs::Dispatcher::new(&ctx.redis, &ctx.config.jobs);
+        for group in orphaned_groups {
+            crate::groups::api::enqueue_image_deletes(&dispatcher, group.image_keys).await;
+        }
+    }
+
     // Emit Delete while the actor still resolves.
     if let Some(ap) = ap {
         let already: bool = sqlx::query_scalar(
@@ -491,6 +520,9 @@ pub async fn purge_account(
         "DELETE FROM lists WHERE account_id = $1",
         "DELETE FROM account_notes WHERE account_id = $1 OR target_account_id = $1",
         "DELETE FROM subscriptions WHERE account_id = $1 OR target_account_id = $1",
+        // Owner rows were already handed off or tombstoned above; this
+        // clears the account's remaining moderator memberships.
+        "DELETE FROM group_moderators WHERE account_id = $1",
         "DELETE FROM notifications WHERE account_id = $1 OR from_account_id = $1",
         "DELETE FROM filters WHERE account_id = $1",
         "DELETE FROM invites WHERE created_by_account_id = $1",

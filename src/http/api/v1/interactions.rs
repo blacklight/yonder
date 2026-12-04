@@ -19,7 +19,7 @@ use crate::{
         middleware::auth::{AuthContext, MaybeAuth},
         paginate, AppState,
     },
-    interactions::{bookmark, boost, favourite, pins, quote, reactions},
+    interactions::{bookmark, boost, downvote, favourite, pins, quote, reactions},
     posts::{entity, PostContext},
     users::account as account_mapper,
     Error, Result,
@@ -68,6 +68,55 @@ pub async fn favourite(
     let ctx = PostContext::new(&state);
     let ctx = ctx.with_client_app(auth.app_name.as_deref());
     let status = favourite::favourite(&ctx, &auth, id).await?;
+    Ok(Json(status_json(&ctx, &status, auth.account_id).await?))
+}
+
+/// `POST /api/v1/yonder/statuses/{id}/downvote`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/yonder/statuses/{id}/downvote",
+    tag = "statuses",
+    params(("id" = String, Path, description = "Status id")),
+    responses(
+        (status = 200, description = "The status, with vote state"),
+        (status = 401, description = "Missing or invalid token", body = crate::error::ErrorBody),
+        (status = 404, description = "Not found or not visible", body = crate::error::ErrorBody),
+        (status = 422, description = "Status or actor is ineligible", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn downvote(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>> {
+    require_scope(&state.config(), &auth, "write:favourites")?;
+    let ctx = PostContext::new(&state);
+    let ctx = ctx.with_client_app(auth.app_name.as_deref());
+    let status = downvote::downvote(&ctx, &auth, id).await?;
+    Ok(Json(status_json(&ctx, &status, auth.account_id).await?))
+}
+
+/// `DELETE /api/v1/yonder/statuses/{id}/downvote`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/yonder/statuses/{id}/downvote",
+    tag = "statuses",
+    params(("id" = String, Path, description = "Status id")),
+    responses(
+        (status = 200, description = "The status, with vote state"),
+        (status = 401, description = "Missing or invalid token", body = crate::error::ErrorBody),
+        (status = 404, description = "Not found or not visible", body = crate::error::ErrorBody),
+    )
+)]
+pub async fn undownvote(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>> {
+    require_scope(&state.config(), &auth, "write:favourites")?;
+    let ctx = PostContext::new(&state);
+    let ctx = ctx.with_client_app(auth.app_name.as_deref());
+    let status = downvote::undownvote(&ctx, &auth, id).await?;
     Ok(Json(status_json(&ctx, &status, auth.account_id).await?))
 }
 

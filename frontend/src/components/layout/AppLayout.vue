@@ -149,6 +149,13 @@ const menuSource = computed<MenuEntry[]>(() => [
     visible: auth.isFull && instance.eventsEnabled,
   },
   {
+    id: "communities",
+    label: t("nav.communities"),
+    to: "/groups",
+    icon: "users",
+    visible: !auth.restricted && instance.groupsEnabled,
+  },
+  {
     id: "hashtags",
     label: t("nav.hashtags"),
     to: "/tags",

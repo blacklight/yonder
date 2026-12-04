@@ -190,7 +190,9 @@ pub async fn create_admin_account(
     .fetch_one(&state.db)
     .await?;
     if taken {
-        return Err(Error::Validation("username is already taken".to_string()));
+        return Err(Error::Validation(
+            username_taken_message(&state.db, &username).await,
+        ));
     }
     let email_taken: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = lower($1))")
@@ -381,7 +383,9 @@ pub async fn register(
     .fetch_one(&state.db)
     .await?;
     if taken {
-        return Err(Error::Validation("username is already taken".to_string()));
+        return Err(Error::Validation(
+            username_taken_message(&state.db, &username).await,
+        ));
     }
     let email_taken: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = lower($1))")
@@ -549,6 +553,32 @@ pub async fn verify_email(state: &AppState, token: &str) -> Result<bool> {
             .rows_affected()
             > 0;
     Ok(updated)
+}
+
+/// Kind-aware username-taken message (plan §4.4): users and
+/// communities share one namespace per host, so a registration or
+/// group creation colliding with the *other* kind says what holds the
+/// name rather than emitting a bare "taken". Same-kind collisions use
+/// the same phrasing — the caller can't tell them apart anyway.
+pub(crate) fn username_taken_message_for_kind(kind: Option<&str>) -> String {
+    match kind {
+        Some("Group") => "username is in use by a community".to_string(),
+        Some(_) => "username is in use by an account".to_string(),
+        None => "username is already taken".to_string(),
+    }
+}
+
+pub(crate) async fn username_taken_message(db: &sqlx::PgPool, username: &str) -> String {
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT actor_type FROM accounts \
+         WHERE lower(username) = lower($1) AND domain IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(username)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    username_taken_message_for_kind(kind.as_deref())
 }
 
 /// Map unique violations to friendly 422s; other DB errors pass through.

@@ -55,6 +55,25 @@ export function verifyEmail(token: string): Promise<{ verified: boolean }> {
   });
 }
 
+/**
+ * `POST /api/v1/accounts/password_reset` — consume the one-time token
+ * from `/auth/password-reset/:token`. Anonymous (`skipAuth`): the link
+ * is opened before the user has signed in, and a successful reset
+ * revokes any pre-existing sessions anyway.
+ */
+export function resetPassword(
+  token: string,
+  newPassword: string,
+): Promise<{ reset: boolean }> {
+  return request<{ reset: boolean }>({
+    path: "/accounts/password_reset",
+    method: "POST",
+    body: { token, new_password: newPassword },
+    skipAuth: true,
+    silent: true,
+  });
+}
+
 /** `GET /api/v1/accounts/verify_credentials` — the caller's account. */
 export function verifyCredentials(): Promise<CredentialAccount> {
   return request<CredentialAccount>({

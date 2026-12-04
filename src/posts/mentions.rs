@@ -92,14 +92,18 @@ pub(crate) fn plausible_domain(domain: &str) -> bool {
     }
 }
 
-/// Scan `text` for `@user` / `@user@domain` mention tokens. Boundary
-/// rules match pubby's (`mention_start_ok`), so `a@b.com` (email) does
-/// not match.
+/// Scan `text` for `@user` / `@user@domain` mention tokens and the
+/// Threadiverse `!group@domain` community form. Boundary rules match
+/// pubby's (`mention_start_ok`), so `a@b.com` (email) does not match.
+/// A `!` token is only a mention with a plausible domain attached —
+/// bare `!name` stays plain text (it is common punctuation), and the
+/// token keeps the `!` so the render pass linkifies it as typed.
 pub fn extract(text: &str) -> Vec<MentionToken> {
     let mut out: Vec<MentionToken> = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = text[pos..].find('@') {
+    while let Some(rel) = text[pos..].find(['@', '!']) {
         let at = pos + rel;
+        let bang = text[at..].starts_with('!');
         if !boundary_ok(text, at) {
             pos = at + 1;
             continue;
@@ -134,6 +138,12 @@ pub fn extract(text: &str) -> Vec<MentionToken> {
                 end = d_end;
             }
         }
+        // The community sigil is strictly remote-shaped: `!name`
+        // without a domain is ordinary punctuation, not a mention.
+        if bang && domain.is_none() {
+            pos = end.max(at + 1);
+            continue;
+        }
         let token = &text[at..end];
         if !out.iter().any(|t: &MentionToken| t.token == token) {
             out.push(MentionToken {
@@ -147,6 +157,35 @@ pub fn extract(text: &str) -> Vec<MentionToken> {
     out
 }
 
+/// WebFinger-resolve one unknown remote mention token. A `!` token is
+/// community intent, so it uses the group-aware resolver that can
+/// disambiguate a same-named user/community pair; ordinary `@` tokens
+/// keep the plain account resolver.
+async fn resolve_actor_for_token(
+    ctx: &PostContext,
+    token: &MentionToken,
+    domain: &str,
+) -> Result<Option<String>> {
+    let timeout = std::time::Duration::from_secs(ctx.config.federation.request_timeout_seconds);
+    if token.token.starts_with('!') {
+        crate::activitypub::lookup::resolve_group_actor_url(
+            ctx.ap.as_ref(),
+            &token.username,
+            domain,
+            timeout,
+        )
+        .await
+    } else {
+        crate::activitypub::lookup::resolve_actor_url(
+            ctx.ap.as_ref(),
+            &token.username,
+            domain,
+            timeout,
+        )
+        .await
+    }
+}
+
 /// Resolve one token to an [`ResolvedMention`] — `None` when no local/
 /// known-remote account matches and WebFinger resolution is
 /// unavailable or failed.
@@ -158,39 +197,50 @@ async fn resolve_token(ctx: &PostContext, token: &MentionToken) -> Result<Option
         .domain
         .as_deref()
         .filter(|d| !crate::activitypub::own_domain(&ctx.config, d));
+    // Community intent can never bind a person. The sigil therefore
+    // constrains even the cached-row lookup: without it, a same-named
+    // cached user would match before the group-aware WebFinger resolver
+    // had a chance to disambiguate the acct.
+    let group_intent = token.token.starts_with('!');
     let row = match remote_domain {
         None => {
-            sqlx::query(
+            let sql = if group_intent {
                 "SELECT id, actor_id, url, username, domain FROM accounts \
-                 WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL",
-            )
-            .bind(&token.username)
-            .fetch_optional(&ctx.db)
-            .await?
+                 WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL \
+                   AND actor_type = 'Group'"
+            } else {
+                "SELECT id, actor_id, url, username, domain FROM accounts \
+                 WHERE lower(username) = lower($1) AND domain IS NULL AND deleted_at IS NULL"
+            };
+            sqlx::query(sql)
+                .bind(&token.username)
+                .fetch_optional(&ctx.db)
+                .await?
         }
         Some(domain) => {
-            match sqlx::query(
+            let sql = if group_intent {
                 "SELECT id, actor_id, url, username, domain FROM accounts \
-                 WHERE lower(username) = lower($1) AND lower(domain) = lower($2)",
-            )
-            .bind(&token.username)
-            .bind(domain)
-            .fetch_optional(&ctx.db)
-            .await?
+                 WHERE lower(username) = lower($1) AND lower(domain) = lower($2) \
+                   AND actor_type = 'Group'"
+            } else {
+                "SELECT id, actor_id, url, username, domain FROM accounts \
+                 WHERE lower(username) = lower($1) AND lower(domain) = lower($2)"
+            };
+            match sqlx::query(sql)
+                .bind(&token.username)
+                .bind(domain)
+                .fetch_optional(&ctx.db)
+                .await?
             {
                 Some(row) => Some(row),
                 // Unknown remote — WebFinger resolve (SSRF-guarded,
                 // bounded by federation.request_timeout_seconds), then
                 // a bare `accounts` upsert plus a `RemoteActorFetch`
                 // enrichment, exactly like inbound Flag handling.
-                None => match crate::activitypub::lookup::resolve_actor_url(
-                    ctx.ap.as_ref(),
-                    &token.username,
-                    domain,
-                    std::time::Duration::from_secs(ctx.config.federation.request_timeout_seconds),
-                )
-                .await?
-                {
+                // A `!group@domain` token resolves through the
+                // group-aware WebFinger path so a community sharing
+                // its acct with a user still binds the Group actor.
+                None => match resolve_actor_for_token(ctx, token, domain).await? {
                     Some(actor_url) => {
                         // An open remote circuit means the actor can't
                         // be fetched — don't mint a stub row for it;
@@ -421,5 +471,37 @@ mod tests {
     #[test]
     fn dedupes_tokens() {
         assert_eq!(tokens("@alice @alice @alice"), vec!["@alice"]);
+    }
+
+    #[test]
+    fn bang_community_tokens() {
+        let found = extract("posting to !selfhost@lemmy.ml today");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].token, "!selfhost@lemmy.ml");
+        assert_eq!(found[0].username, "selfhost");
+        assert_eq!(found[0].domain.as_deref(), Some("lemmy.ml"));
+    }
+
+    #[test]
+    fn bang_requires_domain() {
+        // `!name` without a domain is ordinary punctuation.
+        assert_eq!(tokens("wow !amazing indeed"), Vec::<String>::new());
+        assert_eq!(tokens("wow! amazing"), Vec::<String>::new());
+        // An implausible domain does not rescue it either.
+        assert_eq!(tokens("!name@localhost"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bang_needs_boundary() {
+        assert_eq!(tokens("hello!name@lemmy.ml"), Vec::<String>::new());
+        assert_eq!(tokens("(!name@lemmy.ml)"), vec!["!name@lemmy.ml"]);
+    }
+
+    #[test]
+    fn bang_and_at_mentions_coexist() {
+        assert_eq!(
+            tokens("cc @alice and !selfhost@lemmy.ml"),
+            vec!["@alice", "!selfhost@lemmy.ml"]
+        );
     }
 }

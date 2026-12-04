@@ -1,5 +1,5 @@
 //! Social interactions — favourites, boosts, bookmarks, quotes, emoji
-//! reactions and pins (epic 13).
+//! reactions, pins and Threadiverse downvotes (epic 13/§14).
 //!
 //! Local services live in the per-interaction modules; [`inbound`]
 //! handles the matching inbound ActivityPub activities through the
@@ -10,7 +10,7 @@
 //! - **Visibility**: every interaction resolves the target through
 //!   [`load_visible`] — invisible targets are 404, never leak.
 //! - **Idempotency**: writes rely on the UNIQUE constraints
-//!   (`favourites`, `bookmarks`, `emoji_reactions`, the partial reblog
+//!   (`favourites`, `downvotes`, `bookmarks`, `emoji_reactions`, the partial reblog
 //!   index from migration 0015) with `ON CONFLICT DO NOTHING` — a
 //!   repeat is a replay, not an error.
 //! - **Counter consistency**: `favourites_count`/`reblogs_count`/
@@ -25,6 +25,7 @@
 
 pub mod bookmark;
 pub mod boost;
+pub mod downvote;
 pub mod entity;
 pub mod favourite;
 pub mod inbound;
@@ -32,6 +33,7 @@ pub mod mutes;
 pub mod pins;
 pub mod quote;
 pub mod reactions;
+pub mod vote;
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -153,12 +155,88 @@ pub async fn emit_notification_event_ext(
     report_id: Option<i64>,
     to_account_id: i64,
 ) -> Result<()> {
+    emit_notification_event_inner(
+        db,
+        dispatcher,
+        kind,
+        from_account_id,
+        status_id,
+        report_id,
+        None,
+        to_account_id,
+    )
+    .await
+}
+
+/// [`emit_notification_event_ext`] plus the contextual account the
+/// notification is about. That context is currently the moderated group
+/// behind `group_follow`/`group_follow_request` events.
+#[allow(clippy::too_many_arguments)]
+async fn emit_notification_event_inner(
+    db: &PgPool,
+    dispatcher: &Dispatcher,
+    kind: &str,
+    from_account_id: i64,
+    status_id: Option<i64>,
+    report_id: Option<i64>,
+    target_account_id: Option<i64>,
+    to_account_id: i64,
+) -> Result<()> {
     if from_account_id == to_account_id {
         return Ok(());
     }
-    if !is_local_account(db, to_account_id).await?
-        || is_blocked(db, to_account_id, from_account_id).await?
-    {
+    // A missing recipient row (a concurrently deleted account, or an
+    // event replayed after the purge) is a silent no-op, not a
+    // failure — only a real database error propagates.
+    let Some(target) = sqlx::query_as::<_, (bool, String)>(
+        "SELECT domain IS NULL, actor_type FROM accounts WHERE id = $1",
+    )
+    .bind(to_account_id)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+    if !target.0 || is_blocked(db, to_account_id, from_account_id).await? {
+        return Ok(());
+    }
+    // A group has no `users` row, so it cannot receive notifications.
+    // Relationship events mean "the people running the group": fan them
+    // out to the owner/moderators as group-targeted types, keeping the
+    // group account as context. Mention/status-type events addressed to
+    // the group itself are dropped here; group-content routing is a
+    // later section's concern.
+    if target.1 == "Group" {
+        let Some(moderator_kind) = (match kind {
+            "follow" => Some("group_follow"),
+            "follow_request" => Some("group_follow_request"),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let group_account_id = to_account_id;
+        let moderators = sqlx::query_scalar::<_, i64>(
+            "SELECT gm.account_id FROM group_moderators gm \
+             JOIN accounts a ON a.id = gm.account_id \
+             WHERE gm.group_account_id = $1 \
+               AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+        )
+        .bind(group_account_id)
+        .fetch_all(db)
+        .await?;
+        for moderator in moderators {
+            Box::pin(emit_notification_event_inner(
+                db,
+                dispatcher,
+                moderator_kind,
+                from_account_id,
+                status_id,
+                report_id,
+                Some(group_account_id),
+                moderator,
+            ))
+            .await?;
+        }
         return Ok(());
     }
     dispatcher
@@ -169,6 +247,7 @@ pub async fn emit_notification_event_ext(
                 "from_account_id": from_account_id,
                 "status_id": status_id,
                 "report_id": report_id,
+                "target_account_id": target_account_id,
                 "account_id": to_account_id,
             }),
         )

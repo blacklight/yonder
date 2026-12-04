@@ -90,6 +90,16 @@ function status(over: Partial<Status> = {}): Status {
 const remoteStatus = () =>
   status({ account: account({ acct: "alice@remote.test" }) });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 async function open(id = "10") {
   const { wrapper, router } = mountWith(StatusPage, { props: { id } });
   await router.push(`/statuses/${id}`);
@@ -207,5 +217,157 @@ describe("StatusPage remote context", () => {
     expect(fetchRemoteContext).toHaveBeenCalledWith(s.id);
     expect(wrapper.text()).toContain("opened post");
     expect(wrapper.find(".remote-loading").exists()).toBe(false);
+  });
+});
+
+describe("StatusPage thread subscription", () => {
+  beforeEach(() => {
+    vi.mocked(request).mockReset();
+    vi.mocked(getStatusContext).mockReset();
+    const auth = useAuthStore();
+    auth.setToken("tk");
+  });
+
+  it("follows a thread and toggles reply notifications", async () => {
+    const s = status();
+    vi.mocked(getStatusContext).mockResolvedValue({
+      ancestors: [],
+      descendants: [],
+    });
+    let state = {
+      root_id: s.id,
+      following: false,
+      in_timeline: false,
+      notify: false,
+    };
+    vi.mocked(request).mockImplementation((opts) => {
+      if (opts.path === `/statuses/${s.id}`) return Promise.resolve(s) as never;
+      if (opts.path === `/yonder/statuses/${s.id}/thread_subscription`) {
+        if (opts.method === "POST") {
+          state = {
+            ...state,
+            following: true,
+            in_timeline: true,
+            notify: Boolean((opts.body as { notify?: boolean }).notify ?? true),
+          };
+        }
+        return Promise.resolve(state) as never;
+      }
+      return Promise.resolve({}) as never;
+    });
+
+    const wrapper = await open();
+    expect(wrapper.get("[data-testid='thread-follow']").text()).toContain(
+      "Follow thread",
+    );
+    const follow = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Follow thread");
+    await follow!.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("Following thread");
+    const subscribe = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Subscribed");
+    expect(subscribe).toBeTruthy();
+    await subscribe!.trigger("click");
+    await flushPromises();
+    expect(state.notify).toBe(false);
+    expect(
+      wrapper
+        .findAll("button")
+        .some((b) => b.text() === "Subscribe to updates"),
+    ).toBe(true);
+  });
+
+  it("surfaces a thread follow failure inline", async () => {
+    const s = status();
+    vi.mocked(getStatusContext).mockResolvedValue({
+      ancestors: [],
+      descendants: [],
+    });
+    vi.mocked(request).mockImplementation((opts) => {
+      if (opts.path === `/statuses/${s.id}`) return Promise.resolve(s) as never;
+      if (opts.path === `/yonder/statuses/${s.id}/thread_subscription`) {
+        if (opts.method === "POST")
+          return Promise.reject(new Error("follow failed")) as never;
+        return Promise.resolve({
+          root_id: s.id,
+          following: false,
+          in_timeline: false,
+          notify: false,
+        }) as never;
+      }
+      return Promise.resolve({}) as never;
+    });
+
+    const wrapper = await open();
+    const follow = wrapper
+      .findAll("button")
+      .find((b) => b.text() === "Follow thread");
+    await follow!.trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get("[role='alert']").text()).toContain("follow failed");
+    expect(
+      wrapper.findAll("button").some((b) => b.text() === "Follow thread"),
+    ).toBe(true);
+  });
+
+  it("ignores a stale subscription response after status navigation", async () => {
+    const first = status({ id: "10" });
+    const second = status({ id: "11" });
+    const firstSubscription = deferred<{
+      root_id: string;
+      following: boolean;
+      in_timeline: boolean;
+      notify: boolean;
+    }>();
+    vi.mocked(getStatusContext).mockResolvedValue({
+      ancestors: [],
+      descendants: [],
+    });
+    vi.mocked(request).mockImplementation((opts) => {
+      if (opts.path === "/statuses/10") return Promise.resolve(first) as never;
+      if (opts.path === "/statuses/11") return Promise.resolve(second) as never;
+      if (
+        opts.path === "/yonder/statuses/10/thread_subscription" &&
+        !opts.method
+      )
+        return firstSubscription.promise as never;
+      if (
+        opts.path === "/yonder/statuses/11/thread_subscription" &&
+        !opts.method
+      )
+        return Promise.resolve({
+          root_id: second.id,
+          following: true,
+          in_timeline: true,
+          notify: true,
+        }) as never;
+      return Promise.resolve({}) as never;
+    });
+
+    const wrapper = await open("10");
+    await wrapper.setProps({ id: "11" } as never);
+    await flushPromises();
+    expect(
+      wrapper.findAll("button").some((b) => b.text() === "Following thread"),
+    ).toBe(true);
+
+    firstSubscription.resolve({
+      root_id: first.id,
+      following: false,
+      in_timeline: false,
+      notify: false,
+    });
+    await flushPromises();
+
+    expect(
+      wrapper.findAll("button").some((b) => b.text() === "Following thread"),
+    ).toBe(true);
+    expect(
+      wrapper.findAll("button").some((b) => b.text() === "Follow thread"),
+    ).toBe(false);
   });
 });

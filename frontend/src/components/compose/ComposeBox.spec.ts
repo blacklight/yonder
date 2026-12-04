@@ -177,6 +177,80 @@ describe("ComposeBox", () => {
     });
   });
 
+  it("editing a group Page keeps note type and submits its thread title", async () => {
+    const status = {
+      id: "9",
+      content: "<p>group body</p>",
+      media_attachments: [],
+      spoiler_text: "",
+      sensitive: false,
+      language: "en",
+      visibility: "public",
+      in_reply_to_id: null,
+      tags: [],
+      yonder: {
+        source: "group body",
+        content_type: "text/markdown",
+        article: { title: "Thread title", summary: null, cover: null },
+        group: {
+          id: "20",
+          acct: "rust@x.test",
+          display_name: "Rust",
+          url: "https://x.test/c/rust",
+          is_local: false,
+        },
+      },
+    };
+    const spy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify(status), { status: 200 })),
+      );
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/compose", component: ComposeBox }],
+    });
+    await router.push("/compose?edit=9");
+    await router.isReady();
+    const wrapper = mount(ComposeBox, {
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    const draft = useComposeStore().draft;
+    expect(draft.postType).toBe("note");
+    expect(draft.groupId).toBe("20");
+    expect(draft.groupAcct).toBe("rust@x.test");
+    expect(draft.title).toBe("Thread title");
+    expect(wrapper.get("[data-testid='thread-title']").element).toHaveProperty(
+      "value",
+      "Thread title",
+    );
+    expect(wrapper.find("[data-testid='article-title']").exists()).toBe(false);
+    expect(
+      wrapper.get("[data-testid='channel-picker']").attributes("disabled"),
+    ).toBeDefined();
+    expect(
+      wrapper
+        .get("[data-testid='channel-chip']")
+        .find("[aria-label='Remove channel']")
+        .exists(),
+    ).toBe(false);
+
+    await wrapper.get("[data-testid='thread-title']").setValue("Edited title");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const put = spy.mock.calls.find(
+      ([, i]) => (i as RequestInit | undefined)?.method === "PUT",
+    );
+    expect(put).toBeTruthy();
+    const body = JSON.parse((put![1] as RequestInit).body as string);
+    expect(body.post_type).toBe("note");
+    expect(body.title).toBe("Edited title");
+    expect(body.summary).toBeUndefined();
+    expect(body.cover_media_id).toBeUndefined();
+  });
+
   it("editing a non-direct event drops a stale invitee list", async () => {
     // Invitees are direct-only; a wider-visibility event can carry a
     // stale stored list (pre-guard data). The edit must send
@@ -691,6 +765,25 @@ describe("ComposeBox", () => {
     expect(wrapper.find(".compose__private").exists()).toBe(true);
   });
 
+  it("keeps a persisted channel target when stale reply context is stripped", async () => {
+    mockPost();
+    const compose = useComposeStore();
+    compose.openGroup({ id: "20", acct: "rust@x.test" });
+    compose.update({ text: "channel post" });
+    // A reload leaves contextIsLive false; the standalone composer strips
+    // inherited reply context but keeps the explicit channel audience.
+    compose.contextIsLive = false;
+    const { wrapper } = mountWith(ComposeBox, {
+      props: { standalone: true },
+    });
+    await flushPromises();
+    expect(compose.draft.groupId).toBe("20");
+    expect(compose.draft.groupAcct).toBe("rust@x.test");
+    expect(wrapper.get("[data-testid='channel-chip']").text()).toContain(
+      "!rust@x.test",
+    );
+  });
+
   it("options selects are captioned and their choices carry icons", async () => {
     const { wrapper } = mountWith(ComposeBox);
     await flushPromises();
@@ -995,5 +1088,39 @@ describe("ComposeBox", () => {
         .map((o) => o.attributes("value")),
     ).toEqual(["note", "article"]);
     expect(wrapper.find("[data-testid='event-toggle']").exists()).toBe(false);
+  });
+
+  it("adapts group drafts and submits the selected audience scope", async () => {
+    const spy = mockPost();
+    const compose = useComposeStore();
+    compose.openGroup({ id: "20", acct: "rust@x.test" });
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    const visValues = wrapper
+      .get("[data-testid='visibility']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(visValues).not.toContain("direct");
+    const typeValues = wrapper
+      .get("[data-testid='post-type']")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(typeValues).toEqual(["note"]);
+    expect(
+      wrapper.get("[data-testid='poll-toggle']").attributes("disabled"),
+    ).toBeDefined();
+
+    await wrapper.get("[data-testid='compose-text']").setValue("group post");
+    await wrapper.get("[data-testid='group-audience']").setValue("combined");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.group_id).toBe("20");
+    expect(body.visibility).toBe("private");
+    expect(body.group_audience).toBe("combined");
+    expect(body.post_type).toBe("note");
   });
 });

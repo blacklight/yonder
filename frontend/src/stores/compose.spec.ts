@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import { useComposeStore } from "./compose";
+import { useComposeStore, type DraftEntry } from "./compose";
 import { useAuthStore } from "./auth";
 import type { Status } from "@/api/entities";
 
@@ -310,6 +310,24 @@ describe("compose store", () => {
     expect(c.draft.text).toBe("");
   });
 
+  it("unstash normalizes a legacy direct draft carrying a channel", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    localStorage.setItem(
+      "yonder.compose.stashed",
+      JSON.stringify({
+        ...c.draft,
+        visibility: "direct",
+        groupId: "20",
+        groupAcct: "rust@x.test",
+      }),
+    );
+    c.unstash();
+    expect(c.draft.visibility).toBe("direct");
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
+  });
+
   it("restores a persisted draft on a fresh store", () => {
     const c = useComposeStore();
     c.update({ text: "kept", spoilerText: "cw", cwEnabled: true });
@@ -324,6 +342,25 @@ describe("compose store", () => {
     expect(JSON.parse(localStorage.getItem("yonder.compose.draft")!).text).toBe(
       "",
     );
+  });
+
+  it("normalizes a persisted direct draft carrying a channel on load", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    localStorage.setItem(
+      "yonder.compose.draft",
+      JSON.stringify({
+        ...c.draft,
+        visibility: "direct",
+        groupId: "20",
+        groupAcct: "rust@x.test",
+      }),
+    );
+    setActivePinia(createPinia());
+    const fresh = useComposeStore();
+    expect(fresh.draft.visibility).toBe("direct");
+    expect(fresh.draft.groupId).toBeNull();
+    expect(fresh.draft.groupAcct).toBeNull();
   });
 });
 
@@ -343,6 +380,34 @@ describe("context hygiene + drafts", () => {
     expect(c.draft.seededText).toBe("");
     expect(c.draft.text).toBe("@bob@x.test a real reply");
     expect(c.contextIsLive).toBe(false);
+  });
+
+  it("clearContext preserves a group channel target", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    expect(c.hasContext).toBe(true);
+    c.clearContext();
+    expect(c.draft.groupId).toBe("20");
+    expect(c.draft.groupAcct).toBe("rust@x.test");
+    expect(c.hasContext).toBe(true);
+    expect(c.contextIsLive).toBe(false);
+  });
+
+  it("switching the visibility to direct drops the channel target", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    expect(c.draft.groupId).toBe("20");
+    c.update({ visibility: "direct" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
+  });
+
+  it("a channel target cannot be set on a direct draft", () => {
+    const c = useComposeStore();
+    c.openDirect("bob@x.test");
+    c.update({ groupId: "20", groupAcct: "rust@x.test" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
   });
 
   it("clearContext collapses a seed-only shell entirely", () => {
@@ -427,6 +492,26 @@ describe("context hygiene + drafts", () => {
     expect(c.contextIsLive).toBe(true);
   });
 
+  it("loadDraftEntry normalizes a legacy direct draft carrying a channel", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "20", acct: "rust@x.test" });
+    const entry: DraftEntry = {
+      ...c.draft,
+      visibility: "direct",
+      groupId: "20",
+      groupAcct: "rust@x.test",
+      refId: "legacy",
+      id: "legacy",
+      updatedAt: new Date().toISOString(),
+    };
+    c.drafts.unshift(entry);
+    c.reset();
+    c.loadDraftEntry("legacy");
+    expect(c.draft.visibility).toBe("direct");
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAcct).toBeNull();
+  });
+
   it("saveAsDraft refuses an empty draft", () => {
     const c = useComposeStore();
     expect(c.saveAsDraft()).toBeNull();
@@ -494,5 +579,81 @@ describe("event drafts", () => {
     const raw = localStorage.getItem("yonder.compose.draft");
     expect(raw).toContain('"postType":"event"');
     expect(raw).toContain('"categories":["MUSIC"]');
+  });
+
+  it("openGroup defaults to community-followers-only note drafts", () => {
+    const c = useComposeStore();
+    c.openGroup({ id: "42", acct: "rust@example.test" });
+    expect(c.draft.groupId).toBe("42");
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("community");
+    expect(c.draft.postType).toBe("note");
+  });
+
+  it("openReply inherits a restricted group audience", () => {
+    const c = useComposeStore();
+    c.openReply({
+      id: "10",
+      account: { acct: "bob" },
+      visibility: "private",
+      yonder: {
+        group: {
+          id: "42",
+          acct: "rust@example.test",
+          audience_scope: "combined",
+        },
+      },
+    } as Status);
+    expect(c.draft.groupId).toBe("42");
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("combined");
+  });
+
+  it("restricted group replies keep the inherited audience immutable", () => {
+    const c = useComposeStore();
+    c.openReply({
+      id: "10",
+      account: { acct: "bob" },
+      visibility: "private",
+      yonder: {
+        group: {
+          id: "42",
+          acct: "rust@example.test",
+          audience_scope: "combined",
+        },
+      },
+    } as Status);
+    c.update({ visibility: "public", groupAudience: "author" });
+    expect(c.draft.visibility).toBe("private");
+    expect(c.draft.groupAudience).toBe("combined");
+  });
+
+  it("group drafts strip incompatible microblogging-only state", () => {
+    const c = useComposeStore();
+    c.reset();
+    c.update({
+      groupId: "42",
+      groupAcct: "rust",
+      postType: "event",
+      visibility: "private",
+      poll: {
+        options: ["a", "b"],
+        expiresIn: 3600,
+        multiple: false,
+        hideTotals: false,
+      },
+      event: null,
+    });
+    expect(c.draft.postType).toBe("note");
+    expect(c.draft.poll).toBeNull();
+    expect(c.draft.groupAudience).toBe("community");
+    c.update({ visibility: "public" });
+    expect(c.draft.groupAudience).toBeNull();
+    c.update({ visibility: "private", groupAudience: "combined" });
+    c.update({ visibility: "local" });
+    expect(c.draft.groupAudience).toBe("community");
+    c.update({ visibility: "direct" });
+    expect(c.draft.groupId).toBeNull();
+    expect(c.draft.groupAudience).toBeNull();
   });
 });

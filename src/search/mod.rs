@@ -15,6 +15,7 @@ pub mod hashtags;
 pub mod index;
 pub mod jobs;
 pub mod params;
+pub mod permalink;
 pub mod resolve;
 pub mod statuses;
 
@@ -96,6 +97,19 @@ pub async fn search(
     };
     let hide = crate::filters::apply::hide_clause(&rules);
     let index = state.search_index.clone();
+    // Community intent applies to every account-search shape, not only
+    // exact FQNs: composer autocomplete issues partial `!name` text
+    // queries, and those must rank/filter groups rather than people.
+    let effective_params;
+    let params = if params.q.trim_start().starts_with('!') && !params.groups_only {
+        effective_params = SearchParams {
+            groups_only: true,
+            ..params.clone()
+        };
+        &effective_params
+    } else {
+        params
+    };
     let kind = params::effective_kind(params, params::classify(&params.q));
     let prefix = params::is_prefix_mode(params, &kind);
     let can_resolve = caller.is_some()
@@ -114,14 +128,29 @@ pub async fn search(
     match &kind {
         QueryKind::Fqn { username, domain } => {
             if wants(SearchType::Accounts) {
+                // A `!`-prefixed community query restricts account
+                // results to Group actors on every path: community
+                // intent must never surface a same-named user, whether
+                // the actor is cached locally (the exact index match)
+                // or freshly resolved (where `resolve_group_actor_url`
+                // already fails closed on unmarked links). The effective
+                // `groups_only` parameter was applied above for both
+                // exact and partial queries.
                 out.account_ids = index
                     .search_accounts(&state.db, viewer, params, &kind)
                     .await?;
                 // Remote resolve only on a local miss — the cached row
                 // wins and no WebFinger is issued for known actors.
                 if out.account_ids.is_empty() && can_resolve && first_page {
-                    if let Some(id) = resolve::lookup_fqn(state, username, domain).await? {
-                        if accounts::visible(&state.db, viewer, id).await? {
+                    // A community-aware query (`!group@domain` or a
+                    // group-only search) prefers the Group link when
+                    // the remote acct serves both a user and a
+                    // community — the Lemmy collision shape.
+                    let prefer_group = params.groups_only || params.q.trim_start().starts_with('!');
+                    if let Some(id) =
+                        resolve::lookup_fqn(state, username, domain, prefer_group).await?
+                    {
+                        if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
                             out.account_ids.push(id);
                         }
                     }
@@ -138,7 +167,7 @@ pub async fn search(
             };
             match hit {
                 Some(ResolvedHit::Account(id)) if wants(SearchType::Accounts) => {
-                    if accounts::visible(&state.db, viewer, id).await? {
+                    if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
                         out.account_ids.push(id);
                     }
                 }

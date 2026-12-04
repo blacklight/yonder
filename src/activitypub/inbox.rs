@@ -130,7 +130,13 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
     // still performs. Runs on the blocking pool: key resolution may be
     // a network fetch. `expected_actor` mirrors pubby's own extraction
     // in `process` — a bare string or an embedded object's `id`.
-    let handler = state.ap.as_ref().expect("checked above").multi.instance.clone();
+    let handler = state
+        .ap
+        .as_ref()
+        .expect("checked above")
+        .multi
+        .instance
+        .clone();
     let expected_actor = activity
         .get("actor")
         .and_then(|v| {

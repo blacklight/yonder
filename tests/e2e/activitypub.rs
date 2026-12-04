@@ -1380,13 +1380,12 @@ async fn inbox_route_rejects_bad_signatures_at_receipt() {
     // No signature at all → 401, neither a dedupe row nor a job.
     let resp = post(&app, "/ap/inbox", body.clone()).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    let seen: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1)",
-    )
-    .bind("https://remote.example/activities/u1")
-    .fetch_one(&state.db)
-    .await
-    .unwrap();
+    let seen: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1)")
+            .bind("https://remote.example/activities/u1")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
     assert!(!seen);
     assert_eq!(stream_len(&state.redis, "federation").await, 0);
 
@@ -1443,7 +1442,10 @@ async fn inbox_route_rejects_bad_signatures_at_receipt() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let payloads = stream_payloads(&state.redis, "federation").await;
     assert_eq!(payloads.len(), 1);
-    assert_eq!(payloads[0].get("verified").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        payloads[0].get("verified").and_then(Value::as_bool),
+        Some(true)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

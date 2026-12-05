@@ -14,6 +14,8 @@ use crate::{Error, Result};
 
 use super::{actors::sync_call, ApContext};
 
+const ACTIVITYPUB_FETCH_ACCEPT: &str = "application/activity+json";
+
 /// WebFinger-resolve `@username@domain` to an actor URL. Blocking
 /// pubby call → `sync_call`; `None` when federation is unavailable
 /// or the lookup fails.
@@ -574,10 +576,7 @@ pub(crate) async fn fetch_remote_object_detailed_core(
     let url = url.to_string();
     Ok(sync_call(move || {
         let base_headers: HashMap<String, String> = [
-            (
-                "Accept".to_string(),
-                "application/activity+json, application/ld+json".to_string(),
-            ),
+            ("Accept".to_string(), ACTIVITYPUB_FETCH_ACCEPT.to_string()),
             ("User-Agent".to_string(), user_agent),
         ]
         .into_iter()

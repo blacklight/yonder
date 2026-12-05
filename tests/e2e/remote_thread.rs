@@ -173,6 +173,38 @@ async fn serve_docs(build: impl FnOnce(&str) -> Vec<(&'static str, Value)>) -> S
     base
 }
 
+async fn serve_docs_lemmy_negotiation(
+    build: impl FnOnce(&str) -> Vec<(&'static str, Value)>,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = Router::new();
+    for (path, doc) in build(&base) {
+        app = app.route(
+            path,
+            get(move |headers: HeaderMap| {
+                let doc = doc.clone();
+                async move {
+                    let accept = headers
+                        .get(axum::http::header::ACCEPT)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    if accept == "application/activity+json" {
+                        Json(doc).into_response()
+                    } else {
+                        Response::builder()
+                            .header("content-type", "text/html; charset=utf-8")
+                            .body(Body::from("<!doctype html><title>Lemmy</title>"))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+    }
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
 /// A raw-response route, rebuilt per request so closures can carry
 /// per-call state. Receives the request's raw query string.
 type RawRoute = Arc<dyn Fn(Option<String>) -> Response + Send + Sync>;
@@ -391,7 +423,7 @@ async fn fetch_remote_context_expands_thread() {
     let Some(env) = test_env().await else {
         return;
     };
-    let base = serve_docs(remote_docs).await;
+    let base = serve_docs_lemmy_negotiation(remote_docs).await;
     let leaf_id = seed_remote_leaf(&env.state.db, &base).await;
     let token = register(&env.app, "expander", "expander@example.com").await;
 

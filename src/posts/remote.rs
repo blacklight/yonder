@@ -1496,6 +1496,15 @@ async fn upsert(
         }
     }
     tx.commit().await?;
+    if group_hint.is_none() {
+        if let Some(group) = group_context.as_ref().filter(|group| !group.local) {
+            if let Err(e) =
+                crate::groups::announce::reconcile_stored_announces(core, &object_id, group).await
+            {
+                tracing::warn!(status_id, uri = %object_id, error = %e, "group announce reconciliation failed");
+            }
+        }
+    }
     crate::search::index::enqueue_index(&core.dispatcher, &core.config, "status", status_id).await;
 
     // Epic 20 — record remote `Emoji` tags post-commit, on the pool:

@@ -493,6 +493,120 @@ async fn fetch_remote_context_expands_thread() {
     assert!(body["complete"].as_bool().unwrap(), "{body}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetched_group_root_reconciles_stored_announce_and_admits_reply() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let group_actor = "https://lemmy.example/c/rust";
+    let group_followers = "https://lemmy.example/c/rust/followers";
+    let group_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type, actor_data)
+         VALUES ('lemmy.example','rust',$1,$1,'','Group',$2) RETURNING id"#,
+    )
+    .bind(group_actor)
+    .bind(json!({
+        "id": group_actor,
+        "type": "Group",
+        "preferredUsername": "rust",
+        "inbox": "https://lemmy.example/c/rust/inbox",
+        "followers": group_followers,
+    }))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    let base = serve_docs_lemmy_negotiation(|base| {
+        let mut docs = remote_docs(base);
+        for (path, doc) in &mut docs {
+            if *path == "/objects/root" {
+                doc["audience"] = json!(group_actor);
+            }
+        }
+        docs
+    })
+    .await;
+    let root_uri = format!("{base}/objects/root");
+    let author_actor = format!("{base}/actor");
+    let announce_id = "https://lemmy.example/activities/announce/create/fetched-root";
+    let announce = json!({
+        "id": announce_id,
+        "type": "Announce",
+        "actor": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [group_followers],
+        "object": {
+            "id": format!("{base}/activities/create/root"),
+            "type": "Create",
+            "actor": author_actor,
+            "object": {
+                "id": root_uri,
+                "type": "Note",
+                "attributedTo": author_actor,
+                "audience": group_actor,
+            },
+        },
+    });
+    sqlx::query(
+        r#"INSERT INTO activities (activity_id, type, actor_id, object, local, processed_at)
+         VALUES ($1,'Announce',$2,$3,false,now())"#,
+    )
+    .bind(announce_id)
+    .bind(group_actor)
+    .bind(&announce)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let leaf_id = seed_remote_leaf(&env.state.db, &base).await;
+    let token = register(&env.app, "groupfetcher", "groupfetcher@example.com").await;
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{leaf_id}/fetch_remote_context"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let root_id = status_id_by_uri(&env.state.db, &root_uri)
+        .await
+        .expect("root materialized");
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(root_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(source, "announce");
+    let boosted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE uri=$1 AND reblog_of_id=$2)",
+    )
+    .bind(announce_id)
+    .bind(root_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boosted, "reconciliation must restore the group boost");
+
+    let (status, _, reply) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&token),
+        Some(json!({
+            "status": "reply into the fetched community thread",
+            "in_reply_to_id": leaf_id,
+            "group_id": group_id,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
 /// Akkoma/Pleroma shape: `replies` is a bare collection ref — an
 /// `{id, type, totalItems}` object with no `first` and no inline
 /// items (and a stale `totalItems: 0` to boot, matching the real

@@ -237,7 +237,7 @@ async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Opti
     if !complete_head {
         return Ok(None);
     }
-    let row = sqlx::query(
+    let mut row = sqlx::query(
         "SELECT sg.group_id, s.visibility, sg.audience_scope \
          FROM status_groups sg JOIN statuses s ON s.id = sg.status_id \
          WHERE sg.status_id=$1 AND sg.source IN ('local','announce')",
@@ -245,6 +245,41 @@ async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Opti
     .bind(root)
     .fetch_optional(&ctx.db)
     .await?;
+    if row.is_none() {
+        let evidence: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT s.uri, sg.group_id FROM statuses s \
+             JOIN status_groups sg ON sg.status_id=s.id \
+             WHERE s.id=$1 AND sg.source='audience'",
+        )
+        .bind(root)
+        .fetch_optional(&ctx.db)
+        .await?;
+        if let (Some(ap), Some((Some(uri), group_id))) = (&ctx.ap, evidence) {
+            let mut conn = ctx.db.acquire().await?;
+            let group = crate::groups::context::group_context_for_id(&mut conn, group_id).await?;
+            drop(conn);
+            if let Some(group) = group {
+                match crate::groups::announce::reconcile_stored_announces(&ap.core, &uri, &group)
+                    .await
+                {
+                    Ok(reconciled) if reconciled > 0 => {
+                        row = sqlx::query(
+                            "SELECT sg.group_id, s.visibility, sg.audience_scope \
+                             FROM status_groups sg JOIN statuses s ON s.id = sg.status_id \
+                             WHERE sg.status_id=$1 AND sg.source IN ('local','announce')",
+                        )
+                        .bind(root)
+                        .fetch_optional(&ctx.db)
+                        .await?;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(status_id = root, uri = %uri, error = %e, "group announce reconciliation failed");
+                    }
+                }
+            }
+        }
+    }
     Ok(row.map(|row| ThreadGroup {
         id: row.get("group_id"),
         visibility: row.get("visibility"),

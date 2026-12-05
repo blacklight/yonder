@@ -7793,6 +7793,138 @@ async fn reply_to_another_groups_thread_is_rejected() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_group_announce_verifies_materialized_audience_root_for_replies() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "reconcileowner").await;
+
+    let author_actor = "https://scribe.example/u/author";
+    let author_id = insert_remote_actor(
+        &env.state.db,
+        "scribe.example",
+        "author",
+        author_actor,
+        "Person",
+        None,
+    )
+    .await;
+    let group_actor = "https://lemmy.example/c/selfhosted";
+    let group_followers = "https://lemmy.example/c/selfhosted/followers";
+    let group_id = insert_remote_actor(
+        &env.state.db,
+        "lemmy.example",
+        "selfhosted",
+        group_actor,
+        "Group",
+        Some(group_followers),
+    )
+    .await;
+
+    let root_uri = "https://scribe.example/post/12833582";
+    let root_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO statuses
+         (account_id, uri, url, content, content_html, visibility, language, object_type)
+         VALUES ($1,$2,$2,'root','<p>root</p>','public','en','Page') RETURNING id"#,
+    )
+    .bind(author_id)
+    .bind(root_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO status_groups (status_id, group_id, source) VALUES ($1,$2,'audience')",
+    )
+    .bind(root_id)
+    .bind(group_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let announce_id = "https://lemmy.example/activities/announce/create/reconcile-root";
+    let announce = json!({
+        "id": announce_id,
+        "type": "Announce",
+        "actor": group_actor,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [group_followers],
+        "object": {
+            "id": "https://scribe.example/activities/create/root",
+            "type": "Create",
+            "actor": author_actor,
+            "object": {
+                "id": root_uri,
+                "type": "Page",
+                "attributedTo": author_actor,
+                "audience": group_actor,
+                "content": "<p>root</p>",
+                "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            },
+        },
+    });
+    let (status, err) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "reply without verified community evidence",
+            "in_reply_to_id": root_id,
+            "group_id": group_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not belong"),
+        "{err}"
+    );
+
+    sqlx::query(
+        r#"INSERT INTO activities (activity_id, type, actor_id, object, local, processed_at)
+         VALUES ($1,'Announce',$2,$3,false,now())"#,
+    )
+    .bind(announce_id)
+    .bind(group_actor)
+    .bind(&announce)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (status, reply) = post_status(
+        &env.app,
+        &owner,
+        json!({
+            "status": "reply into the reconciled thread",
+            "in_reply_to_id": root_id,
+            "group_id": group_id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+
+    let source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(root_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(source, "announce");
+    let boosted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM statuses WHERE uri=$1 AND reblog_of_id=$2)",
+    )
+    .bind(announce_id)
+    .bind(root_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(boosted, "reconciliation must restore the group boost");
+}
+
 /// Section 17 (plan §5.4.5): a bare Group mention on a reply never
 /// derives a group target — not into another community's thread, and
 /// not into a non-group thread. The mention itself is unaffected.

@@ -172,6 +172,101 @@ async fn fetch_content_object(core: &ApCore, uri: &str) -> Result<Option<Value>>
     }
 }
 
+pub(crate) async fn reconcile_stored_announces(
+    core: &ApCore,
+    object_uri: &str,
+    group: &GroupContext,
+) -> Result<usize> {
+    let raws: Vec<Value> = sqlx::query_scalar(
+        "SELECT object FROM activities \
+         WHERE type='Announce' AND actor_id=$1 AND NOT local AND processed_at IS NOT NULL \
+           AND (object->>'object'=$2 \
+                OR object->'object'->>'id'=$2 \
+                OR object->'object'->'object'->>'id'=$2) \
+         ORDER BY id ASC LIMIT 32",
+    )
+    .bind(&group.group_actor_id)
+    .bind(object_uri)
+    .fetch_all(&core.db)
+    .await?;
+
+    let mut reconciled = 0;
+    for raw in raws {
+        let activity = pubby_sdk::Activity::from_json(&raw);
+        if activity.actor != group.group_actor_id {
+            continue;
+        }
+        let (target_uri, embedded_author) = match classify(&activity) {
+            Announced::Uri(uri) => (uri, None),
+            Announced::Content { object, .. } => {
+                let author = crate::search::resolve::attributed_to(&object);
+                match object_id(&object) {
+                    Some(uri) => (uri, author),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if target_uri != object_uri {
+            continue;
+        }
+        let Some(target) = posts::load_by_uri(&core.db, object_uri).await? else {
+            continue;
+        };
+        if target.tombstone {
+            continue;
+        }
+        let associated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM status_groups WHERE status_id=$1 AND group_id=$2)",
+        )
+        .bind(target.id)
+        .bind(group.group_account_id)
+        .fetch_one(&core.db)
+        .await?;
+        if !associated {
+            continue;
+        }
+        if let Some(embedded_author) = embedded_author {
+            if owner_of(core, &target).await?.as_deref() != Some(embedded_author.as_str()) {
+                continue;
+            }
+        }
+
+        let mut tx = core.db.begin().await?;
+        let written = if target.local {
+            context::upgrade_status_group(&mut tx, target.id, group, "announce", false, None, true)
+                .await?
+        } else {
+            context::write_status_group(&mut tx, target.id, group, "announce", false, None, true)
+                .await?
+        };
+        tx.commit().await?;
+        if !target.local && written == 0 {
+            continue;
+        }
+        let followers_addressed: bool = sqlx::query_scalar(
+            "SELECT followers_addressed FROM status_groups WHERE status_id=$1 AND group_id=$2",
+        )
+        .bind(target.id)
+        .bind(group.group_account_id)
+        .fetch_one(&core.db)
+        .await?;
+        let boost_visibility = infer_announce_visibility(&activity, group, &target.visibility);
+        insert_boost(
+            core,
+            group,
+            &target,
+            &activity.id,
+            followers_addressed,
+            &boost_visibility,
+            activity.published,
+        )
+        .await?;
+        reconciled += 1;
+    }
+    Ok(reconciled)
+}
+
 /// Visibility of the group's boost row from the Announce addressing,
 /// narrowed by the target's own visibility. `direct` is the narrowest
 /// result; a public wrapper can never widen a followers-only object.

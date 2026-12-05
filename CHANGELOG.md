@@ -75,6 +75,11 @@
   `Accept: application/activity+json` and require pubby-sdk 0.7.1. Lemmy
   does not reliably negotiate multi-type Accept headers and can return its
   HTML frontend instead of the requested object.
+- `groups`: Reconcile stored, verified group Announces when an
+  announced object materializes late. The reconciliation upgrades the
+  author-audience association to `announce`, restores the missing group
+  boost, and is also attempted lazily during community reply validation,
+  repairing threads whose root fetch initially failed.
 - `groups`: Accept Mastodon's de facto Group distribution addressing —
   the group actor plus its followers collection in `cc` — as a top-level
   community submission, while still treating a `cc` reference to the

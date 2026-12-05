@@ -15,10 +15,11 @@ use crate::{activitypub::ApCore, posts, Result};
 use super::{announce, context, federation};
 
 /// The local group a remote Create names, plus whether the group was
-/// *authoritatively* addressed: in `audience`, or in `to` (the
-/// Lemmy/Friendica submission form). Mastodon-family clients put
-/// mentioned actors in `cc`, so a `cc`-only reference is a passing
-/// mention — it may still locate the group for reply-thread admission,
+/// *authoritatively* addressed: in `audience`, in `to` (the
+/// Lemmy/Friendica submission form), or through the Mastodon Group
+/// distribution shape — the group actor and its followers collection
+/// together in `cc`. A `cc` reference to the actor alone is a passing
+/// mention: it may still locate the group for reply-thread admission,
 /// but it never makes a top-level post a submission.
 async fn local_group_for(
     core: &ApCore,
@@ -29,10 +30,12 @@ async fn local_group_for(
     let mut authoritative = candidates.clone();
     candidates.extend(context::ref_urls(object.get("to")));
     authoritative.extend(context::ref_urls(object.get("to")));
-    candidates.extend(context::ref_urls(object.get("cc")));
+    let object_cc_refs = context::ref_urls(object.get("cc"));
+    let mut cc_refs = object_cc_refs.clone();
+    cc_refs.extend(activity.cc.iter().cloned());
+    candidates.extend(cc_refs.iter().cloned());
     candidates.extend(activity.to.iter().cloned());
     authoritative.extend(activity.to.iter().cloned());
-    candidates.extend(activity.cc.iter().cloned());
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|candidate| !candidate.is_empty() && seen.insert(candidate.clone()));
     let row = sqlx::query(
@@ -53,11 +56,19 @@ async fn local_group_for(
     Ok(row.map(|row| {
         use sqlx::Row;
         let actor_id: String = row.get("actor_id");
-        let addressed = authoritative.iter().any(|u| u == &actor_id);
+        let followers_url = context::local_group_followers_url(&actor_id);
+        // Mastodon has no Threadiverse `audience` or group-targeting UI,
+        // but its basic Group support copies both the mentioned Group
+        // actor and that actor's followers collection into `cc`. That
+        // pair is the de facto group-distribution shape; the actor alone
+        // remains only a mention.
+        let mastodon_distribution = object_cc_refs.iter().any(|u| u == &actor_id)
+            && object_cc_refs.iter().any(|u| u == &followers_url);
+        let addressed = authoritative.iter().any(|u| u == &actor_id) || mastodon_distribution;
         (
             context::GroupContext {
                 group_account_id: row.get("id"),
-                followers_url: Some(context::local_group_followers_url(&actor_id)),
+                followers_url: Some(followers_url),
                 group_actor_id: actor_id,
                 via_announce: false,
                 local: true,
@@ -220,10 +231,9 @@ pub async fn on_create(core: &ApCore, activity: &pubby_sdk::Activity, raw: &Valu
     let mut submission = reply_refs.is_empty();
     if submission && !addressed {
         // A top-level post must address the group authoritatively —
-        // `audience`, or the Lemmy/Friendica `to` form. A `cc`-only
-        // reference is a Mastodon-style mention of the group actor, not
-        // a submission; admitting it would let any remote account push
-        // public posts into an open community.
+        // `audience`, the Lemmy/Friendica `to` form, or Mastodon's
+        // group-and-followers `cc` distribution shape. A `cc` reference
+        // to the group actor alone is only a mention, not a submission.
         return Ok(true);
     }
     if !submission {

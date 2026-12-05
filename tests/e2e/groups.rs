@@ -5069,10 +5069,10 @@ async fn remote_create_into_local_group_is_policy_checked_announced_or_rejected(
 }
 
 /// Review-03 W-11: a top-level post that only mentions a local group in
-/// `cc` (where Mastodon-family clients put mentioned actors) is a
-/// passing mention, not a submission — no association, no boost, no
-/// Reject, even under an open posting policy. The same object addressed
-/// through `to` (the Lemmy/Friendica form) is still admitted.
+/// `cc` is a passing mention, not a submission — no association, no
+/// boost, no Reject, even under an open posting policy. Mastodon's
+/// Group distribution shape (the actor plus its followers collection in
+/// `cc`) and the Lemmy/Friendica `to` form are both admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mention_only_top_level_post_is_not_a_group_submission() {
     let _permit = harness::acquire().await;
@@ -5160,6 +5160,71 @@ async fn mention_only_top_level_post_is_not_a_group_submission() {
             .await
             .unwrap();
     assert_eq!(rejects, 0, "a passing mention must not draw a Reject");
+
+    // Mastodon cannot target a group through `to` or `audience` for a
+    // public post. Its Group-actor support instead copies both the
+    // group and the group's followers collection into `cc`; that pair
+    // is the de facto distribution form and must be admitted.
+    let group_followers = format!("{}/followers", group_actor.trim_end_matches('/'));
+    let distribution_uri = "https://remote.example/objects/mastodon-distribution";
+    let distribution_object = json!({
+        "id": distribution_uri,
+        "type": "Note",
+        "content": "<p>Mastodon group submission</p>",
+        "attributedTo": author,
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+        "cc": [
+            format!("{author}/followers"),
+            group_actor,
+            group_followers
+        ]
+    });
+    let (distribution_create, distribution_raw) = activity_with_addressing(
+        "Create",
+        author,
+        distribution_object.clone(),
+        vec!["https://www.w3.org/ns/activitystreams#Public".to_string()],
+        distribution_object
+            .get("cc")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    );
+    assert!(yonder::posts::remote::handle(&core, &distribution_create, &distribution_raw).await);
+    assert!(
+        yonder::groups::inbound::on_create(&core, &distribution_create, &distribution_raw)
+            .await
+            .unwrap()
+    );
+    let distribution_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri=$1")
+        .bind(distribution_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let distribution_source: String =
+        sqlx::query_scalar("SELECT source FROM status_groups WHERE status_id=$1 AND group_id=$2")
+            .bind(distribution_id)
+            .bind(group_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        distribution_source, "local",
+        "Mastodon group distribution was not admitted"
+    );
+    let distribution_boosts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statuses WHERE account_id=$1 AND reblog_of_id=$2")
+            .bind(group_id)
+            .bind(distribution_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        distribution_boosts, 1,
+        "Mastodon group distribution was not amplified"
+    );
 
     // Control: the Lemmy/Friendica `to` form is authoritative addressing
     // and still admits the post under the same open policy.

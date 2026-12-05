@@ -1,22 +1,168 @@
 # CHANGELOG
 
-## 1.0.10
+## Unreleased
 
 ### Added
 
 - `events`: FEP-8a8e event support — events as first-class statuses
-  (`statuses.object_type = 'Event'`) with structured side tables,
-  lenient inbound parsing (Mobilizon, Gancio, WordPress Event Bridge,
-  Nicolex shapes), local authoring/editing from the composer and the
-  Nicolex-compatible `/api/v1/pleroma/events` adapter, a yonder-native
-  RSVP API sharing the §7.1 state machine with inbound
-  `Join`/`Leave`/`Accept`/`Reject`/`TentativeAccept`/`Invite`
-  activities, `pleroma:*` event notifications with a reminder sweep
-  and stale-remote refresh jobs, ICS export (per-event, anonymous
-  profile feed, token-gated personalized subscription), and discovery
-  (`/api/v1/yonder/events` with category/hashtag/online/near-me
-  filters, the `/events` and `/events/discover` pages, the profile
-  Events tab, and the actor `upcomingEvents` collection).
+  (`statuses.object_type = 'Event'`) with structured side tables, lenient
+  inbound parsing (Mobilizon, Gancio, WordPress Event Bridge, Nicolex
+  shapes), local authoring/editing from the composer and the
+  Nicolex-compatible `/api/v1/pleroma/events` adapter, a yonder-native RSVP
+  API sharing the §7.1 state machine with inbound
+  `Join`/`Leave`/`Accept`/`Reject`/`TentativeAccept`/`Invite` activities,
+  `pleroma:*` event notifications with a reminder sweep and stale-remote
+  refresh jobs, ICS export (per-event, anonymous profile feed, token-gated
+  personalized subscription), and discovery (`/api/v1/yonder/events` with
+  category/hashtag/online/near-me filters, the `/events` and
+  `/events/discover` pages, the profile Events tab, and the actor
+  `upcomingEvents` collection).
+  ([`5ca6b36`](https://git.platypush.tech/blacklight/yonder/commit/5ca6b36ad9f6f499444120a221cab5a9c570c7af),
+  [`278b972`](https://git.platypush.tech/blacklight/yonder/commit/278b972da80c4cc178c6cc2dcad41a3b6ca1ca51),
+  [`1200a2f`](https://git.platypush.tech/blacklight/yonder/commit/1200a2f9d677faca87bdcc2d424fc143b000f7a4),
+  [`95da0f6`](https://git.platypush.tech/blacklight/yonder/commit/95da0f68898d2b00457e485976c8c44145636b10))
+- `events`: Support remote invitees end to end — remote accounts can be
+  invited and answer invitations, large snowflake ids are preserved as
+  strings, and invite pickers resolve handles and render account chips.
+  ([`33bfda1`](https://git.platypush.tech/blacklight/yonder/commit/33bfda16a34a6e605e20c13ff78a362a847666f1))
+- `events`: Add Catodon-style direct-message invitations for events of any
+  visibility, inbound DM invite tracking, and Font Awesome icons for event
+  categories.
+  ([`5ef5fc5`](https://git.platypush.tech/blacklight/yonder/commit/5ef5fc52484766da13f9f313dc496a03a703e5f1))
+- `embeds`: Render event metadata in embedded statuses and hide interactive
+  RSVP, map, and organizer controls in embed contexts.
+  ([`8562b60`](https://git.platypush.tech/blacklight/yonder/commit/8562b60fd31bcef88600e1e057e78d30052d8d42))
+- `search`: Add an optional Elasticsearch/OpenSearch backend with
+  synchronization jobs, bulk backfill, reconciliation scheduling, and
+  automatic Postgres fallback that preserves visibility and discoverability
+  rules.
+  ([`1bad7a3`](https://git.platypush.tech/blacklight/yonder/commit/1bad7a32afcfba9cc6ca45aa47dfc4ea9fe8077b))
+- `search`: Add shared autocomplete suggestions with keyboard navigation in
+  the layout and search page.
+  ([`2eb49a4`](https://git.platypush.tech/blacklight/yonder/commit/2eb49a4a4ff10eda6ebaa2c50779087339a3192d))
+- `moderation`: Add Mastodon-compatible domain-block import/export through
+  the admin API, UI, and CLI, including remote-instance discovery, severity
+  overrides, additive merging, and opt-in overwrite
+  ([#10](https://git.platypush.tech/blacklight/yonder/issues/10)).
+  ([`a3e0b90`](https://git.platypush.tech/blacklight/yonder/commit/a3e0b90922457bc37b2d669ddb2afb1c28cb5132))
+- `groups`: Add local and federated communities with group actor documents,
+  posting and announce federation, moderation and ownership transfer, a
+  communities directory, and composer/channel UI.
+  ([`e8ba4c4`](https://git.platypush.tech/blacklight/yonder/commit/e8ba4c40d874a0cc1a12b1dd0a57af9d114a3f5b),
+  [`3ac8f19`](https://git.platypush.tech/blacklight/yonder/commit/3ac8f193ed147f8ae4770179868134e33eba74e7),
+  [`3226c39`](https://git.platypush.tech/blacklight/yonder/commit/3226c3948b6d6d408397fda73316aaab958b3089),
+  [`f5623e0`](https://git.platypush.tech/blacklight/yonder/commit/f5623e0f90b6e6315055041c009d616c3f1d158a),
+  [`d4c45d4`](https://git.platypush.tech/blacklight/yonder/commit/d4c45d4e687dc1d0262aa75ad8059866f54a84a3))
+- `groups`: Add Threadiverse semantics — restricted post audiences,
+  Lemmy/PieFed thread hydration, downvotes and vote switching, batched
+  group/thread status entities, and Mastodon-family account-model
+  interoperability.
+  ([`391b538`](https://git.platypush.tech/blacklight/yonder/commit/391b5380f517f120cc4ebdf73920731331917fae),
+  [`eb043de`](https://git.platypush.tech/blacklight/yonder/commit/eb043de38baccceab09c1c3966cf73b1818c4283),
+  [`0a069f8`](https://git.platypush.tech/blacklight/yonder/commit/0a069f860b683389529ccd5fef64ee64d4348372),
+  [`39ba4a6`](https://git.platypush.tech/blacklight/yonder/commit/39ba4a63e436249f01274788814875a09b9d4355),
+  [`a702307`](https://git.platypush.tech/blacklight/yonder/commit/a70230775cb9aebdaad1c5839b2b010fdd8ea827))
+- `threads`: Add thread subscriptions with subscriber timelines and
+  notifications, backlog cursors, orphan rekeying, and stale-thread refresh.
+  ([`3683ef8`](https://git.platypush.tech/blacklight/yonder/commit/3683ef8195a72b65051ff6ccadcc59d45ef60195))
+- `search`: Add a groups-only filter, `!group@domain` tokens, and
+  Lemmy/PieFed permalink resolution for Threadiverse objects.
+  ([`1fdd36b`](https://git.platypush.tech/blacklight/yonder/commit/1fdd36bbaee854db09abad9aa5679daad4f604ba))
+
+### Fixed
+
+- `groups`: Accept Mastodon's de facto Group distribution addressing —
+  the group actor plus its followers collection in `cc` — as a top-level
+  community submission, while still treating a `cc` reference to the
+  group actor alone as a non-amplifying mention. This lets stock Mastodon
+  posts mentioning a Yonder community be admitted and announced instead
+  of silently remaining ordinary mentions.
+- `groups`: Notify community owners and moderators with group-targeted
+  `group_follow`/`group_follow_request` notification types instead of
+  person-centric follow notices. The notification entity's `target` names the
+  community, follow-request actions use the group moderation endpoints, and
+  notification dedupe distinguishes multiple communities managed by the same
+  moderator.
+  ([`4513609`](https://git.platypush.tech/blacklight/yonder/commit/4513609fdb1700f745e89a104ea2334a6c880fc1))
+- `federation`: Retransmit unanswered outbound remote `Follow` activities
+  every two minutes, up to five total wire sends, and recover still-pending
+  rows at worker startup. This repairs first-contact federation loss (notably
+  Lemmy initializing a newly discovered instance's queue cursor after already
+  queued `Accept{Follow}` activities) without retrying manual-approval
+  servers indefinitely. Withdrawing a pending remote follow also cancels
+  still-queued `Follow` deliveries before publishing `Undo{Follow}`.
+  ([`3683631`](https://git.platypush.tech/blacklight/yonder/commit/3683631934b05fe8de4d12741b569193ca003b68))
+- `events`: Fix event location handling end to end — the composer hydrates
+  the §9.2 nested `address` object on edit (the flat fields never matched, so
+  saves could wipe locations), the status card renders place addresses, links
+  them to OpenStreetMap or Google Maps (`[events] map_provider`), offers an
+  embedded OSM preview, and shows Copy link / Download calendar actions for
+  clients without event support. Event `Link` attachments now carry the
+  permalink and ICS feed; calendar links never promote to virtual locations
+  on ingest. Composer place locations get address autocomplete via
+  `[events.geocoding]` (Nominatim or Google with `google_api_key`)
+  at `GET /api/v1/yonder/geocoding/search`.
+  ([`ec4fbe5`](https://git.platypush.tech/blacklight/yonder/commit/ec4fbe577ad019d204bc85389881a5bcbd85d2a3))
+- `events`: Repair event discovery near-me queries and anonymous discovery
+  access, calendar-feed ambiguity, partial-edit timezone/duration handling,
+  and visibility inheritance on edits.
+  ([`e9136eb`](https://git.platypush.tech/blacklight/yonder/commit/e9136eba6f37ab8d268c5bfbabf8fc8a9482ea2d))
+- `events`: Keep remote event summaries out of content warnings so
+  Yonder-to-Yonder and Gancio events no longer render collapsed behind
+  generated logistics text.
+  ([`b1b2576`](https://git.platypush.tech/blacklight/yonder/commit/b1b2576536751984d0e5e4ffa89dd3a2e81ee37e))
+- `events`: Fix RSVP and organizer decisions on remote events by resolving
+  remote organizers correctly and federating accept/reject decisions only
+  when the local event author can sign them.
+  ([`9189600`](https://git.platypush.tech/blacklight/yonder/commit/9189600892d8da6b37e008ef94d12951e497bc2d))
+- `events`: Render sanitized HTML excerpts and configured map links in
+  ActivityPub event summaries instead of raw Markdown.
+  ([`cadcbef`](https://git.platypush.tech/blacklight/yonder/commit/cadcbefb9fe5dd39fe4524e7fe588ed9aecb5869))
+- `jobs`: Allow state-derived incoming and outgoing webmention jobs to bypass
+  remote-job dedupe so deliveries and retractions are not dropped.
+  ([`ef23a81`](https://git.platypush.tech/blacklight/yonder/commit/ef23a81151530eaa4abe4912b4358748a51b7964))
+- `jobs`: Bind reminder-sweep and transfer-cleanup interval parameters
+  correctly so reminder and stuck-transfer maintenance jobs run reliably.
+  ([`ce5d987`](https://git.platypush.tech/blacklight/yonder/commit/ce5d98755baccf1c31bf8f62fadf81f78c0665d3))
+- `groups`: Preserve the original community audience when author-deleted
+  statuses federate, so remote communities receive lifecycle deletes.
+  ([`a629a0a`](https://git.platypush.tech/blacklight/yonder/commit/a629a0a236266c2a70e73e9668fd6a7ee2defdce))
+- `compose`: Preserve group thread type, title, and channel state when
+  editing an existing post.
+  ([`1590ab1`](https://git.platypush.tech/blacklight/yonder/commit/1590ab1a9751bc303c1181057853c6843ac823e3))
+- `groups`: Tombstone group-owned boosts whose targets were author-deleted
+  and clean their links, notifications, and fan-out.
+  ([`2eafb42`](https://git.platypush.tech/blacklight/yonder/commit/2eafb42c8ffefd26491aeee019c399c4a5751ed3))
+- `groups`: Serialize vote audiences as strings, restoring upvote/downvote
+  federation with Lemmy groups.
+  ([`63ac3de`](https://git.platypush.tech/blacklight/yonder/commit/63ac3debf224891a3f3b94f1ce1cec86bd096291))
+- `groups`: Accept trusted group-announced votes on local statuses while
+  falling back to stale remote counters outside the trust gate.
+  ([`eeb99ce`](https://git.platypush.tech/blacklight/yonder/commit/eeb99ce1c3a29b5dd299f76cd65699a20b7f03c7))
+- `auth`: Add the password-reset page to the single-page application.
+  ([`b6d7e77`](https://git.platypush.tech/blacklight/yonder/commit/b6d7e77896030802e12ed038efd2026c6041165f))
+
+### Changed
+
+- `instance`: Precompute instance statistics in a configurable background job
+  and avoid JSON inbox scans when filtering established remote accounts.
+  ([`64bc991`](https://git.platypush.tech/blacklight/yonder/commit/64bc991d5512fd1afbd1adf68aa63b2b92507e60))
+
+### Security
+
+- Sanitize remote-controlled ActivityPub URLs before rendering or opening
+  them, and keep phantom remote domains out of instance statistics, peers,
+  and account search.
+  ([`9f169fe`](https://git.platypush.tech/blacklight/yonder/commit/9f169fe8475aa2c44d72a511c5cf4d85126d041a))
+- `activitypub`: Verify inbox HTTP signatures at receipt, rejecting permanent
+  signature failures immediately while deferring only transient key-fetch
+  errors.
+  ([`5ee94ac`](https://git.platypush.tech/blacklight/yonder/commit/5ee94acc040f0eb02abfda8dd3d2df788b179266))
+
+## 1.0.10
+
+### Added
+
 - `jobs`: Split remote-fetch work off `default` into dedicated
   `remote_status` (quote/pin/media refresh fetches), `remote`
   (actor/network/media/Webmention fetches) and `remote_bulk` (large
@@ -43,19 +189,6 @@
 
 ### Fixed
 
-- `groups`: Notify community owners and moderators with group-targeted
-  `group_follow`/`group_follow_request` notification types instead of
-  person-centric follow notices. The notification entity's `target` names
-  the community, follow-request actions use the group moderation endpoints,
-  and notification dedupe distinguishes multiple communities managed by the
-  same moderator.
-- `federation`: Retransmit unanswered outbound remote `Follow` activities
-  every two minutes, up to five total wire sends, and recover still-pending
-  rows at worker startup. This repairs first-contact federation loss (notably
-  Lemmy initializing a newly discovered instance's queue cursor after already
-  queued `Accept{Follow}` activities) without retrying manual-approval
-  servers indefinitely. Withdrawing a pending remote follow also cancels
-  still-queued `Follow` deliveries before publishing `Undo{Follow}`.
 - `federation`: Give user-visible status fetches their own remote-gate
   budget and circuit, and negative-cache failed signature actor
   lookups — bulk remote churn no longer starves quote/pin resolution,
@@ -68,17 +201,6 @@
   the background via a new `remote_actor_resolve` job, and give the
   in-process worker its own database pool
   ([`a9f6893`](https://git.platypush.tech/blacklight/yonder/commit/a9f6893fb8155db6157b225f2c9ea9e6ce11a1a4)).
-- `events`: Fix event location handling end to end — the composer
-  hydrates the §9.2 nested `address` object on edit (the flat fields
-  never matched, so saves could wipe locations), the status card
-  renders place addresses, links them to OpenStreetMap or Google Maps
-  (`[events] map_provider`), offers an embedded OSM preview, and
-  shows Copy link / Download calendar actions for clients without
-  event support. Event `Link` attachments now carry the permalink
-  and ICS feed; calendar links never promote to virtual locations on
-  ingest. Composer place locations get address autocomplete via
-  `[events.geocoding]` (Nominatim or Google with `google_api_key`)
-  at `GET /api/v1/yonder/geocoding/search`.
 
 ### Changed
 

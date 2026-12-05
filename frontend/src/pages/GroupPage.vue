@@ -693,6 +693,11 @@ onMounted(async () => {
   border-radius: var(--radius-md);
   overflow: hidden;
 }
+@media (max-width: 767px) {
+  .group-forum__list {
+    margin: 0 calc(-1 * var(--space-4));
+  }
+}
 .group-settings,
 .group-settings__field {
   display: flex;

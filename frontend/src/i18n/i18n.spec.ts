@@ -22,10 +22,10 @@ function keys(obj: Record<string, unknown>, prefix = ""): string[] {
 
 describe("locale completeness", () => {
   const locales = { es, it: it_, de, ar } as const;
+  const englishKeys = keys(en as Record<string, unknown>);
   it.each(Object.keys(locales))("locale %s has every en.json key", (code) => {
-    const missing = keys(en as Record<string, unknown>).filter(
-      (k) => !(k in flatten(locales[code as keyof typeof locales])),
-    );
+    const localeKeys = flatten(locales[code as keyof typeof locales]);
+    const missing = englishKeys.filter((k) => !(k in localeKeys));
     expect(missing).toEqual([]);
   });
 });

@@ -632,6 +632,12 @@ pub struct FederationConfig {
     /// never arrived. Unset/`""` disables the sweep; profile reads
     /// still self-refresh stale actors.
     pub remote_actor_refresh_schedule: Option<String>,
+    /// NodeInfo `software.name` values whose servers render `Note`
+    /// bodies but discard `Page`/`Article`/`Event` content (Mastodon
+    /// and its forks). Deliveries to inboxes on those hosts carry a
+    /// `Note` variant with the title folded into the body; every other
+    /// host receives the canonical document. Case-insensitive.
+    pub mastodon_note_software: Vec<String>,
 }
 
 impl Default for FederationConfig {
@@ -658,6 +664,16 @@ impl Default for FederationConfig {
             delivery_sweep_schedule: Some("*/15 * * * *".to_string()),
             profile_link_verification_schedule: Some("0 4 * * *".to_string()),
             remote_actor_refresh_schedule: None,
+            mastodon_note_software: [
+                "mastodon",
+                "fedibird",
+                "hometown",
+                "catodon",
+                "ecko",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
         }
     }
 }

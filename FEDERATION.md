@@ -46,6 +46,19 @@ under `/c/{name}`.
   Author `Update`/`Delete` activities
   are re-announced by the local group, and the group's local boost row
   is tombstoned on deletes.
+- Deliveries to hosts whose NodeInfo `software.name` is Mastodon-family
+  (`federation.mastodon_note_software`: `mastodon`, `fedibird`,
+  `hometown`, `catodon`, `ecko`) carry a delivery-time `Note` variant of
+  eligible objects (`Page`/`Article`/`Event` with a non-empty body),
+  because Mastodon discards the body of converted types and renders only
+  title plus link. The variant rewrites the type and folds the title
+  into the content; `name` is kept, `contentMap` dropped, everything
+  else verbatim. The canonical document is unchanged: the object URL
+  keeps serving `Page`/`Article`/`Event`, and Lemmy/PieFed/Mbin/
+  Friendica/unknown hosts receive it as-is. Known limitation: a Mastodon
+  server that learns about the object by URI (a third-party boost or a
+  URI lookup) fetches the canonical document and still renders
+  title+link.
 - Remote authors posting directly to a local group are admitted only
   when the group is unlocked or they are approved followers, and when
   its posting policy allows them. Policy failures are answered with

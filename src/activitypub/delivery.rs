@@ -239,6 +239,27 @@ pub async fn publish_actor_update(ctx: &ApContext, username: &str) -> Result<Val
         .map_err(crate::Error::Federation)
 }
 
+/// The document POSTed to `inbox_url`: the canonical stored activity,
+/// or its `Note` variant when the inbox host advertises a
+/// Mastodon-family NodeInfo software and the object is eligible
+/// (features/mastodon-note-variants). Lookup failures and unknown
+/// software fall back to the canonical document.
+async fn document_for_inbox(ctx: &ApContext, inbox_url: &str, activity: Value) -> Value {
+    let Some(domain) = super::moderation::actor_domain(inbox_url) else {
+        return activity;
+    };
+    let software = super::nodeinfo::software_of(&ctx.core, &domain).await;
+    if super::variants::is_mastodon_like_software(
+        software.as_deref(),
+        &ctx.core.config.federation,
+    ) {
+        if let Some(variant) = super::variants::note_variant(&activity) {
+            return variant;
+        }
+    }
+    activity
+}
+
 /// The `FederationDelivery` job handler: one signed POST per
 /// (activity, inbox) pair, no pubby-level retries — the job backoff
 /// owns retries and the ledger records the outcome.
@@ -288,7 +309,6 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         let attempts: i32 = row.get("attempts");
         let activity: Value = row.get("object");
         let actor_id: String = row.get("actor_id");
-
         // Delivery-time moderation check: a domain suspended after the
         // ledger row landed must not receive traffic. `failed`, not
         // retried — a suspension lifted later only affects new rows.
@@ -302,6 +322,14 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
                 return Ok(());
             }
         }
+
+        // Mastodon-family hosts discard the body of `Page`/`Article`/
+        // `Event` objects — deliveries to them carry the `Note` variant
+        // with the title folded into the content. The canonical
+        // document is unchanged everywhere else, including the object
+        // GET (features/mastodon-note-variants). The lookup is cached
+        // in Redis, so retries don't refetch.
+        let activity = document_for_inbox(&self.ctx, &inbox_url, activity).await;
 
         // The instance actor's activity.actor is its canonical handler
         // URI (`{base}/ap/actor`), which matches no `accounts.actor_id` —

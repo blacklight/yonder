@@ -197,6 +197,11 @@ max_collection_objects = 50
 remote_activity_retention_days = 30
 # Optional 5-field cron expression scheduling remote-activity pruning.
 # remote_activity_prune_schedule = "0 4 * * *"
+# NodeInfo software names that receive a delivery-time `Note` variant of
+# Page/Article/Event objects (the title is folded into the body): those
+# servers render converted types as title+link without the body. Every
+# other host receives the canonical document. Case-insensitive.
+# mastodon_note_software = ["mastodon", "fedibird", "hometown", "catodon", "ecko"]
 # 5-field cron for the delivery-ledger reconciler — re-enqueues
 # `deliveries` rows still pending past next_attempt_at (lost queue
 # jobs). Set to "" to disable.

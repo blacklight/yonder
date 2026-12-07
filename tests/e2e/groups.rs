@@ -19,7 +19,7 @@ use yonder::{
     activitypub,
     config::{Config, GroupCreationPolicy, RateLimit},
     http::{build_router, AppState},
-    jobs::{queue, JobContext, JobKind},
+    jobs::{queue, JobContext, JobHandler, JobKind},
 };
 
 use crate::harness;
@@ -8868,4 +8868,189 @@ async fn group_audience_scopes_select_author_community_or_combined_followers() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery-time Note variants (features/mastodon-note-variants)
+// ---------------------------------------------------------------------------
+
+/// A loopback inbox that captures every POSTed activity document.
+/// `bind` should use distinct loopback IPs (`127.0.0.1`, `127.0.0.2`,
+/// …) when several mocks run in one test — the NodeInfo cache keys on
+/// the host without the port, so same-IP mocks would collide.
+async fn serve_inbox_capture(bind: &str) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    let app = Router::new().route(
+        "/inbox",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let sink = sink.clone();
+            async move {
+                if let Ok(doc) = serde_json::from_slice::<Value>(&body) {
+                    sink.lock().unwrap().push(doc);
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, captured)
+}
+
+/// Drain the `federation` queue and run every `FederationDelivery` job
+/// inline — the worker isn't started in tests.
+async fn run_pending_deliveries(env: &Env) {
+    let key = env.state.redis.key("queue:federation");
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let reply: redis::streams::StreamRangeReply = conn.xrange(&key, "-", "+").await.unwrap();
+    for entry in reply.ids {
+        if let Some(v) = entry.map.get("job") {
+            let body: String = redis::from_redis_value(v).unwrap();
+            let envelope = queue::decode(&body).unwrap();
+            if envelope.kind == JobKind::FederationDelivery {
+                yonder::activitypub::delivery::FederationDeliveryJob::new(
+                    env.state.ap.clone().unwrap(),
+                )
+                .run(&job_ctx(&env.state), &envelope.payload)
+                .await
+                .unwrap();
+            }
+        }
+        let _: i64 = conn.xdel(&key, &[entry.id]).await.unwrap();
+    }
+}
+
+/// Seed a remote `Person` following `group_id`, with every inbox
+/// pointer aimed at the mock server under `base`.
+async fn insert_mock_group_follower(db: &PgPool, group_id: i64, base: &str, acct: &str) -> i64 {
+    let actor_id = format!("{base}/users/{acct}");
+    let inbox_url = format!("{base}/inbox");
+    let account_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox, actor_type, actor_data) \
+         VALUES ($1,$2,$3,$3,$4,'Person',$5) RETURNING id",
+    )
+    .bind(base.trim_start_matches("http://"))
+    .bind(acct)
+    .bind(&actor_id)
+    .bind(&inbox_url)
+    .bind(json!({
+        "id": actor_id,
+        "type": "Person",
+        "preferredUsername": acct,
+        "inbox": inbox_url,
+        "endpoints": {"sharedInbox": inbox_url},
+    }))
+    .fetch_one(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO follows (account_id, target_account_id, inbox, shared_inbox) \
+         VALUES ($1,$2,$3,$3)",
+    )
+    .bind(account_id)
+    .bind(group_id)
+    .bind(&inbox_url)
+    .execute(db)
+    .await
+    .unwrap();
+    account_id
+}
+
+/// `features/mastodon-note-variants` §6: the same group post reaches a
+/// Mastodon-family inbox as `Announce{Create{Note}}` and a bare
+/// `Announce{Note}` with the title folded into the content, while a
+/// Lemmy inbox receives the canonical `Page` forms. The object URL
+/// keeps serving `Page`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mastodon_inboxes_receive_note_variant_of_group_posts() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let group = create_group(&env.app, &owner, "rust", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+
+    let (mastodon_base, mastodon_inbox) = serve_inbox_capture("127.0.0.1:0").await;
+    let (lemmy_base, lemmy_inbox) = serve_inbox_capture("127.0.0.2:0").await;
+    insert_mock_group_follower(&env.state.db, group_id, &mastodon_base, "mwatcher").await;
+    insert_mock_group_follower(&env.state.db, group_id, &lemmy_base, "lwatcher").await;
+    for (base, software) in [(&mastodon_base, "mastodon"), (&lemmy_base, "lemmy")] {
+        let host = base
+            .trim_start_matches("http://")
+            .split(':')
+            .next()
+            .unwrap();
+        yonder::cache::RedisCache::new(env.state.redis.clone())
+            .set(
+                &format!("nodeinfo:software:{host}"),
+                &json!({"s": software}),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": "First line\n\nBody of the post", "group_id": group_id, "language": "en"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_id = body["id"].as_str().unwrap().to_string();
+
+    run_pending_deliveries(&env).await;
+
+    let mastodon_docs: Vec<Value> = mastodon_inbox.lock().unwrap().clone();
+    assert_eq!(
+        mastodon_docs.len(),
+        2,
+        "the Mastodon inbox should receive both Announce forms: {mastodon_docs:?}"
+    );
+    for doc in &mastodon_docs {
+        assert_eq!(doc["type"], "Announce");
+        let object = if doc["object"]["type"] == "Create" {
+            &doc["object"]["object"]
+        } else {
+            &doc["object"]
+        };
+        assert_eq!(object["type"], "Note", "variant object: {doc}");
+        let content = object["content"].as_str().unwrap();
+        assert!(
+            content.starts_with("<p><strong>First line</strong></p>\n"),
+            "the title fold leads the body: {content}"
+        );
+        assert!(content.contains("Body of the post"), "body intact: {content}");
+        assert!(object.get("contentMap").is_none(), "contentMap dropped");
+        assert_eq!(object["name"], "First line", "name kept verbatim");
+    }
+
+    let lemmy_docs: Vec<Value> = lemmy_inbox.lock().unwrap().clone();
+    assert_eq!(
+        lemmy_docs.len(),
+        2,
+        "the Lemmy inbox should receive both Announce forms: {lemmy_docs:?}"
+    );
+    for doc in &lemmy_docs {
+        assert_eq!(doc["type"], "Announce");
+        let object = if doc["object"]["type"] == "Create" {
+            &doc["object"]["object"]
+        } else {
+            &doc["object"]
+        };
+        assert_eq!(object["type"], "Page", "canonical object: {doc}");
+    }
+
+    // The object URL keeps serving the canonical document.
+    let (status, object) = raw_get(
+        &env.app,
+        &format!("/ap/users/owner/statuses/{status_id}"),
+        "application/activity+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["type"], "Page");
 }

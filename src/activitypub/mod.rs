@@ -34,6 +34,7 @@ pub(crate) mod remote_lists;
 pub mod storage;
 pub mod thread;
 pub mod upcoming;
+pub(crate) mod variants;
 
 use std::sync::Arc;
 

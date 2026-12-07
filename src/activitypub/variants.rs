@@ -72,9 +72,11 @@ pub(crate) fn note_variant(activity: &Value) -> Option<Value> {
 /// The `Note` rewrite of one content object, or `None` when the object
 /// is ineligible. `contentMap` is dropped (the fold is
 /// language-neutral); `name`/`nameMap` are kept — harmless for
-/// Mastodon, useful for any titled-Note consumer; every other field
-/// (`summary`, `attachment`, `tag`, `source`, event extras, `preview`)
-/// passes through verbatim.
+/// Mastodon, useful for any titled-Note consumer. `summary` is dropped:
+/// on a `Note` Mastodon turns it into the content warning, which would
+/// hide the body behind the converted-type teaser. Every other field
+/// (`attachment`, `tag`, `source`, event extras, `preview`) passes
+/// through verbatim.
 fn note_object(object: &Value) -> Option<Value> {
     let kind = object.get("type").and_then(Value::as_str)?;
     if !matches!(kind, "Page" | "Article" | "Event") {
@@ -87,6 +89,7 @@ fn note_object(object: &Value) -> Option<Value> {
     let mut out = object.clone();
     out["type"] = json!("Note");
     out.as_object_mut()?.remove("contentMap");
+    out.as_object_mut()?.remove("summary");
     if let Some(name) = object
         .get("name")
         .and_then(Value::as_str)
@@ -163,7 +166,10 @@ mod tests {
         );
         assert!(object.get("contentMap").is_none(), "contentMap dropped");
         assert_eq!(object["name"], "Thread title", "name kept");
-        assert_eq!(object["summary"], "the cw", "summary kept");
+        assert!(
+            object.get("summary").is_none(),
+            "summary dropped: it would become a CW"
+        );
         assert_eq!(object["audience"], page_object()["audience"]);
     }
 

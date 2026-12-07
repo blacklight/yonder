@@ -255,6 +255,36 @@ fn article_summary_html(status: &StatusRow) -> Option<String> {
     (!paragraphs.is_empty()).then(|| paragraphs.join(""))
 }
 
+/// Visible body excerpt carried by a group `Page`. Mastodon renders a
+/// converted `Page` as title + `summary` + link and drops `content`, and
+/// it re-fetches boosted objects by URI, so the excerpt has to live on
+/// the canonical document. Lemmy's `Page` has no `summary` field, so it
+/// ignores this.
+const GROUP_PAGE_EXCERPT_CHARS: usize = 300;
+
+/// The `summary` of a group `Page`: the content warning as a paragraph
+/// (kept from the previous shape) followed by the rendered body excerpt.
+fn group_page_summary(status: &StatusRow) -> Option<String> {
+    let mut summary = status
+        .spoiler_text
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|cw| format!("<p>{}</p>", pubby_sdk::content::html_escape(cw)))
+        .unwrap_or_default();
+    if let Some(body) = status
+        .content_html
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        summary.push_str(&crate::events::summary::truncate_html_excerpt(
+            body,
+            GROUP_PAGE_EXCERPT_CHARS,
+        ));
+    }
+    (!summary.is_empty()).then_some(summary)
+}
+
 /// The group actor associated with a status, with the stored followers
 /// collection URL needed for private-community addressing.
 struct ObjectGroup {
@@ -393,6 +423,8 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
     // below); notes keep the plain-text content warning.
     object.summary = if article {
         None
+    } else if object.object_type == "Page" && group_post {
+        group_page_summary(status)
     } else {
         status.spoiler_text.clone()
     };

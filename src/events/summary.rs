@@ -382,7 +382,7 @@ const VOID_ELEMENTS: &[&str] = &[
 /// their caption text stays), and when the text overruns the output
 /// ends with an ellipsis plus every still-open tag closed. Returns
 /// the fragment unchanged when it fits.
-fn truncate_html_excerpt(html: &str, max: usize) -> String {
+pub(crate) fn truncate_html_excerpt(html: &str, max: usize) -> String {
     // First pass: count text characters (entities as one) — no
     // truncation needed when the fragment already fits.
     let mut total = 0usize;

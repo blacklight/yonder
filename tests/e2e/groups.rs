@@ -9023,8 +9023,15 @@ async fn mastodon_inboxes_receive_note_variant_of_group_posts() {
             content.starts_with("<p><strong>First line</strong></p>\n"),
             "the title fold leads the body: {content}"
         );
-        assert!(content.contains("Body of the post"), "body intact: {content}");
+        assert!(
+            content.contains("Body of the post"),
+            "body intact: {content}"
+        );
         assert!(object.get("contentMap").is_none(), "contentMap dropped");
+        assert!(
+            object.get("summary").is_none(),
+            "no summary on a Note: {object}"
+        );
         assert_eq!(object["name"], "First line", "name kept verbatim");
     }
 
@@ -9053,4 +9060,54 @@ async fn mastodon_inboxes_receive_note_variant_of_group_posts() {
     .await;
     assert_eq!(status, StatusCode::OK, "{object}");
     assert_eq!(object["type"], "Page");
+}
+
+/// Mastodon re-fetches a boosted object by URI and renders a converted
+/// `Page` as `<h2>name</h2>` + `summary` + link, dropping `content`. The
+/// canonical document therefore carries the body excerpt in `summary`,
+/// so a URI fetch (what Mastodon does for every group `Announce`) shows
+/// the post text, not just the title. The delivery-time Note variant
+/// has no `summary`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_page_summary_carries_body_excerpt_for_mastodon() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let owner = register(&env.app, "owner").await;
+    let group = create_group(&env.app, &owner, "rust", false).await;
+    let group_id: i64 = group["id"].as_str().unwrap().parse().unwrap();
+
+    let body = format!("First line\n\n{}", "Body of the post. ".repeat(40));
+    let (status, created) = post_status(
+        &env.app,
+        &owner,
+        json!({"status": body, "group_id": group_id, "language": "en"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let status_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, object) = raw_get(
+        &env.app,
+        &format!("/ap/users/owner/statuses/{status_id}"),
+        "application/activity+json",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{object}");
+    assert_eq!(object["type"], "Page");
+    assert_eq!(object["name"], "First line");
+    let summary = object["summary"].as_str().expect("group Page summary");
+    assert!(
+        summary.contains("Body of the post"),
+        "body excerpt: {summary}"
+    );
+    assert!(
+        summary.ends_with('…') || summary.ends_with("</p>"),
+        "{summary}"
+    );
+    assert!(
+        summary.chars().count() < object["content"].as_str().unwrap().chars().count(),
+        "the excerpt is truncated, not a copy of the body"
+    );
 }

@@ -19,7 +19,6 @@ default_duration_minutes = 180     # inferred endTime for open-ended events
 max_locations = 5
 max_categories = 3
 allow_custom_categories = false    # authoring restricted to the FEP category list
-summary_excerpt_chars = 300        # generated AP summary excerpt
 reminder_lead_minutes = 60         # pleroma:event_reminder lead time
 remote_refresh_after_minutes = 360 # staleness before a participant view re-fetches a remote event
 reminder_sweep_schedule = "*/5 * * * *"  # empty disables reminders
@@ -227,10 +226,9 @@ content prefix and the ActivityPub `summary` for non-event-aware
 consumers) follows the same map-link rule: a place with coordinates
 or an address is an `<a>` to the configured provider, so Mastodon
 readers can open the location in one click. The `summary` description
-excerpt is the status's rendered, sanitized HTML — never the raw
+is the status's rendered, sanitized HTML — never the raw
 markdown source — because Mastodon renders the summary in place of
-the content for non-`Note` types; images are dropped from the excerpt
-and truncation closes any open tags cleanly.
+the content for non-`Note` types; images are dropped from the description.
 
 ## Federation
 

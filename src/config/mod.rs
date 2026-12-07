@@ -1214,9 +1214,6 @@ pub struct EventsConfig {
     pub max_categories: u32,
     /// Accept category tokens outside the FEP list.
     pub allow_custom_categories: bool,
-    /// Description excerpt length in the generated AP `summary`;
-    /// 0 = preamble only.
-    pub summary_excerpt_chars: u32,
     /// Minutes before start that `pleroma:event_reminder` fires.
     pub reminder_lead_minutes: u32,
     /// Minutes before a remote event is considered stale and
@@ -1239,7 +1236,6 @@ impl Default for EventsConfig {
             max_locations: 5,
             max_categories: 3,
             allow_custom_categories: false,
-            summary_excerpt_chars: 300,
             reminder_lead_minutes: 60,
             remote_refresh_after_minutes: 360,
             reminder_sweep_schedule: Some("*/5 * * * *".to_string()),

@@ -369,132 +369,6 @@ pub fn rfc3339_in_zone(row: &EventRow, dt: DateTime<Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// Void/standalone elements that never need a closing tag when an
-/// HTML excerpt is truncated.
-const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
-];
-
-/// Truncate a sanitized HTML fragment to at most `max` text
-/// characters, preserving markup: tags pass through, `&entities;`
-/// count as one character, `<img>` tags are dropped (preview noise —
-/// their caption text stays), and when the text overruns the output
-/// ends with an ellipsis plus every still-open tag closed. Returns
-/// the fragment unchanged when it fits.
-pub(crate) fn truncate_html_excerpt(html: &str, max: usize) -> String {
-    // First pass: count text characters (entities as one) — no
-    // truncation needed when the fragment already fits.
-    let mut total = 0usize;
-    let mut rest = html;
-    while let Some(pos) = rest.find(['<', '&']) {
-        total += rest[..pos].chars().count();
-        rest = &rest[pos..];
-        if rest.starts_with('<') {
-            match rest.find('>') {
-                Some(end) => rest = &rest[end + 1..],
-                None => {
-                    total += rest.chars().count();
-                    rest = "";
-                }
-            }
-        } else {
-            // `&entity;` — one visible character when terminated,
-            // literal text otherwise.
-            match rest.find(';') {
-                Some(end) if end <= 12 && !rest[1..end].contains(|c: char| c.is_whitespace()) => {
-                    total += 1;
-                    rest = &rest[end + 1..];
-                }
-                _ => {
-                    total += 1;
-                    rest = &rest[1..];
-                }
-            }
-        }
-    }
-    total += rest.chars().count();
-    if total <= max {
-        return drop_imgs(html);
-    }
-
-    // Second pass: copy through, stopping mid-text at the budget.
-    let mut out = String::with_capacity(html.len());
-    let mut open: Vec<String> = Vec::new();
-    let mut count = 0usize;
-    let mut rest = html;
-    let mut done = false;
-    while !rest.is_empty() && !done {
-        if let Some(stripped) = rest.strip_prefix('<') {
-            let end = match stripped.find('>') {
-                Some(end) => end,
-                None => break, // unterminated trailing `<` — drop it
-            };
-            let tag_src = &stripped[..end];
-            let closing = tag_src.starts_with('/');
-            let name: String = tag_src
-                .trim_start_matches('/')
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            let self_closing = tag_src.ends_with('/') || VOID_ELEMENTS.contains(&name.as_str());
-            if name != "img" {
-                out.push('<');
-                out.push_str(tag_src);
-                out.push('>');
-            }
-            if closing {
-                if let Some(pos) = open.iter().rposition(|n| *n == name) {
-                    open.remove(pos);
-                }
-            } else if !self_closing && !name.is_empty() {
-                open.push(name);
-            }
-            rest = &stripped[end + 1..];
-        } else {
-            // Text run up to the next tag; entities count as one char.
-            let run_end = rest.find('<').unwrap_or(rest.len());
-            let mut chars = rest[..run_end].chars().peekable();
-            while let Some(c) = chars.next() {
-                if count >= max {
-                    done = true;
-                    break;
-                }
-                if c == '&' {
-                    // Copy a terminated entity verbatim as one char.
-                    let mut entity = String::from('&');
-                    let mut terminated = false;
-                    while let Some(&next) = chars.peek() {
-                        if next == ';' || next.is_whitespace() || next == '&' || entity.len() > 11 {
-                            terminated = next == ';';
-                            if terminated {
-                                entity.push(';');
-                                chars.next();
-                            }
-                            break;
-                        }
-                        entity.push(next);
-                        chars.next();
-                    }
-                    let _ = terminated;
-                    out.push_str(&entity);
-                } else {
-                    out.push(c);
-                }
-                count += 1;
-            }
-            rest = &rest[run_end..];
-        }
-    }
-    out.push('…');
-    while let Some(name) = open.pop() {
-        out.push_str(&format!("</{name}>"));
-    }
-    out
-}
-
 /// Drop `<img …>` tags from a fragment — they are preview noise in a
 /// generated summary (the caption text the renderer emits after them
 /// is unaffected).
@@ -514,32 +388,30 @@ fn drop_imgs(html: &str) -> String {
 }
 
 /// The ActivityPub `summary` form (plan.md §5.2): the preamble lines
-/// plus a description excerpt capped at `excerpt_chars` visible
-/// characters (`0` = preamble only). The excerpt is the status's
+/// plus the full description. The description is the status's
 /// already-rendered, already-sanitized `content_html` — never raw
 /// markdown, so links and emphasis survive into Mastodon-style
-/// clients that render the summary in place of the content — with
-/// images dropped and the tail closed cleanly when truncated.
+/// clients that render the summary in place of the content. Images
+/// are dropped: they are already delivered as attachments.
 pub fn ap_summary_html(
     row: &EventRow,
     locations: &[EventLocationRow],
     language: Option<&str>,
     description_html: Option<&str>,
-    excerpt_chars: u32,
     map_provider: crate::config::EventMapProvider,
 ) -> String {
     let mut html = preamble_html(row, locations, language, map_provider);
-    if excerpt_chars > 0 {
-        if let Some(desc) = description_html.map(str::trim).filter(|t| !t.is_empty()) {
-            let excerpt = truncate_html_excerpt(desc, excerpt_chars as usize);
-            if html.is_empty() {
-                html = excerpt;
-            } else {
-                html.push_str(&excerpt);
-            }
-        }
+    if let Some(desc) = description_html.map(str::trim).filter(|t| !t.is_empty()) {
+        html.push_str(&summary_body_html(desc));
     }
     html
+}
+
+/// The rendered body as it appears in an AP `summary` (a Mastodon
+/// converted type shows it in place of `content`): sanitized HTML with
+/// the `<img>` tags removed.
+pub(crate) fn summary_body_html(html: &str) -> String {
+    drop_imgs(html.trim())
 }
 
 /// `end` rendered in the event zone: `HH:MM` when it falls on the
@@ -709,14 +581,7 @@ mod tests {
     #[test]
     fn summary_excerpt_keeps_rendered_links() {
         let desc = "<p>Compliant with <a href=\"https://example.org/fep\" rel=\"nofollow noopener\">FEP-8a8e</a></p>\n";
-        let html = ap_summary_html(
-            &row(),
-            &[],
-            Some("en"),
-            Some(desc),
-            300,
-            EventMapProvider::Osm,
-        );
+        let html = ap_summary_html(&row(), &[], Some("en"), Some(desc), EventMapProvider::Osm);
         assert!(
             html.contains(
                 "<a href=\"https://example.org/fep\" rel=\"nofollow noopener\">FEP-8a8e</a>"
@@ -727,37 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn summary_excerpt_truncates_cleanly() {
-        let desc = "<p>alpha beta gamma delta <strong>epsilon zeta</strong> eta theta</p>";
-        // 30 visible chars: the cut lands inside `<strong>` (7 chars
-        // into "epsilon zeta"), so both tags must close after the
-        // ellipsis — no dangling markup.
-        let html = ap_summary_html(
-            &row(),
-            &[],
-            Some("en"),
-            Some(desc),
-            30,
-            EventMapProvider::Osm,
-        );
-        assert!(
-            html.contains("<p>alpha beta gamma delta <strong>epsilon…</strong></p>"),
-            "{html}"
-        );
-        assert!(!html.contains("theta"), "{html}");
+    fn summary_carries_the_full_description() {
+        let body = "word ".repeat(200);
+        let desc = format!("<p>{body}</p>");
+        let html = ap_summary_html(&row(), &[], Some("en"), Some(&desc), EventMapProvider::Osm);
+        assert!(html.ends_with("</p>"), "{html}");
+        assert!(html.contains(body.trim_end()), "full body kept: {html}");
     }
 
     #[test]
     fn summary_excerpt_drops_images() {
         let desc = "<p>look <img src=\"https://x/p.png\" alt=\"pic\"> caption here</p>";
-        let html = ap_summary_html(
-            &row(),
-            &[],
-            Some("en"),
-            Some(desc),
-            300,
-            EventMapProvider::Osm,
-        );
+        let html = ap_summary_html(&row(), &[], Some("en"), Some(desc), EventMapProvider::Osm);
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("caption here"), "{html}");
     }

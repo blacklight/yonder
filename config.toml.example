@@ -390,8 +390,6 @@ max_categories = 3
 # Inbound parser keeps unknown category tokens (plan.md §6); this
 # flag gates custom categories in local authoring (later section).
 allow_custom_categories = false
-# Summary excerpt length for the generated AP summary.
-summary_excerpt_chars = 300
 reminder_lead_minutes = 60
 remote_refresh_after_minutes = 360
 # Cron for the event_reminder_sweep job (every 5 min); empty disables.

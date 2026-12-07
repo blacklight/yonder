@@ -9064,12 +9064,11 @@ async fn mastodon_inboxes_receive_note_variant_of_group_posts() {
 
 /// Mastodon re-fetches a boosted object by URI and renders a converted
 /// `Page` as `<h2>name</h2>` + `summary` + link, dropping `content`. The
-/// canonical document therefore carries the body excerpt in `summary`,
-/// so a URI fetch (what Mastodon does for every group `Announce`) shows
-/// the post text, not just the title. The delivery-time Note variant
-/// has no `summary`.
+/// canonical document therefore carries the full body in `summary`, so
+/// a URI fetch (what Mastodon does for every group `Announce`) shows the
+/// whole post. The delivery-time Note variant has no `summary`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_page_summary_carries_body_excerpt_for_mastodon() {
+async fn group_page_summary_carries_full_body_for_mastodon() {
     let _permit = harness::acquire().await;
     let Some(env) = test_env(Config::default()).await else {
         return;
@@ -9082,7 +9081,7 @@ async fn group_page_summary_carries_body_excerpt_for_mastodon() {
     let (status, created) = post_status(
         &env.app,
         &owner,
-        json!({"status": body, "group_id": group_id, "language": "en"}),
+        json!({"status": body.clone(), "group_id": group_id, "language": "en"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -9098,16 +9097,9 @@ async fn group_page_summary_carries_body_excerpt_for_mastodon() {
     assert_eq!(object["type"], "Page");
     assert_eq!(object["name"], "First line");
     let summary = object["summary"].as_str().expect("group Page summary");
-    assert!(
-        summary.contains("Body of the post"),
-        "body excerpt: {summary}"
-    );
-    assert!(
-        summary.ends_with('…') || summary.ends_with("</p>"),
-        "{summary}"
-    );
-    assert!(
-        summary.chars().count() < object["content"].as_str().unwrap().chars().count(),
-        "the excerpt is truncated, not a copy of the body"
+    assert_eq!(
+        summary.matches("Body of the post.").count(),
+        40,
+        "every sentence of the body is in the summary: {summary}"
     );
 }

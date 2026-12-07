@@ -255,34 +255,26 @@ fn article_summary_html(status: &StatusRow) -> Option<String> {
     (!paragraphs.is_empty()).then(|| paragraphs.join(""))
 }
 
-/// Visible body excerpt carried by a group `Page`. Mastodon renders a
-/// converted `Page` as title + `summary` + link and drops `content`, and
-/// it re-fetches boosted objects by URI, so the excerpt has to live on
-/// the canonical document. Lemmy's `Page` has no `summary` field, so it
-/// ignores this.
-const GROUP_PAGE_EXCERPT_CHARS: usize = 300;
+/// The `summary` of a long-form object that Mastodon renders in place of
+/// `content` (a converted type): the leading paragraphs (content warning,
+/// article lede) followed by the full rendered body. Mastodon re-fetches
+/// boosted objects by URI, so the body has to live on the canonical
+/// document. Lemmy's `Page` has no `summary` field and ignores it.
+fn body_summary(status: &StatusRow, head: Option<String>) -> Option<String> {
+    let mut summary = head.unwrap_or_default();
+    if let Some(html) = status.content_html.as_deref() {
+        summary.push_str(&crate::events::summary::summary_body_html(html));
+    }
+    (!summary.is_empty()).then_some(summary)
+}
 
-/// The `summary` of a group `Page`: the content warning as a paragraph
-/// (kept from the previous shape) followed by the rendered body excerpt.
-fn group_page_summary(status: &StatusRow) -> Option<String> {
-    let mut summary = status
+/// The content warning as a leading paragraph, the group `Page` head.
+fn cw_paragraph(status: &StatusRow) -> Option<String> {
+    status
         .spoiler_text
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|cw| format!("<p>{}</p>", pubby_sdk::content::html_escape(cw)))
-        .unwrap_or_default();
-    if let Some(body) = status
-        .content_html
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-    {
-        summary.push_str(&crate::events::summary::truncate_html_excerpt(
-            body,
-            GROUP_PAGE_EXCERPT_CHARS,
-        ));
-    }
-    (!summary.is_empty()).then_some(summary)
 }
 
 /// The group actor associated with a status, with the stored followers
@@ -424,7 +416,7 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
     object.summary = if article {
         None
     } else if object.object_type == "Page" && group_post {
-        group_page_summary(status)
+        body_summary(status, cw_paragraph(status))
     } else {
         status.spoiler_text.clone()
     };
@@ -528,7 +520,7 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
                 doc["nameMap"] = json!({ lang: title });
             }
         }
-        if let Some(summary_html) = article_summary_html(status) {
+        if let Some(summary_html) = body_summary(status, article_summary_html(status)) {
             doc["summary"] = json!(summary_html);
             if let Some(lang) = status.language.as_deref() {
                 doc["summaryMap"] = json!({ lang: summary_html });
@@ -828,7 +820,6 @@ fn event_fields(
         &bundle.locations,
         status.language.as_deref(),
         Some(description_html),
-        ctx.config.events.summary_excerpt_chars,
         ctx.config.events.map_provider,
     );
     if !summary.is_empty() {

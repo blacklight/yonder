@@ -49,9 +49,11 @@ under `/c/{name}`.
 - Mastodon renders a converted `Page` as its title, its `summary` and a
   link, and drops `content`. Mastodon also re-fetches a boosted object by
   URI rather than trusting the embedded copy in an `Announce`, so the
-  canonical group `Page` carries a body excerpt in `summary`: the content
-  warning as a paragraph, then the rendered body truncated to 300 visible
-  characters. Lemmy's `Page` has no `summary` field and ignores it.
+  canonical group `Page` carries the full rendered body in `summary`,
+  after the content warning as a paragraph. Articles do the same, after
+  their content warning and lede, and events carry the full description
+  in their generated `summary`. Lemmy's `Page` has no `summary` field and
+  ignores it.
 - Deliveries to hosts whose NodeInfo `software.name` is Mastodon-family
   (`federation.mastodon_note_software`: `mastodon`, `fedibird`,
   `hometown`, `catodon`, `ecko`) carry a delivery-time `Note` variant of
@@ -60,7 +62,7 @@ under `/c/{name}`.
   Mastodon treats a `Note`'s summary as a content warning. Mastodon fetches
   the object of an `Announce` by URI unless it already has the status, so
   the variant only changes what Mastodon renders for direct `Create`
-  deliveries; boosts render the canonical teaser. The object URL keeps
+  deliveries; boosts render the canonical full body. The object URL keeps
   serving the canonical document, and Lemmy/PieFed/Mbin/Friendica/unknown
   hosts receive it as-is.
 - Remote authors posting directly to a local group are admitted only
@@ -238,10 +240,9 @@ content itself — with two consequences worth knowing:
 ### Outbound
 
 - Events are `Event` objects: `name`, generated `summary` (preamble +
-  excerpt — the rendered, sanitized `content_html`, never raw
+  full description — the rendered, sanitized `content_html`, never raw
   markdown, because Mastodon-style clients render the summary in
-  place of the content for non-Note types; images are dropped and
-  truncation closes tags cleanly), `startTime`/`endTime` in the event's IANA `timezone`,
+  place of the content for non-Note types; images are dropped), `startTime`/`endTime` in the event's IANA `timezone`,
   `displayEndTime`, `eventStatus` + iCal `status` companions,
   `previousStartTime` on reschedules, `location` (array of `Place` /
   `VirtualLocation` with `sc:address` parts), `isOnline`, `category`

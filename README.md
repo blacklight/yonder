@@ -54,9 +54,13 @@ not an afterthought.
 
 ### 📣 Posting & timelines
 
-- 📝 **Rich posts** — plain text or Markdown, content warnings, polls,
-  media attachments with editable alt text, scheduled posts, post editing
-  and saved drafts
+- 📝 **Rich posts** — plain text or Markdown, content warnings, polls
+  with federated votes, media attachments with editable alt text,
+  scheduled posts, post editing and saved drafts
+- 📰 **Articles** — FEP-b2b8 long-form article posts with title, summary
+  and cover image
+- 🤫 **Local-only posts** — a visibility level that never leaves the
+  instance
 - 💬 **Quotes & reactions** — quote posts with author authorization and
   custom emoji reactions, on top of the usual replies, boosts and likes
 - 🏠 **Every timeline Mastodon has** — home, local and federated feeds,
@@ -66,14 +70,27 @@ not an afterthought.
   trending tags, and server-side filters (`warn`/`hide`/`blur`) that work
   across every timeline
 - 🧵 **Threads that complete themselves** — reply contexts are fetched on
-  demand, and remote like/boost counts are resolved where the origin
-  exposes them
+  demand, remote like/boost counts are resolved where the origin
+  exposes them, and thread subscriptions let you follow any thread and
+  get notified as new replies land
 
 ### 📢 Social & federated
 
 - 🌐 **Full ActivityPub federation** via
   [pubby-sdk](https://crates.io/crates/pubby-sdk) — interoperates with
   Mastodon, Akkoma, Pleroma, Misskey and other Yonder instances
+- 📅 **Events** — first-class [FEP-8a8e](https://codeberg.org/fediverse/fep/src/branch/main/fep/8a8e/fep-8a8e.md)
+  events: author them locally or ingest them from Mobilizon, Gancio and
+  friends; RSVP (yes/no/maybe), invites (including remote invitees),
+  locations with map links and geocoding, ICS export and personal
+  calendar feeds, and an events discovery page
+- 👥 **Groups & communities** — Threadiverse-style communities that
+  federate with Lemmy and PieFed: subscribe, post and boost via group
+  announces, with downvotes and vote switching, restricted audiences,
+  moderator teams and ownership transfer, and a communities directory
+- 🛰️ **ActivityPub C2S outbox** — compatible clients can publish and
+  interact over ActivityPub directly, with OAuth discovery (RFC 8414)
+  and dynamic client registration (RFC 7591)
 - 🔌 **Mastodon-compatible API** (v1 and v2) — point Tusky, Ivory,
   Elk, Phanpy or any Mastodon client at your instance and log in
 - ✉️ **Private conversations** — direct messages as conversations, not
@@ -104,8 +121,8 @@ not an afterthought.
 - 🛡️ **User-side tools** — mutes, blocks, reports (optionally forwarded
   to the remote instance via `Flag`), and server-side content filters
 - 🏛️ **Instance-side tools** — user limiting and suspension, domain
-  blocks, federation relays, and an admin panel for users, emoji, settings
-  and audit logs
+  blocks with Mastodon-compatible import/export, federation relays, and
+  an admin panel for users, emoji, settings and audit logs
 - 🚪 **Every registration policy** — open, invite-only, approval-required
   or closed, plus invite management
 - 🌍 **Truly international** — the bundled web UI ships in five languages
@@ -120,6 +137,10 @@ not an afterthought.
   tokens for your own scripts
 - 🖥️ **Pluggable frontends** — the bundled web UI is just the default;
   alternative frontends can be installed alongside it
+- 🔎 **Optional Elasticsearch/OpenSearch** — plug in a full-text search
+  backend with sync and backfill jobs, and a Postgres fallback that
+  preserves visibility rules; shared autocomplete suggestions come
+  standard in the web UI
 - 📖 **Open API** — OpenAPI 3 spec at `/openapi.json` with bundled
   Swagger UI at `/swagger-ui`
 - 🔒 **Safety by default** — argon2id passwords, SSRF-guarded remote

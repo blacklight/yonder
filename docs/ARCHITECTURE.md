@@ -58,9 +58,9 @@ flowchart LR
 
 `main.rs` is a thin shell over [`cli`](#climainrs) — the same binary
 implements every subcommand (`serve`, `worker`, `migrate`, `config`,
-`user`, `instance`, `run-job`, `domain-block`, `relay`, `emoji`,
-`frontend`, `webpush`, `openapi`), each a thin adapter over the same
-service functions the HTTP API uses.
+`user`, `instance`, `run-job`, `domain-block`, `domain-allow`, `relay`,
+`emoji`, `frontend`, `webpush`, `openapi`), each a thin adapter over
+the same service functions the HTTP API uses.
 
 - `yonder serve` — the HTTP server, plus an optional in-process worker
   draining the job queues.

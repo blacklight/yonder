@@ -1,8 +1,8 @@
 # Admin panel backend
 
 Everything here is also available from the `yonder` CLI (`config`,
-`instance`, `user`, `domain-block`, `relay`, `emoji`, `frontend`,
-`run-job`) — see `docs/cli.md`.
+`instance`, `user`, `domain-block`, `domain-allow`, `relay`, `emoji`,
+`frontend`, `run-job`) — see `docs/cli.md`.
 
 ## Settings overlays
 
@@ -67,6 +67,19 @@ or Pleroma/Akkoma instance metadata — and lets the operator choose rows,
 severity and public reason in a modal before importing. See
 [moderation.md](moderation.md#instance-domain-blocks) for the exact format
 and merge semantics.
+
+## Domain allow CSV
+
+The federation allowlist has the same transfer surface:
+`GET /api/v1/admin/domain_allows/export` and
+`POST /api/v1/admin/domain_allows/import` (Mastodon's `#domain`-headed
+CSV; headerless domain lists are accepted too). While any allow entry
+exists the instance only federates with the listed servers, and the
+allowlist is mutually exclusive with the domain blocklist — writes on
+either side are refused while the other is in use. These endpoints expose
+only `domain_allows` rows; entries configured directly through
+`federation.allowed_instances` still enforce but are not listed or
+exported. See [moderation.md](moderation.md#federation-allowlist).
 
 ## Relays
 

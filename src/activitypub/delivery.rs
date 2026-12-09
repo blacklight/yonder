@@ -249,10 +249,8 @@ async fn document_for_inbox(ctx: &ApContext, inbox_url: &str, activity: Value) -
         return activity;
     };
     let software = super::nodeinfo::software_of(&ctx.core, &domain).await;
-    if super::variants::is_mastodon_like_software(
-        software.as_deref(),
-        &ctx.core.config.federation,
-    ) {
+    if super::variants::is_mastodon_like_software(software.as_deref(), &ctx.core.config.federation)
+    {
         if let Some(variant) = super::variants::note_variant(&activity) {
             return variant;
         }
@@ -309,16 +307,14 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         let attempts: i32 = row.get("attempts");
         let activity: Value = row.get("object");
         let actor_id: String = row.get("actor_id");
-        // Delivery-time moderation check: a domain suspended after the
-        // ledger row landed must not receive traffic. `failed`, not
-        // retried — a suspension lifted later only affects new rows.
+        // Delivery-time moderation check: a domain suspended (or, under
+        // an allowlist, not allowed) after the ledger row landed must
+        // not receive traffic. `failed`, not retried — a suspension
+        // lifted later only affects new rows.
         if let Some(domain) = super::moderation::actor_domain(&inbox_url) {
-            if crate::moderation::blocks::is_suspended(&ctx.db, &domain)
-                .await
-                .unwrap_or(false)
-            {
-                Self::mark_failed(&ctx.db, delivery_id, "domain is suspended").await?;
-                tracing::info!(domain, inbox = %inbox_url, "delivery skipped: domain suspended");
+            if super::moderation::is_blocked(&ctx.db, &ctx.config, &domain).await? {
+                Self::mark_failed(&ctx.db, delivery_id, "domain is blocked").await?;
+                tracing::info!(domain, inbox = %inbox_url, "delivery skipped: domain blocked");
                 return Ok(());
             }
         }

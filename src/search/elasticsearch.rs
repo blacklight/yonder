@@ -395,12 +395,13 @@ impl SearchIndex for ElasticsearchIndex {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
     ) -> Result<Vec<i64>> {
         // FQN is an exact match — cheaper and more precise in Postgres.
         if !matches!(kind, QueryKind::Text(_)) {
-            return accounts::search(db, viewer, params, kind).await;
+            return accounts::search(db, viewer, allowed, params, kind).await;
         }
         let QueryKind::Text(text) = kind else {
             unreachable!()
@@ -411,10 +412,10 @@ impl SearchIndex for ElasticsearchIndex {
             .candidate_ids(&self.accounts_index(), account_query(t, prefix))
             .await
         {
-            Ok(ids) => accounts::search_ids(db, viewer, params, kind, &ids).await,
+            Ok(ids) => accounts::search_ids(db, viewer, allowed, params, kind, &ids).await,
             Err(e) => {
                 tracing::warn!(error = %e, "es account search failed — falling back to postgres");
-                accounts::search(db, viewer, params, kind).await
+                accounts::search(db, viewer, allowed, params, kind).await
             }
         }
     }
@@ -423,6 +424,7 @@ impl SearchIndex for ElasticsearchIndex {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
         hide: Option<&crate::timelines::filter::HideClause>,
@@ -437,10 +439,10 @@ impl SearchIndex for ElasticsearchIndex {
             )
             .await
         {
-            Ok(ids) => statuses::search_ids(db, viewer, params, kind, hide, &ids).await,
+            Ok(ids) => statuses::search_ids(db, viewer, allowed, params, kind, hide, &ids).await,
             Err(e) => {
                 tracing::warn!(error = %e, "es status search failed — falling back to postgres");
-                statuses::search(db, viewer, params, kind, hide).await
+                statuses::search(db, viewer, allowed, params, kind, hide).await
             }
         }
     }
@@ -449,6 +451,7 @@ impl SearchIndex for ElasticsearchIndex {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         tag: &str,
         prefix: bool,
         limit: i64,
@@ -456,7 +459,7 @@ impl SearchIndex for ElasticsearchIndex {
         hide: Option<&crate::timelines::filter::HideClause>,
     ) -> Result<Vec<TagHit>> {
         // Tag counts need the statuses join — always Postgres.
-        hashtags::search(db, viewer, tag, prefix, limit, offset, hide).await
+        hashtags::search(db, viewer, allowed, tag, prefix, limit, offset, hide).await
     }
 
     async fn index_status(&self, db: &PgPool, status_id: i64) -> Result<()> {

@@ -83,6 +83,12 @@ pub struct ApCore {
     /// table and invalidates the handler cache. SQL-facing reads
     /// (inbox edge, timelines, search) are live and don't need it.
     pub blocked: std::sync::RwLock<Vec<String>>,
+    /// The federation allowlist (`domain_allows` +
+    /// `federation.allowed_instances`) as pubby's `allowed_instances`
+    /// needs it — `None` when allowlist mode is off, `Some` when every
+    /// non-listed domain is blocked. Refreshed alongside `blocked` by
+    /// [`crate::moderation::blocks::refresh_blocked`].
+    pub allowed: std::sync::RwLock<Option<Vec<String>>>,
     /// Fan-out failure tracking for activities a caller publishes and
     /// retries on failure (the import publication drain). `deliver_fn`
     /// cannot return errors (pubby's callback is `Fn(&str, &Value) ->
@@ -165,7 +171,13 @@ pub fn per_user_handler_options(core: &Arc<ApCore>) -> HandlerOptions {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let mut options = actors::handler_options(&core.config, &core.doc_cache, blocked, None);
+    let allowed = core
+        .allowed
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut options =
+        actors::handler_options(&core.config, &core.doc_cache, blocked, allowed, None);
     options.deliver = Some(delivery::deliver_fn(core));
     options.on_activity = Some(incoming::on_activity_fn(core));
     options.on_interaction_received = Some(incoming::on_interaction_fn(core));
@@ -205,6 +217,12 @@ pub async fn build(
     bus: &crate::http::ws::EventBus,
 ) -> Result<ApContext> {
     let base_url = federation_base_url(config);
+    // The allowlist/blocklist mutual exclusion is a boot-time
+    // invariant: an allowlist makes every non-listed domain fully
+    // defederated, so `domain_blocks` rows could never take effect.
+    // Failing here (serve *and* worker) exits the process with a
+    // clear message instead of silently ignoring one of the lists.
+    crate::moderation::allowlist::ensure_no_ambiguous_configuration(pool, config).await?;
     let shared_config = Arc::new(config.clone());
     let storage = Arc::new(storage::PgActivityPubStorage::new(
         pool.clone(),
@@ -232,6 +250,10 @@ pub async fn build(
         bus: bus.clone(),
         base_url: base_url.clone(),
         blocked: std::sync::RwLock::new(moderation::blocked_domains(pool, config).await?),
+        allowed: std::sync::RwLock::new({
+            let list = moderation::allowed_domains(pool, config).await?;
+            (!list.is_empty()).then_some(list)
+        }),
         delivery_watch: DeliveryWatch::default(),
     });
 

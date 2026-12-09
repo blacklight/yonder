@@ -1236,6 +1236,102 @@ async fn remote_status_text_search_and_url_lookup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowlist_filters_search_results_and_remote_lookup() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice").await;
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+
+    // Materialize one cached remote post/account before activating the
+    // allowlist — exactly the pre-existing-content case.
+    let remote_actor = "https://remote.test/users/eve";
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/m1",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>zebrafrost allowlist marker</p>",
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+
+    // Activate allowlist mode after the rows exist.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // Cached text and URL hits are filtered.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=zebrafrost&type=statuses",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+    let encoded = url::form_urlencoded::byte_serialize("https://remote.test/objects/m1".as_bytes())
+        .collect::<String>();
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v2/search?q={encoded}"),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 0, "{body}");
+
+    // A cached account FQN is filtered too.
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=%40eve%40remote.test&type=accounts",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["accounts"].as_array().unwrap_or(&Vec::new()).len(),
+        0,
+        "{body}"
+    );
+
+    // An allowed remote post remains searchable.
+    let allowed_actor = "https://friend.example/users/pal";
+    let (act, raw) = activity(
+        "Create",
+        allowed_actor,
+        json!({
+            "id": "https://friend.example/objects/m1",
+            "type": "Note",
+            "attributedTo": allowed_actor,
+            "content": "<p>sunbeam allowed marker</p>",
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=sunbeam&type=statuses",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(body["statuses"].as_array().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_fetch_materializes_trusted_objects() {
     let _permit = harness::acquire().await;
     let Some(env) = test_env(Config::default()).await else {

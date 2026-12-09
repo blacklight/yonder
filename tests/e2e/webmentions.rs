@@ -26,7 +26,7 @@ use yonder::{
     activitypub,
     config::{Config, RateLimit},
     http::{build_router, AppState},
-    jobs::{Dispatcher, JobContext, Registry},
+    jobs::{Dispatcher, JobContext, JobHandler, Registry},
 };
 
 use crate::harness;
@@ -660,6 +660,30 @@ async fn webmention_guards() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // Allowlist mode is stricter: every non-listed source domain is
+    // blocked even without a domain_blocks row.
+    sqlx::query("DELETE FROM domain_blocks WHERE domain = 'spam.example'")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        "/webmentions",
+        None,
+        "application/x-www-form-urlencoded",
+        format!(
+            "source=https://stranger.example/a&target={}/@nobody/1",
+            urlenc(BASE)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Every text/html response advertises the endpoint — how remote
     // senders discover the receiver from our pages.
     let (_, headers, _) = request(&env.app, "GET", "/", None, "text/html", "").await;
@@ -671,6 +695,43 @@ async fn webmention_guards() {
         link.contains(&format!("<{BASE}/webmentions>; rel=\"webmention\"")),
         "Link: {link}"
     );
+}
+
+/// The worker-side moderation re-check drops queued mentions whose
+/// source became non-federated after the edge accepted them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incoming_webmention_worker_drops_non_allowlisted_source() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let job_ctx = JobContext {
+        db: env.state.db.clone(),
+        redis: env.state.redis.clone(),
+        config: env.state.config(),
+        media: env.state.media.clone(),
+    };
+
+    yonder::webmentions::incoming::IncomingJob::new(None)
+        .run(
+            &job_ctx,
+            &json!({
+                "source": "https://stranger.example/article",
+                "target": format!("{BASE}/@nobody/1"),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM webmentions")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
 }
 
 /// Interactions on a webmention-materialized reply backfeed to the

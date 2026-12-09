@@ -638,6 +638,14 @@ pub struct FederationConfig {
     /// `Note` variant with the title folded into the body; every other
     /// host receives the canonical document. Case-insensitive.
     pub mastodon_note_software: Vec<String>,
+    /// Federation allowlist — bare hostnames (or URLs, normalized at
+    /// read time). When any entry is set here or in `domain_allows`,
+    /// the instance federates *only* with the listed servers and
+    /// treats every other instance as blocked. Mutually exclusive with
+    /// `domain_blocks`: a startup check refuses to boot (and write
+    /// paths refuse new rows) when both are in use.
+    #[serde(deserialize_with = "de::string_or_seq")]
+    pub allowed_instances: Vec<String>,
 }
 
 impl Default for FederationConfig {
@@ -664,16 +672,11 @@ impl Default for FederationConfig {
             delivery_sweep_schedule: Some("*/15 * * * *".to_string()),
             profile_link_verification_schedule: Some("0 4 * * *".to_string()),
             remote_actor_refresh_schedule: None,
-            mastodon_note_software: [
-                "mastodon",
-                "fedibird",
-                "hometown",
-                "catodon",
-                "ecko",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+            mastodon_note_software: ["mastodon", "fedibird", "hometown", "catodon", "ecko"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allowed_instances: Vec::new(),
         }
     }
 }

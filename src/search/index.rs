@@ -33,6 +33,7 @@ pub trait SearchIndex: Send + Sync {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
     ) -> Result<Vec<i64>>;
@@ -42,6 +43,7 @@ pub trait SearchIndex: Send + Sync {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
         hide: Option<&crate::timelines::filter::HideClause>,
@@ -53,6 +55,7 @@ pub trait SearchIndex: Send + Sync {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         tag: &str,
         prefix: bool,
         limit: i64,
@@ -94,34 +97,37 @@ impl SearchIndex for PostgresIndex {
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
     ) -> Result<Vec<i64>> {
-        accounts::search(db, viewer, params, kind).await
+        accounts::search(db, viewer, allowed, params, kind).await
     }
 
     async fn search_statuses(
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         params: &SearchParams,
         kind: &QueryKind,
         hide: Option<&crate::timelines::filter::HideClause>,
     ) -> Result<Vec<StatusRow>> {
-        statuses::search(db, viewer, params, kind, hide).await
+        statuses::search(db, viewer, allowed, params, kind, hide).await
     }
 
     async fn search_hashtags(
         &self,
         db: &PgPool,
         viewer: Option<i64>,
+        allowed: Option<&[String]>,
         tag: &str,
         prefix: bool,
         limit: i64,
         offset: i64,
         hide: Option<&crate::timelines::filter::HideClause>,
     ) -> Result<Vec<TagHit>> {
-        hashtags::search(db, viewer, tag, prefix, limit, offset, hide).await
+        hashtags::search(db, viewer, allowed, tag, prefix, limit, offset, hide).await
     }
 
     async fn index_status(&self, _db: &PgPool, _status_id: i64) -> Result<()> {

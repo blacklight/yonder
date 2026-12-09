@@ -9,6 +9,7 @@ pub mod account_management;
 pub mod accounts;
 pub mod admin_actions;
 pub mod admin_audit;
+pub mod admin_domain_allows;
 pub mod admin_domain_blocks;
 pub mod admin_email;
 pub mod admin_frontends;
@@ -296,6 +297,30 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             get(admin_domain_blocks::show)
                 .patch(admin_domain_blocks::update)
                 .delete(admin_domain_blocks::delete_block),
+        )
+        // Federation allowlist — mutually exclusive with domain
+        // blocks (enforced on writes and at startup).
+        .route(
+            "/api/v1/admin/domain_allows",
+            post(admin_domain_allows::create).get(admin_domain_allows::list),
+        )
+        .route(
+            "/api/v1/admin/domain_allows/export",
+            get(admin_domain_allows::export_csv),
+        )
+        .route(
+            "/api/v1/admin/domain_allows/import",
+            post(admin_domain_allows::import_csv)
+                // Same body cap as the blocklist import: 20k rows
+                // plus multipart framing overhead.
+                .route_layer(DefaultBodyLimit::disable())
+                .route_layer(tower_http::limit::RequestBodyLimitLayer::new(
+                    state.config().admin.max_import_size as usize + 64 * 1024,
+                )),
+        )
+        .route(
+            "/api/v1/admin/domain_allows/{id}",
+            get(admin_domain_allows::show).delete(admin_domain_allows::delete_allow),
         )
         // User settings (epic 10).
         .route("/api/v1/preferences", get(settings::preferences))
@@ -1340,6 +1365,12 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     admin_domain_blocks::delete_block,
     admin_domain_blocks::export_csv,
     admin_domain_blocks::import_csv,
+    admin_domain_allows::create,
+    admin_domain_allows::list,
+    admin_domain_allows::show,
+    admin_domain_allows::delete_allow,
+    admin_domain_allows::export_csv,
+    admin_domain_allows::import_csv,
     groups::list_groups,
     groups::create_group,
     groups::show_group,

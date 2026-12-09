@@ -964,6 +964,91 @@ async fn peers_lists_known_domains_minus_blocked() {
     assert_eq!(list, sorted, "peers sorted alphabetically");
 }
 
+/// Allowlist mode shrinks peers to the listed domains, and changing the
+/// allowlist opens a fresh cache entry rather than serving the old list
+/// for the peers TTL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_allowlist_filters_and_cache_key_refreshes() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO accounts (username, domain, actor_id, url) VALUES          ('ra', 'zeta.example', 'https://zeta.example/users/ra', 'https://zeta.example/@ra'),          ('rb', 'beta.example', 'https://beta.example/users/rb', 'https://beta.example/@rb')",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('zeta.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let (status, _, peers) = request(&env.app, "GET", "/api/v1/instance/peers", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{peers}");
+    assert_eq!(peers, json!(["zeta.example"]));
+
+    // Direct SQL stands in for a write on another process: even without
+    // explicit cache invalidation, the moderation-state fingerprint in
+    // the key must make the next read recompute.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('beta.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, peers) = request(&env.app, "GET", "/api/v1/instance/peers", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{peers}");
+    assert_eq!(peers, json!(["beta.example", "zeta.example"]));
+}
+
+/// Concurrent allow/block writes are serialized by the transaction-level
+/// advisory lock: exactly one side may win, never both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn domain_policy_conflict_writes_are_serialized() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+
+    let allow_db = env.state.db.clone();
+    let allow_task = tokio::spawn(async move {
+        let mut tx = allow_db.begin().await?;
+        yonder::moderation::allowlist::ensure_no_allow_conflict_tx(&mut tx).await?;
+        sqlx::query("INSERT INTO domain_allows (domain) VALUES ('winner.example')")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        yonder::Result::Ok(())
+    });
+    let block_db = env.state.db.clone();
+    let block_config = env.state.config().as_ref().clone();
+    let block_task = tokio::spawn(async move {
+        let mut tx = block_db.begin().await?;
+        yonder::moderation::allowlist::ensure_no_block_conflict_tx(&mut tx, &block_config).await?;
+        sqlx::query(
+            "INSERT INTO domain_blocks (domain, severity) VALUES ('winner.example', 'suspend')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        yonder::Result::Ok(())
+    });
+
+    let allow_result = allow_task.await.unwrap();
+    let block_result = block_task.await.unwrap();
+    assert_ne!(
+        allow_result.is_ok(),
+        block_result.is_ok(),
+        "exactly one conflicting write should succeed: allow={allow_result:?}, block={block_result:?}"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM domain_allows) + (SELECT count(*) FROM domain_blocks)",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
+}
+
 /// `instance.peers_api_enabled = false` → the endpoint 404s, like
 /// Mastodon's namesake setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1329,4 +1414,208 @@ async fn forwarded_flag_is_signed_by_instance_actor() {
     .await
     .unwrap();
     assert_eq!(pending, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Federation allowlist
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn domain_allow_crud_and_mutual_exclusion() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let admin = register(&env.app, "root", "root@x.test").await;
+    make_role(&env, "root", "admin").await;
+    let alice = register(&env.app, "alice", "alice@x.test").await;
+
+    // Non-admin writes are refused.
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&alice),
+        Some(json!({ "domain": "friend.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Normalization: URL-form domains collapse to the host.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        Some(json!({ "domain": "https://Friend.example:443/" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["domain"], "friend.example");
+
+    // Upsert on the same normalized domain does not duplicate.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        Some(json!({ "domain": "friend.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Allowing your own instance is refused (it is always allowed).
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        Some(json!({ "domain": "https://Localhost:4000/x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (_, _, list) = request(
+        &env.app,
+        "GET",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // While the allowlist is active, block writes are refused — the
+    // two lists are mutually exclusive.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_blocks",
+        Some(&admin),
+        Some(json!({ "domain": "spam.example", "severity": "suspend" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("allowlist"));
+
+    // Revoke the allow entry; blocks work again.
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let (status, _, _) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/admin/domain_allows/{id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_blocks",
+        Some(&admin),
+        Some(json!({ "domain": "spam.example", "severity": "suspend" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // ...and now allow writes are refused while a block row exists.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        Some(json!({ "domain": "friend.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("blocks"));
+
+    // Both POSTs upserted and each wrote its audit row, matching the
+    // domain-block surface's behavior.
+    assert_eq!(audit_count(&env, "domain_allow.create").await, 2);
+    assert_eq!(audit_count(&env, "domain_allow.delete").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn domain_allow_csv_import_export() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let admin = register(&env.app, "root", "root@x.test").await;
+    make_role(&env, "root", "admin").await;
+
+    // An existing entry is skipped, invalid rows are reported without
+    // aborting valid ones, and the instance's own domain is rejected.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows",
+        Some(&admin),
+        Some(json!({ "domain": "existing.example" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let csv = "#domain\n\
+               new.example\n\
+               https://Other.example/path\n\
+               existing.example\n\
+               not a domain\n\
+               localhost\n";
+    let (ct, upload) = multipart("allows.csv", csv.as_bytes(), &[]);
+    let (status, _, body) = raw_request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_allows/import",
+        Some(&admin),
+        Some(&ct),
+        upload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["created"], 2, "{body}");
+    assert_eq!(body["skipped_existing"], 1);
+    assert_eq!(body["skipped_invalid"], 2);
+
+    // Export round-trips the stored domains with Mastodon's header.
+    let (status, headers, bytes) = raw_request(
+        &env.app,
+        "GET",
+        "/api/v1/admin/domain_allows/export",
+        Some(&admin),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "text/csv; charset=utf-8"
+    );
+    let csv = String::from_utf8(bytes).unwrap();
+    assert_eq!(
+        csv,
+        "#domain\nexisting.example\nnew.example\nother.example\n"
+    );
+
+    // A block write is still refused while the allowlist is active.
+    let (ct, upload) = multipart(
+        "blocks.csv",
+        b"#domain,#severity\nspam.example,suspend\n",
+        &[],
+    );
+    let (status, _, body) = raw_request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/domain_blocks/import",
+        Some(&admin),
+        Some(&ct),
+        upload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
 }

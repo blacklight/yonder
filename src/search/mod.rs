@@ -96,6 +96,10 @@ pub async fn search(
         None => Vec::new(),
     };
     let hide = crate::filters::apply::hide_clause(&rules);
+    // Allowlist mode is a search visibility boundary too: cached
+    // remote rows from before the policy changed must not surface.
+    let allowed = crate::moderation::allowlist::effective(&state.db, &state.config()).await?;
+    let allowed = (!allowed.is_empty()).then_some(allowed);
     let index = state.search_index.clone();
     // Community intent applies to every account-search shape, not only
     // exact FQNs: composer autocomplete issues partial `!name` text
@@ -137,7 +141,7 @@ pub async fn search(
                 // `groups_only` parameter was applied above for both
                 // exact and partial queries.
                 out.account_ids = index
-                    .search_accounts(&state.db, viewer, params, &kind)
+                    .search_accounts(&state.db, viewer, allowed.as_deref(), params, &kind)
                     .await?;
                 // Remote resolve only on a local miss — the cached row
                 // wins and no WebFinger is issued for known actors.
@@ -150,7 +154,15 @@ pub async fn search(
                     if let Some(id) =
                         resolve::lookup_fqn(state, username, domain, prefer_group).await?
                     {
-                        if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
+                        if accounts::visible(
+                            &state.db,
+                            viewer,
+                            allowed.as_deref(),
+                            id,
+                            params.groups_only,
+                        )
+                        .await?
+                        {
                             out.account_ids.push(id);
                         }
                     }
@@ -167,13 +179,27 @@ pub async fn search(
             };
             match hit {
                 Some(ResolvedHit::Account(id)) if wants(SearchType::Accounts) => {
-                    if accounts::visible(&state.db, viewer, id, params.groups_only).await? {
+                    if accounts::visible(
+                        &state.db,
+                        viewer,
+                        allowed.as_deref(),
+                        id,
+                        params.groups_only,
+                    )
+                    .await?
+                    {
                         out.account_ids.push(id);
                     }
                 }
                 Some(ResolvedHit::Status(id)) if wants(SearchType::Statuses) => {
-                    if let Some(row) =
-                        statuses::visible_row(&state.db, viewer, id, hide.as_ref()).await?
+                    if let Some(row) = statuses::visible_row(
+                        &state.db,
+                        viewer,
+                        allowed.as_deref(),
+                        id,
+                        hide.as_ref(),
+                    )
+                    .await?
                     {
                         out.statuses.push(row);
                     }
@@ -187,6 +213,7 @@ pub async fn search(
                     .search_hashtags(
                         &state.db,
                         viewer,
+                        allowed.as_deref(),
                         tag,
                         prefix,
                         params.limit,
@@ -199,12 +226,19 @@ pub async fn search(
         QueryKind::Text(_) => {
             if wants(SearchType::Accounts) {
                 out.account_ids = index
-                    .search_accounts(&state.db, viewer, params, &kind)
+                    .search_accounts(&state.db, viewer, allowed.as_deref(), params, &kind)
                     .await?;
             }
             if wants(SearchType::Statuses) {
                 out.statuses = index
-                    .search_statuses(&state.db, viewer, params, &kind, hide.as_ref())
+                    .search_statuses(
+                        &state.db,
+                        viewer,
+                        allowed.as_deref(),
+                        params,
+                        &kind,
+                        hide.as_ref(),
+                    )
                     .await?;
             }
             if wants(SearchType::Hashtags) {
@@ -214,6 +248,7 @@ pub async fn search(
                     .search_hashtags(
                         &state.db,
                         viewer,
+                        allowed.as_deref(),
                         &params.q,
                         prefix,
                         params.limit,

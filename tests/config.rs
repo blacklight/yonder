@@ -127,6 +127,28 @@ fn env_vars_support_comma_separated_lists_and_typed_values() {
 }
 
 #[test]
+fn federation_allowed_instances_deserialize() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "config.toml",
+            r#"
+            [federation]
+            allowed_instances = ["friend.example", "https://neighbor.example/x"]
+            "#,
+        )?;
+        let config = Config::load(Some(&jail.directory().join("config.toml"))).expect("load");
+        assert_eq!(
+            config.federation.allowed_instances,
+            vec![
+                "friend.example".to_string(),
+                "https://neighbor.example/x".to_string()
+            ]
+        );
+        Ok(())
+    });
+}
+
+#[test]
 fn example_config_parses() {
     let config = Config::load(Some(&manifest_path("config.toml.example")))
         .expect("config.toml.example must parse into Config");

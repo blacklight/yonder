@@ -599,14 +599,95 @@ async fn moderation_domain_block_merge() {
         .unwrap();
     assert_eq!(blocked, vec!["evil.example".to_string()]);
     assert!(
-        yonder::activitypub::moderation::is_blocked(&pool, "evil.example")
+        yonder::activitypub::moderation::is_blocked(&pool, &config, "evil.example")
             .await
             .unwrap()
     );
     assert!(
-        !yonder::activitypub::moderation::is_blocked(&pool, "quiet.example")
+        !yonder::activitypub::moderation::is_blocked(&pool, &config, "quiet.example")
             .await
             .unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moderation_allowlist_merge() {
+    let _permit = harness::acquire().await;
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    // A `domain_allows` row puts the instance in allowlist mode: only
+    // listed domains federate, everything else is transport-blocked.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let config = yonder::config::Config::default();
+    assert!(
+        !yonder::activitypub::moderation::is_blocked(&pool, &config, "friend.example")
+            .await
+            .unwrap()
+    );
+    assert!(
+        yonder::activitypub::moderation::is_blocked(&pool, &config, "stranger.example")
+            .await
+            .unwrap()
+    );
+
+    // The config key merges with the stored rows.
+    let mut config = yonder::config::Config::default();
+    config.federation.allowed_instances = vec!["https://Neighbor.example:443/x".into()];
+    assert!(
+        !yonder::activitypub::moderation::is_blocked(&pool, &config, "NEIGHBOR.example")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !yonder::activitypub::moderation::is_blocked(&pool, &config, "friend.example")
+            .await
+            .unwrap()
+    );
+    assert!(
+        yonder::activitypub::moderation::is_blocked(&pool, &config, "stranger.example")
+            .await
+            .unwrap()
+    );
+
+    // An active allowlist by itself is a valid federation mode, not a
+    // boot-time conflict.
+    let infra = harness::infra().await.unwrap();
+    let mut redis_config = config.redis.clone();
+    let redis = harness::scoped_redis(
+        infra,
+        &mut redis_config,
+        &format!("{}-allowlist", harness::test_slug()),
+    )
+    .await;
+    let dispatcher = yonder::jobs::Dispatcher::new(&redis, &config.jobs);
+    let bus = yonder::http::ws::EventBus::default();
+    assert!(
+        yonder::activitypub::build(&config, &pool, &redis, &dispatcher, &bus)
+            .await
+            .is_ok()
+    );
+
+    // The two lists are mutually exclusive: an active allowlist plus a
+    // `domain_blocks` row is a boot-time error that tells the operator
+    // which side to remove.
+    sqlx::query("INSERT INTO domain_blocks (domain, severity) VALUES ('evil.example', 'suspend')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = match yonder::activitypub::build(&config, &pool, &redis, &dispatcher, &bus).await {
+        Ok(_) => panic!("conflicting lists must not boot"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("mutually exclusive")
+            && message.contains("remove either")
+            && message.contains("domain_blocks"),
+        "unexpected boot error: {message}"
     );
 }
 
@@ -1337,6 +1418,72 @@ async fn inbox_route_validates_dedupes_and_blocks() {
     // Over the 8 MiB cap → 413.
     let resp = post(&app, "/ap/inbox", vec![b' '; 8 * 1024 * 1024 + 1]).await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_route_rejects_non_allowlisted_domain() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    let app = ap_router(&state);
+    let alice = seed_actor(&state.db, "alice").await;
+    // Activate allowlist mode after the runtime snapshot exists: the
+    // inbox edge is the live check and must enforce it immediately.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let activity = json!({
+        "type": "Follow",
+        "id": "https://stranger.example/activities/f1",
+        "actor": "https://stranger.example/users/mallory",
+        "object": alice.actor_id,
+    });
+    let resp = post(&app, "/ap/inbox", serde_json::to_vec(&activity).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(stream_len(&state.redis, "federation").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_marks_non_allowlisted_recipient_failed() {
+    let _permit = harness::acquire().await;
+    let Some(state) = test_state().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO activities (activity_id, type, actor_id, object, local)          VALUES ('a1','Create','x','{}'::jsonb,true)",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let delivery_id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO deliveries (activity_id, inbox_url)          SELECT id, 'https://stranger.example/inbox' FROM activities          WHERE activity_id = 'a1' RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    // The row was ledgered before allowlist mode became active; the
+    // send-time check is the backstop for exactly this case.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('friend.example')")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    activitypub::delivery::FederationDeliveryJob::new(state.ap.as_ref().unwrap().clone())
+        .run(&job_ctx(&state), &json!({"delivery_id": delivery_id}))
+        .await
+        .unwrap();
+
+    let (delivery_state, last_error): (String, Option<String>) =
+        sqlx::query_as("SELECT state, last_error FROM deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(delivery_state, "failed");
+    assert_eq!(last_error.as_deref(), Some("domain is blocked"));
 }
 
 /// Read the `payload` of every job envelope on `queue`'s stream.

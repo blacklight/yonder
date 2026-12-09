@@ -16,7 +16,11 @@ use super::{escape_like, like_pattern};
 /// Predicates every account match shares: live account, no suspended
 /// instance domain, and the viewer's block/mute/domain-block
 /// exclusions. `$1` is the viewer when bound.
-fn base_clauses(viewer: Option<i64>, binds: &mut Vec<Bind>) -> Vec<String> {
+fn base_clauses(
+    viewer: Option<i64>,
+    allowed: Option<&[String]>,
+    binds: &mut Vec<Bind>,
+) -> Vec<String> {
     let mut clauses = vec![
         format!("({})", visibility::VISIBLE),
         // Suspended instance domains vanish everywhere.
@@ -34,6 +38,13 @@ fn base_clauses(viewer: Option<i64>, binds: &mut Vec<Bind>) -> Vec<String> {
         clauses.push(visibility::MUTES_EXCLUSION.to_string());
         clauses.push(visibility::DOMAIN_BLOCKS_EXCLUSION.to_string());
     }
+    if let Some(allowed) = allowed {
+        binds.push(Bind::Texts(allowed.to_vec()));
+        clauses.push(format!(
+            "(a.domain IS NULL OR a.domain = ANY(${}))",
+            binds.len()
+        ));
+    }
     clauses
 }
 
@@ -46,11 +57,12 @@ fn base_clauses(viewer: Option<i64>, binds: &mut Vec<Bind>) -> Vec<String> {
 pub(crate) async fn visible(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     account_id: i64,
     groups_only: bool,
 ) -> Result<bool> {
     let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses = base_clauses(viewer, &mut binds);
+    let mut clauses = base_clauses(viewer, allowed, &mut binds);
     if groups_only {
         clauses.push("a.actor_type = 'Group'".to_string());
     }
@@ -76,10 +88,11 @@ pub(crate) async fn visible(
 pub async fn search(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
 ) -> Result<Vec<i64>> {
-    search_inner(db, viewer, params, kind, None).await
+    search_inner(db, viewer, allowed, params, kind, None).await
 }
 
 /// The ES-backend variant: identical filters and ordering, but the
@@ -90,6 +103,7 @@ pub async fn search(
 pub async fn search_ids(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
     ids: &[i64],
@@ -97,18 +111,19 @@ pub async fn search_ids(
     if ids.is_empty() || !matches!(kind, QueryKind::Text(_)) {
         return Ok(Vec::new());
     }
-    search_inner(db, viewer, params, kind, Some(ids)).await
+    search_inner(db, viewer, allowed, params, kind, Some(ids)).await
 }
 
 async fn search_inner(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
     ids: Option<&[i64]>,
 ) -> Result<Vec<i64>> {
     let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses = base_clauses(viewer, &mut binds);
+    let mut clauses = base_clauses(viewer, allowed, &mut binds);
     // `group=true` / `type=groups` — the Threadiverse communities
     // filter. Applies to FQN exact matches and text matches alike.
     if params.groups_only {

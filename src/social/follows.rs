@@ -486,18 +486,23 @@ async fn sync_remote_network(
         return Ok(false);
     }
 
-    // 3. Drop suspended domains and duplicate URIs (order preserved),
-    // then cap the persisted page.
+    // 3. Drop blocked domains (suspended rows, or — under an active
+    // allowlist — everything not listed) and duplicate URIs (order
+    // preserved), then cap the persisted page.
     let blocked: HashSet<String> = moderation::blocked_domains(db, config)
         .await?
         .into_iter()
         .collect();
+    let allowed: Option<HashSet<String>> = {
+        let list = crate::moderation::allowlist::effective(db, config).await?;
+        (!list.is_empty()).then(|| list.into_iter().collect())
+    };
     let mut seen = HashSet::new();
     let uris: Vec<String> = uris
         .into_iter()
         .filter(|u| {
             moderation::actor_domain(u)
-                .map(|d| !blocked.contains(&d))
+                .map(|d| !blocked.contains(&d) && allowed.as_ref().is_none_or(|a| a.contains(&d)))
                 .unwrap_or(true)
         })
         .filter(|u| seen.insert(u.clone()))

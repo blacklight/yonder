@@ -228,17 +228,6 @@ pub async fn policy_for(db: &PgPool, domain: &str) -> Result<Option<BlockRow>> {
     Ok(row.as_ref().map(block_row))
 }
 
-/// Whether `domain` (normalized inside) is `severity='suspend'`.
-pub async fn is_suspended(db: &PgPool, domain: &str) -> Result<bool> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM domain_blocks WHERE domain = $1 AND severity = 'suspend')",
-    )
-    .bind(normalize_domain(domain))
-    .fetch_one(db)
-    .await
-    .map_err(Into::into)
-}
-
 /// Whether `domain` (normalized inside) is `severity='silence'`.
 pub async fn is_silenced(db: &PgPool, domain: &str) -> Result<bool> {
     sqlx::query_scalar::<_, bool>(
@@ -379,18 +368,23 @@ pub fn obfuscate_domain(domain: &str) -> String {
         .collect()
 }
 
-/// Rebuild the suspended-domain snapshot pubby's handlers hold
+/// Rebuild the moderation snapshots pubby's handlers hold
 /// (`ApCore.blocked` feeds `HandlerOptions.blocked_instances`, which
-/// gates outbound fetches and the inbox fan-out) and drop cached
-/// handlers so rebuilt options pick the new list up. Called after
-/// every domain-block write; SQL-facing reads stay live and don't
-/// need this.
+/// gates outbound fetches and the inbox fan-out; `ApCore.allowed` is
+/// the federation allowlist, `None` when allowlist mode is off) and
+/// drop cached handlers so rebuilt options pick the new lists up.
+/// Called after every domain-block *and* domain-allow write; SQL-facing
+/// reads stay live and don't need this.
 pub async fn refresh_blocked(state: &AppState) -> Result<()> {
     let Some(ap) = state.ap.as_ref() else {
         return Ok(());
     };
     let list = crate::activitypub::moderation::blocked_domains(&state.db, &state.config()).await?;
     *ap.core.blocked.write().unwrap_or_else(|e| e.into_inner()) = list;
+    let allowed =
+        crate::activitypub::moderation::allowed_domains(&state.db, &state.config()).await?;
+    *ap.core.allowed.write().unwrap_or_else(|e| e.into_inner()) =
+        (!allowed.is_empty()).then_some(allowed);
     crate::activitypub::actors::invalidate_handlers(&ap.handlers, None);
     Ok(())
 }

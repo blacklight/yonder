@@ -107,17 +107,22 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
         Err(_) => return err(StatusCode::BAD_REQUEST, "invalid JSON"),
     };
 
-    // Domain blocks are cheap (indexed) and checked at the edge so a
-    // suspended domain doesn't even enqueue. `actor` may be a string,
-    // an embedded object, or an array of either — check every element.
+    // Domain moderation is cheap (indexed) and checked at the edge so
+    // a suspended (or, under an allowlist, non-allowed) domain doesn't
+    // even enqueue. `actor` may be a string, an embedded object, or an
+    // array of either — check every element.
     let actor_urls = actor_urls(&activity);
     for actor_url in &actor_urls {
         if let Some(domain) = moderation::actor_domain(actor_url) {
-            match moderation::is_blocked(&state.db, &domain).await {
-                Ok(true) => return err(StatusCode::FORBIDDEN, "domain is suspended"),
+            match moderation::is_blocked(&state.db, &state.config(), &domain).await {
+                Ok(true) => return err(StatusCode::FORBIDDEN, "domain is blocked"),
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, domain, "domain-block check failed; allowing");
+                    tracing::error!(error = %e, domain, "domain moderation check failed");
+                    return err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "domain moderation check unavailable",
+                    );
                 }
             }
         }

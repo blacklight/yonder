@@ -182,6 +182,7 @@ async fn add(
     let actor = context::resolve_actor(&ctx.pool, actor).await?;
     let existed = blocks::policy_for(&ctx.pool, &domain).await?.is_some();
     let mut tx = ctx.pool.begin().await?;
+    crate::moderation::allowlist::ensure_no_block_conflict_tx(&mut tx, &ctx.config).await?;
     let row = blocks::upsert(
         &mut *tx,
         &domain,
@@ -283,6 +284,7 @@ async fn import(
     let report = domain_csv::apply_import(
         &ctx.pool,
         &ctx.config.instance.domain,
+        &ctx.config,
         parsed,
         overwrite,
         import_path.file_name().and_then(|name| name.to_str()),
@@ -332,7 +334,7 @@ async fn remove(
     if domain.is_empty() {
         return Err(Error::Validation("invalid domain".to_string()));
     }
-    let ctx = context::load_runtime(path, true).await?;
+    let ctx = context::load_db(path).await?;
     let row = blocks::policy_for(&ctx.pool, &domain)
         .await?
         .ok_or_else(|| Error::NotFound(format!("domain block {domain:?}")))?;
@@ -352,7 +354,6 @@ async fn remove(
     )
     .await?;
     tx.commit().await?;
-    blocks::refresh_blocked(&ctx.state).await?;
 
     if out.json_mode() {
         out.emit_json(&json!({"domain": row.domain, "removed": true}))?;

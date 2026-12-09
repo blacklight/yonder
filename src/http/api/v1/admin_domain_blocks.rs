@@ -65,6 +65,7 @@ pub async fn create(
     check_comments(&private_comment, &public_comment)?;
     let existed = blocks::policy_for(&state.db, &domain).await?.is_some();
     let mut tx = state.db.begin().await?;
+    crate::moderation::allowlist::ensure_no_block_conflict_tx(&mut tx, &state.config()).await?;
     let row = blocks::upsert(
         &mut *tx,
         &domain,
@@ -219,6 +220,7 @@ pub async fn update(
             .unwrap_or(&existing.public_comment),
     )?;
     let mut tx = state.db.begin().await?;
+    crate::moderation::allowlist::ensure_no_block_conflict_tx(&mut tx, &state.config()).await?;
     let row = blocks::upsert(
         &mut *tx,
         &existing.domain,
@@ -386,11 +388,11 @@ pub async fn import_csv(
     if bytes.is_empty() {
         return Err(Error::Validation("the CSV file is empty".into()));
     }
-
     let parsed = domain_csv::parse_import(&bytes)?;
     let report = domain_csv::apply_import(
         &state.db,
         &state.config().instance.domain,
+        &state.config(),
         parsed,
         overwrite,
         filename.as_deref(),

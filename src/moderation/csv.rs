@@ -19,7 +19,7 @@ use csv::{ReaderBuilder, StringRecord, Trim, WriterBuilder};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use crate::{Error, Result};
+use crate::{config::Config, Error, Result};
 
 use super::{
     audit,
@@ -75,7 +75,9 @@ fn csv_error(e: impl std::fmt::Display) -> Error {
     Error::Validation(format!("invalid CSV file: {e}"))
 }
 
-fn normalize_header(value: &str) -> String {
+/// Normalize a CSV header cell to the snake_case field name — shared
+/// with the allowlist importer (`#Domain`, `domain`, … all match).
+pub(crate) fn normalize_header(value: &str) -> String {
     value
         .trim()
         .trim_start_matches('\u{feff}')
@@ -308,6 +310,7 @@ impl ImportReport {
 pub async fn apply_import(
     db: &PgPool,
     instance_domain: &str,
+    config: &Config,
     parsed: ImportParse,
     overwrite: bool,
     filename: Option<&str>,
@@ -360,6 +363,7 @@ pub async fn apply_import(
     let mut skipped_existing = 0usize;
     if !deduped.is_empty() {
         let mut tx = db.begin().await?;
+        super::allowlist::ensure_no_block_conflict_tx(&mut tx, config).await?;
         for row in &deduped {
             let existed = existing.contains(&row.domain);
             if existed && !overwrite {

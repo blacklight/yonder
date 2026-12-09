@@ -40,6 +40,7 @@ pub(crate) fn visibility_clause(viewer: Option<i64>) -> String {
 /// `pub(crate)` — `hashtags` composes the same set.
 pub(crate) fn base_clauses(
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     binds: &mut Vec<Bind>,
     hide: Option<&crate::timelines::filter::HideClause>,
 ) -> Vec<String> {
@@ -60,6 +61,13 @@ pub(crate) fn base_clauses(
             .to_string(),
         visibility_clause(viewer),
     ];
+    if let Some(allowed) = allowed {
+        binds.push(Bind::Texts(allowed.to_vec()));
+        clauses.push(format!(
+            "(a.domain IS NULL OR a.domain = ANY(${}))",
+            binds.len()
+        ));
+    }
     if viewer.is_some() {
         clauses.push(visibility::BLOCKS_EXCLUSION.to_string());
         clauses.push(visibility::MUTES_EXCLUSION.to_string());
@@ -80,11 +88,12 @@ pub(crate) fn base_clauses(
 pub async fn search(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
     hide: Option<&crate::timelines::filter::HideClause>,
 ) -> Result<Vec<StatusRow>> {
-    search_inner(db, viewer, params, kind, hide, None).await
+    search_inner(db, viewer, allowed, params, kind, hide, None).await
 }
 
 /// The ES-backend variant: identical filters and ordering, but the
@@ -94,6 +103,7 @@ pub async fn search(
 pub async fn search_ids(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
     hide: Option<&crate::timelines::filter::HideClause>,
@@ -102,12 +112,13 @@ pub async fn search_ids(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    search_inner(db, viewer, params, kind, hide, Some(ids)).await
+    search_inner(db, viewer, allowed, params, kind, hide, Some(ids)).await
 }
 
 async fn search_inner(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     params: &SearchParams,
     kind: &QueryKind,
     hide: Option<&crate::timelines::filter::HideClause>,
@@ -128,7 +139,7 @@ async fn search_inner(
     }
 
     let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses = base_clauses(viewer, &mut binds, hide);
+    let mut clauses = base_clauses(viewer, allowed, &mut binds, hide);
     let mut alloc = |b: Bind| {
         binds.push(b);
         format!("${}", binds.len())
@@ -184,11 +195,12 @@ async fn search_inner(
 pub(crate) async fn visible_row(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     status_id: i64,
     hide: Option<&crate::timelines::filter::HideClause>,
 ) -> Result<Option<StatusRow>> {
     let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses = base_clauses(viewer, &mut binds, hide);
+    let mut clauses = base_clauses(viewer, allowed, &mut binds, hide);
     binds.push(Bind::I64(status_id));
     clauses.push(format!("s.id = ${}", binds.len()));
     let sql = format!(

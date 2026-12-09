@@ -40,7 +40,8 @@ Pagination is **offset-based** — no `Link` headers.
 Remote resolution requires the full gate chain: **authenticated
 caller + `resolve=true` + `search.remote_fetch` + federation up**
 (`state.ap`). Mastodon ignores `resolve` for anonymous callers, and so
-does Yonder.
+does Yonder. Under an active federation allowlist, non-listed domains
+are additionally excluded from cached results and cannot be resolved.
 
 - **FQN** (`@user@domain` or `!group@domain`): the cached `accounts`
   row wins when present; otherwise WebFinger via pubby's SSRF-guarded

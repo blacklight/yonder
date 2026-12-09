@@ -50,6 +50,17 @@ pub enum ResolvedHit {
     Status(i64),
 }
 
+/// Whether `domain` is blocked at the federation transport level:
+/// instance-suspended, or non-listed while an allowlist is active.
+/// Search must not discover or materialize content the instance does
+/// not federate with.
+pub(crate) async fn domain_transport_blocked(
+    state: &crate::http::AppState,
+    domain: &str,
+) -> Result<bool> {
+    moderation::is_blocked(&state.db, &state.config(), domain).await
+}
+
 /// Whether `domain` is instance-suspended (`domain_blocks`,
 /// `action='suspend'` — checked live, not from the `ApCore`
 /// snapshot). `pub(crate)` — the `RemoteStatusFetch` job applies the
@@ -104,7 +115,7 @@ pub(crate) async fn lookup_fqn(
         .await
         .map_err(Into::into);
     }
-    if domain_suspended(&state.db, domain).await? {
+    if domain_transport_blocked(state, domain).await? {
         return Ok(None);
     }
     let key = format!(
@@ -207,6 +218,13 @@ pub(crate) async fn lookup_url(
         return Ok(Some(hit));
     }
 
+    // A non-federated domain is invisible to lookup even if a row was
+    // cached before the allowlist became active.
+    let domain = moderation::actor_domain(url).unwrap_or_default();
+    if !domain.is_empty() && domain_transport_blocked(state, &domain).await? {
+        return Ok(None);
+    }
+
     // Cached remote rows: status by uri/url, account by actor id/url.
     let id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM statuses WHERE (uri = $1 OR url = $1) AND NOT tombstone",
@@ -237,8 +255,7 @@ pub(crate) async fn lookup_url(
     let Some(ap) = &state.ap else {
         return Ok(None);
     };
-    let domain = moderation::actor_domain(url).unwrap_or_default();
-    if domain_suspended(&state.db, &domain).await? {
+    if domain.is_empty() || domain_transport_blocked(state, &domain).await? {
         return Ok(None);
     }
     let key = format!("search:neglookup:url:{url}");
@@ -425,7 +442,7 @@ async fn fetch_html_alternate(
     }
     let alternate = alt_url.to_string();
     let domain = moderation::actor_domain(&alternate).unwrap_or_default();
-    if domain.is_empty() || domain_suspended(&state.db, &domain).await? {
+    if domain.is_empty() || domain_transport_blocked(state, &domain).await? {
         return Ok(None);
     }
     Ok(Some(alternate))

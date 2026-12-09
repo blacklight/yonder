@@ -28,9 +28,11 @@ pub struct TagHit {
 /// `lower(name) LIKE 'tag%'` (autocomplete); `false` is exact.
 /// Tags only surface when the caller can see at least one carrying
 /// status — the join double-serves as count and visibility gate.
+#[allow(clippy::too_many_arguments)]
 pub async fn search(
     db: &PgPool,
     viewer: Option<i64>,
+    allowed: Option<&[String]>,
     tag: &str,
     prefix: bool,
     limit: i64,
@@ -38,7 +40,7 @@ pub async fn search(
     hide: Option<&crate::timelines::filter::HideClause>,
 ) -> Result<Vec<TagHit>> {
     let mut binds: Vec<Bind> = Vec::new();
-    let mut clauses = base_clauses(viewer, &mut binds, hide);
+    let mut clauses = base_clauses(viewer, allowed, &mut binds, hide);
     let mut alloc = |b: Bind| {
         binds.push(b);
         format!("${}", binds.len())

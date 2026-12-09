@@ -123,7 +123,8 @@ Public listing `GET /api/v1/instance/domain_blocks` returns domain
 `GET /api/v1/instance/peers` lists the domains the server is aware of
 (remote account domains ∪ delivery targets ∪ relays), matching
 Mastodon's `Instance.searchable` semantics — `silence`/`suspend`
-blocks hide their domain from the listing. Gated by
+blocks hide their domain from the listing. Under an active allowlist
+the listing shrinks to the allowed domains. Gated by
 `instance.peers_api_enabled` (default `true`) → 404 when off.
 
 ### Enforcement map
@@ -152,6 +153,77 @@ affects the recipient fan-out, never actual delivery.
 Domains are stored in punycode — the same serialization
 `accounts.domain` holds for remote actors — so IDN blocks
 (`βόλοσ.example` == `xn--nxasmq6b.example`) enforce correctly.
+
+## Federation allowlist
+
+The allowlist is the inverse of `domain_blocks`: when it is active,
+the instance federates *only* with the listed servers and treats every
+other instance as blocked. Entries come from two sources that merge
+into one effective list:
+
+- the `domain_allows` table (migration 0070), and
+- the `federation.allowed_instances` config key (a bare hostname or
+  URL per entry; normalized like block domains —
+  `https://Example.com:443/x` == `example.com`).
+
+The admin list/export endpoints and `yonder domain-allow list` show only
+the mutable `domain_allows` rows. Config-sourced entries still affect
+enforcement, but they are neither listed nor exported there; check the
+config file when reconstructing or migrating the complete effective list.
+
+An allow entry has no degrees — a domain either federates or it does
+not — so unlike blocks there is no severity machinery, just domains.
+Admin CRUD (admin role only): `POST/GET /api/v1/admin/domain_allows`,
+`GET/DELETE /api/v1/admin/domain_allows/{id}` — Mastodon's
+`Admin::DomainAllow` shape (`id`, `domain`, `created_at`). POST
+upserts on the normalized domain.
+
+Bulk transfer mirrors the blocklist: `GET
+/api/v1/admin/domain_allows/export` emits Mastodon's `#domain`-headed
+CSV and `POST /api/v1/admin/domain_allows/import` (multipart `file`
+or `data`) accepts that shape, unprefixed `domain` headers and
+headerless one-domain-per-line lists. Existing entries are skipped
+(there is nothing to overwrite) and imports are atomic for the valid
+rows, capped at 20,000 rows and `admin.max_import_size`. The same
+service backs `yonder domain-allow add|import|remove|list`.
+
+**The allowlist and `domain_blocks` are mutually exclusive.** Under an
+allowlist every non-listed domain is already fully defederated, so
+block rows could never take effect — running both is an ambiguous
+configuration and is rejected:
+
+- at startup, `serve`/`worker` exit with a validation error while any
+  `domain_blocks` row exists and an allowlist is active (either
+  source);
+- `domain-block` writes (API and CLI, create and import) are refused
+  with `422` while an allowlist is active;
+- `domain-allow` writes (API and CLI, create and import) are refused
+  with `422` while any `domain_blocks` row exists.
+
+If an operator creates the conflict by editing config (typically adding
+`federation.allowed_instances` while blocks already exist), `serve` and
+`worker` will refuse to boot. Recovery is to remove either side: edit the
+config and/or use `yonder domain-block remove` or `yonder domain-allow
+remove`. The removal commands deliberately use the CLI's DB-only startup
+path, so they still run while the federation runtime cannot be built;
+write commands keep the full consistency checks.
+
+### Enforcement map (allowlist)
+
+| Path | Mechanism |
+|---|---|
+| Inbound activities | `activitypub/inbox.rs` rejects non-allowed domains at the edge (live check). |
+| Outbound fan-out | `ApCore.allowed` → pubby `allowed_instances`; refreshed on every allow/block write (`blocks::refresh_blocked`). |
+| Delivery | `FederationDelivery` marks rows `failed` for non-allowed domains at send time. |
+| Webmentions | inbound edge + worker re-check treat non-allowed source domains as blocked. |
+| Peers | `GET /api/v1/instance/peers` shrinks to the allowed domains. |
+| Remote network discovery | `social/follows.rs` drops URIs on non-allowed domains. |
+| Search | text/account/status/hashtag results exclude non-allowed remote domains; URL/FQN lookup neither returns cached rows nor fetches them. |
+
+Like the block checks, the per-request allowlist checks are live
+queries; `ApCore.allowed` is a per-process snapshot refreshed in the
+process handling the write (the same snapshot caveat as
+`ApCore.blocked` applies to a separately running worker).
 
 ## Audit log
 

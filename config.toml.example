@@ -202,6 +202,14 @@ remote_activity_retention_days = 30
 # servers render converted types as title+link without the body. Every
 # other host receives the canonical document. Case-insensitive.
 # mastodon_note_software = ["mastodon", "fedibird", "hometown", "catodon", "ecko"]
+# Federation allowlist: when any entry is set here (or rows exist in
+# the `domain_allows` table, manageable over the admin API/CLI/CSV),
+# the instance federates ONLY with the listed servers and treats every
+# other instance as blocked. Mutually exclusive with domain blocks —
+# the server refuses to start while both are configured. Entries set here
+# are enforced but do not appear in the admin/CLI list or CSV export, which
+# expose only the mutable domain_allows table.
+# allowed_instances = ["friend.example", "neighbor.example"]
 # 5-field cron for the delivery-ledger reconciler — re-enqueues
 # `deliveries` rows still pending past next_attempt_at (lost queue
 # jobs). Set to "" to disable.

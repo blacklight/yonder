@@ -67,6 +67,20 @@ yonder domain-block import <PATH> [--overwrite] [--yes]
 yonder domain-block remove <DOMAIN> [--yes]
 yonder domain-block list [--limit N]
 
+yonder domain-allow add <DOMAIN> [--yes]
+                                  # allowlist mode: every non-listed
+                                  # instance is treated as blocked;
+                                  # mutually exclusive with domain-block
+yonder domain-allow import <PATH> [--yes]
+                                  # Mastodon `#domain` CSV, unprefixed
+                                  # `domain` headers or headerless lists;
+                                  # existing entries are skipped
+yonder domain-allow remove <DOMAIN> [--yes]
+yonder domain-allow list [--limit N]
+                                  # table rows only; config-sourced
+                                  # federation.allowed_instances entries
+                                  # are enforced but not listed/exported
+
 yonder relay add <INBOX_URL>
 yonder relay authorize <ID>
 yonder relay remove <ID> [--yes]
@@ -134,7 +148,8 @@ whether federation and the in-process worker are on. It bypasses
 - **Destructive commands** (`user delete`, `disable-2fa`,
   `domain-block remove`, `domain-block add --severity suspend`,
   `domain-block import` when the file contains suspend rows or
-  `--overwrite` is passed, `relay remove`, `frontend remove`) prompt
+  `--overwrite` is passed, `domain-allow add`, `domain-allow import`,
+  `domain-allow remove`, `relay remove`, `frontend remove`) prompt
   on a TTY; without
   `--yes` and a TTY they refuse before mutating (exit 4).
 - **`--actor`** is audit attribution, not authorization — the CLI
@@ -144,6 +159,9 @@ whether federation and the in-process worker are on. It bypasses
 - **`run-job --inline`** executes production handlers in-process,
   bypassing worker retry/dead-letter accounting.
 - **Running servers don't see CLI writes.** Overlay changes apply on
-  the server's next reload/restart, and `domain-block` writes
-  refresh only the CLI process's blocked-domain snapshot — a running
-  server needs the admin API (which refreshes it live) or a restart.
+  the server's next reload/restart, and `domain-block`/`domain-allow`
+  writes refresh only the CLI process's moderation snapshots — a running
+  server needs the admin API (which refreshes them live) or a restart.
+  `domain-block remove` and `domain-allow remove` use the DB-only startup
+  path, so either side of an allowlist/blocklist conflict can still be
+  removed when `serve` refuses to boot.

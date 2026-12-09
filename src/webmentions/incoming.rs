@@ -77,11 +77,12 @@ pub async fn receive(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default();
-    match crate::moderation::blocks::is_suspended(&state.db, &source_host).await {
+    match crate::activitypub::moderation::is_blocked(&state.db, &state.config(), &source_host).await
+    {
         Ok(true) => return StatusCode::FORBIDDEN.into_response(),
         Ok(false) => {}
         Err(e) => {
-            tracing::warn!(error = %e, "domain suspension check failed");
+            tracing::warn!(error = %e, "domain moderation check failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
@@ -137,8 +138,8 @@ impl JobHandler for IncomingJob {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
-        if crate::moderation::blocks::is_suspended(&ctx.db, &source_host).await? {
-            tracing::info!(source, "dropping webmention from suspended domain");
+        if crate::activitypub::moderation::is_blocked(&ctx.db, &ctx.config, &source_host).await? {
+            tracing::info!(source, "dropping webmention from blocked domain");
             return Ok(());
         }
 

@@ -470,15 +470,20 @@ fn actor_config(
 
 /// Shared `HandlerOptions` for every local handler. `stats` is only set
 /// on the instance handler (per-user nodeinfo would leak counts).
+/// `blocked` is the suspended-domain snapshot; `allowed` is the
+/// federation allowlist snapshot (`None` when allowlist mode is off —
+/// pubby treats a non-empty allowlist as "block everything else").
 pub fn handler_options(
     config: &Config,
     doc_cache: &Arc<DocumentCache>,
     blocked: Vec<String>,
+    allowed: Option<Vec<String>>,
     stats: Option<pubby_sdk::handlers::NodeInfoStatsFn>,
 ) -> HandlerOptions {
     HandlerOptions {
         local_base_urls: vec![super::federation_base_url(config)],
         blocked_instances: Some(blocked),
+        allowed_instances: allowed,
         strict_attribution: true,
         // Deliberate (confirmed): auto-authorize every QuoteRequest —
         // Mastodon's default; per-user consent is a later epic.

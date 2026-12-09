@@ -1342,6 +1342,19 @@ async fn mock_collection(
             "type": "OrderedCollectionPage",
             "orderedItems": [format!("{b}/users/dave")],
         }),
+        "gwen-followers" => json!({
+            "id": format!("{b}/collections/{name}"),
+            "type": "OrderedCollection",
+            "totalItems": 3,
+            "first": {
+                "type": "OrderedCollectionPage",
+                "orderedItems": [
+                    format!("{b}/users/dave"),
+                    "https://friend.example/users/pal",
+                    "https://stranger.example/users/mallory",
+                ],
+            },
+        }),
         _ => json!({
             "id": format!("{b}/collections/{name}"),
             "type": "OrderedCollection",
@@ -1592,6 +1605,69 @@ async fn remote_network_listings_sync_from_remote_collections() {
         .await
         .unwrap();
     assert_eq!(erin_posts, 1);
+}
+
+/// Under an active allowlist, remote-network sync drops collection
+/// members on non-listed domains before resolving or storing them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_network_sync_filters_non_allowlisted_members() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let (base, _) = mock_remote().await;
+    let gwen = format!("{base}/users/gwen");
+    let gwen_id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox)          VALUES ('localhost', 'gwen', $1, $1, '') RETURNING id",
+    )
+    .bind(&gwen)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    // Pre-create the allowed external member so the sync does not need
+    // network access to friend.example; the stranger must be filtered
+    // before any resolution is even attempted.
+    sqlx::query(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox)          VALUES ('friend.example', 'pal', 'https://friend.example/users/pal',                  'https://friend.example/@pal', '')",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    // `localhost` covers the loopback mock itself; friend.example is an
+    // allowed member, stranger.example is not.
+    sqlx::query("INSERT INTO domain_allows (domain) VALUES ('localhost'), ('friend.example')")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let sync = social::jobs::RemoteNetworkSyncJob::new(env.state.ap.as_ref().unwrap().clone());
+    sync.run(
+        &job_ctx(&env.state),
+        &json!({"account_id": gwen_id, "direction": "followers"}),
+    )
+    .await
+    .unwrap();
+
+    let members: Vec<String> = sqlx::query_scalar(
+        "SELECT a.actor_id FROM remote_network_edges e          JOIN accounts a ON a.id = e.member_account_id          WHERE e.account_id = $1 AND e.direction = 'followers' ORDER BY e.position",
+    )
+    .bind(gwen_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        members,
+        vec![
+            format!("{base}/users/dave"),
+            "https://friend.example/users/pal".to_string(),
+        ]
+    );
+    let stranger_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM accounts WHERE domain = 'stranger.example'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stranger_rows, 0);
 }
 
 /// A remote account whose instance is unreachable degrades cleanly:

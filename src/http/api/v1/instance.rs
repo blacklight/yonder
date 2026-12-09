@@ -13,13 +13,15 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
+use sha2::Digest;
 use sqlx::PgPool;
 
 use crate::{config::RegistrationMode, http::AppState, Error, Result};
 
-/// TTL for the cached `peers` domain list — the union scan is likewise
-/// expensive, and the listing doesn't need to reflect accounts that
-/// arrived seconds ago.
+/// TTL for the cached `peers` domain list — the union scan is expensive,
+/// and the listing doesn't need to reflect accounts that arrived seconds
+/// ago. The cache key carries a moderation-state fingerprint, so allowlist
+/// and blocklist changes open a fresh entry instead of waiting out this TTL.
 const PEERS_TTL: Duration = Duration::from_secs(300);
 
 /// Serve `key` from Redis via single-flight `get_or_load`, running
@@ -51,11 +53,14 @@ where
 }
 
 /// Run the peers union query directly (cache miss or Redis down).
-async fn load_peers(db: &PgPool) -> Result<Vec<String>> {
+/// `allowed` is the federation allowlist when it is active — the
+/// listing shrinks to those domains so non-federated names don't
+/// leak through the public surface.
+async fn load_peers(db: &PgPool, allowed: Option<&[String]>) -> Result<Vec<String>> {
     // Only established remote actors contribute domains — unfetched
     // stubs for phantom hosts stay out of the public peer list.
     let established = crate::activitypub::storage::established_remote_clause("accounts");
-    sqlx::query_scalar::<_, String>(&format!(
+    let mut domains = sqlx::query_scalar::<_, String>(&format!(
         "SELECT DISTINCT d FROM ( \
              SELECT domain AS d FROM accounts \
              WHERE domain IS NOT NULL AND {established} \
@@ -73,8 +78,32 @@ async fn load_peers(db: &PgPool) -> Result<Vec<String>> {
          ORDER BY d",
     ))
     .fetch_all(db)
-    .await
-    .map_err(Into::into)
+    .await?;
+    if let Some(allowed) = allowed {
+        domains.retain(|d| allowed.iter().any(|a| a.eq_ignore_ascii_case(d)));
+    }
+    Ok(domains)
+}
+
+/// Cache key inputs for the peers listing: the effective allowlist (also
+/// needed by the loader) plus every block row's domain/severity. Hashing
+/// the pair keeps `instance:peers` coherent without explicit invalidation,
+/// including across processes and direct SQL writes.
+async fn peers_cache_key(
+    db: &PgPool,
+    config: &crate::config::Config,
+) -> Result<(String, Option<Vec<String>>)> {
+    let allowed = crate::moderation::allowlist::effective(db, config).await?;
+    let block_state: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(domain || ':' || severity, ',' ORDER BY domain), '') \
+         FROM domain_blocks",
+    )
+    .fetch_one(db)
+    .await?;
+    let fingerprint = format!("allow={}\nblocks={block_state}", allowed.join(","));
+    let digest = hex::encode(sha2::Sha256::digest(fingerprint.as_bytes()));
+    let allowed = (!allowed.is_empty()).then_some(allowed);
+    Ok((format!("instance:peers:{digest}"), allowed))
 }
 
 /// `(user_count, status_count, domain_count)` for `instance.stats`.
@@ -320,8 +349,10 @@ pub async fn extended_description(State(state): State<Arc<AppState>>) -> Result<
 /// of (Mastodon-compatible): remote account domains ∪ delivery
 /// targets ∪ configured relays, minus silence/suspend-blocked
 /// domains — Mastodon's `Instance.searchable` semantics keep
-/// moderated names from leaking through the listing. Gated by
-/// `instance.peers_api_enabled` — off means 404.
+/// moderated names from leaking through the listing. Under an active
+/// federation allowlist the listing shrinks to the allowed domains
+/// for the same reason. Gated by `instance.peers_api_enabled` — off
+/// means 404.
 #[utoipa::path(
     get,
     path = "/api/v1/instance/peers",
@@ -335,8 +366,10 @@ pub async fn peers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<String
     if !state.config().instance.peers_api_enabled {
         return Err(Error::NotFound("peers".into()));
     }
-    let domains = cached_query(&state, "instance:peers", PEERS_TTL, |db| async move {
-        load_peers(&db).await
+    let (cache_key, allowed) = peers_cache_key(&state.db, &state.config()).await?;
+    let domains = cached_query(&state, &cache_key, PEERS_TTL, |db| {
+        let allowed = allowed.clone();
+        async move { load_peers(&db, allowed.as_deref()).await }
     })
     .await?;
     Ok(Json(domains))

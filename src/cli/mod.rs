@@ -3,7 +3,8 @@
 //! One binary, subcommand-driven: `serve` (default — HTTP plus the
 //! optional in-process worker), `worker` (standalone queue drain +
 //! scheduler), `migrate`, `config`, `instance`, `run-job`, `user`,
-//! `domain-block`, `relay`, `emoji`, `frontend`, `webpush` and `openapi` —
+//! `domain-block`, `domain-allow`, `relay`, `emoji`, `frontend`,
+//! `webpush` and `openapi` —
 //! thin adapters over the same service functions the HTTP API uses.
 //!
 //! Output contract: `--json` prints exactly one JSON value on
@@ -14,6 +15,7 @@
 pub mod config;
 pub mod confirm;
 pub mod context;
+pub mod domain_allow;
 pub mod domain_block;
 pub mod emoji;
 pub mod exit;
@@ -100,6 +102,12 @@ pub enum Command {
         #[command(subcommand)]
         command: domain_block::DomainBlockCommand,
     },
+    /// Manage the federation allowlist (mutually exclusive with
+    /// domain blocks).
+    DomainAllow {
+        #[command(subcommand)]
+        command: domain_allow::DomainAllowCommand,
+    },
     /// Manage ActivityPub relays.
     Relay {
         #[command(subcommand)]
@@ -159,6 +167,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::RunJob { job } => jobs::dispatch(path, job, &out).await,
         Command::User { command } => user::run(path, command, &out, actor).await,
         Command::DomainBlock { command } => domain_block::run(path, command, &out, actor).await,
+        Command::DomainAllow { command } => domain_allow::run(path, command, &out, actor).await,
         Command::Relay { command } => relay::run(path, command, &out, actor).await,
         Command::Emoji { command } => emoji::run(path, command, &out, actor).await,
         Command::Frontend { command } => frontend::run(path, command, &out).await,

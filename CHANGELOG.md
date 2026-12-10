@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- `activitypub`: Deliver a delivery-time `Note` variant of eligible group
+  `Page`/`Article`/`Event` objects to Mastodon-family servers, folding the
+  title into the body so converted objects no longer federate as empty
+  title-and-link stubs.
+  ([`0050de5`](https://git.platypush.tech/blacklight/yonder/commit/0050de5676786274b0023582ca840d2eaad1f5e4))
+- Add a federation allowlist: when active, Yonder federates only with the
+  listed servers. Entries can be managed through the admin API, CSV
+  import/export, and `yonder domain-allow`, and are enforced across inbox,
+  delivery, peers, follows, webmentions, and search
+  ([#9](https://git.platypush.tech/blacklight/yonder/issues/9)).
+  ([`e6cf9f2`](https://git.platypush.tech/blacklight/yonder/commit/e6cf9f2505a3ae5c1c0b03c93e67a42b08381326))
+
+### Fixed
+
+- `activitypub`: Include the full body in ActivityPub summaries for
+  converted objects and populate canonical group `Page` summaries, so
+  Mastodon-family servers no longer render truncated or empty previews.
+  ([`7ad40bd`](https://git.platypush.tech/blacklight/yonder/commit/7ad40bdb334c62b639038719d60b2d4388fba40e),
+  [`2fb7f51`](https://git.platypush.tech/blacklight/yonder/commit/2fb7f51f27f27a373a89875f8cbc0cb33999a21f))
+
+### Changed
+
+- `docs`: Expand the README with features introduced in the last two
+  releases.
+  ([`5d30f4f`](https://git.platypush.tech/blacklight/yonder/commit/5d30f4f4493f24c3ca7159c6d210aca02106ad60))
+
 ## 1.1.0
 
 ### Added

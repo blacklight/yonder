@@ -326,4 +326,9 @@ async function copyCalendar() {
 .events-page__sentinel {
   height: 1px;
 }
+@media (max-width: 767px) {
+  .events-page .status-card {
+    margin: 0 calc(-2 * var(--space-4));
+  }
+}
 </style>

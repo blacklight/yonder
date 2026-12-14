@@ -725,6 +725,11 @@ function removeInvitee(id: string) {
 .event__field--grow {
   flex: 2;
 }
+@media (max-width: 767px) {
+  .event__row {
+    flex-direction: column;
+  }
+}
 .event__field input,
 .event__field select {
   padding: var(--space-2);

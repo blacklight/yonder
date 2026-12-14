@@ -991,11 +991,6 @@ async function onReact(emoji: string) {
   border-bottom: 1px solid var(--border-dim);
   cursor: pointer;
 }
-@media (max-width: 767px) {
-  .status-card {
-    margin: 0 calc(-2 * var(--space-4));
-  }
-}
 .status-card button,
 .status-card .status-card__reply {
   cursor: auto;

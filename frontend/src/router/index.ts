@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from "vue-router";
+import type { RouterScrollBehavior } from "vue-router";
 import { i18n } from "@/i18n";
 import { clearRobotsNoindex } from "@/utils/robots";
 import { useAuthStore } from "@/stores/auth";
@@ -24,8 +25,19 @@ async function requireEventsEnabled() {
   return instance.eventsEnabled ? true : { name: "home" };
 }
 
+export const scrollBehavior: RouterScrollBehavior = (
+  to,
+  _from,
+  savedPosition,
+) => {
+  if (savedPosition) return savedPosition;
+  if (to.hash) return { el: to.hash };
+  return { left: 0, top: 0 };
+};
+
 export const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior,
   routes: [
     { path: "/", name: "home", component: HomePage },
     {

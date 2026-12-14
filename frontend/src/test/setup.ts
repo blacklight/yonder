@@ -26,6 +26,11 @@ const session = createFakeStorage();
 vi.stubGlobal("localStorage", local);
 vi.stubGlobal("sessionStorage", session);
 
+Object.defineProperty(window, "scrollTo", {
+  writable: true,
+  value: vi.fn(),
+});
+
 Object.defineProperty(window, "matchMedia", {
   writable: true,
   value: vi.fn((query: string) => ({

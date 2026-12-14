@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { router } from "./index";
+import { router, scrollBehavior } from "./index";
 import { useAuthStore } from "@/stores/auth";
 import { getInstance } from "@/api/instance";
 
@@ -192,5 +192,43 @@ describe("group routes", () => {
     expect(router.resolve("/groups/42").name).toBe("group");
     // Numeric handles still belong to the pre-existing account route.
     expect(router.resolve("/@123").name).toBe("profile-acct");
+  });
+});
+
+describe("scroll behavior", () => {
+  it("restores the browser history position when one exists", () => {
+    const saved = { left: 12, top: 345 };
+    expect(scrollBehavior({ hash: "" } as never, {} as never, saved)).toBe(
+      saved,
+    );
+  });
+
+  it("prefers the saved history position over a hash target", () => {
+    const saved = { left: 0, top: 200 };
+    expect(
+      scrollBehavior({ hash: "#reply" } as never, {} as never, saved),
+    ).toBe(saved);
+  });
+
+  it("scrolls to a hash target on a fresh navigation", () => {
+    expect(
+      scrollBehavior({ hash: "#reply" } as never, {} as never, null),
+    ).toEqual({ el: "#reply" });
+  });
+
+  it("resets to the top-left corner on a fresh navigation", () => {
+    expect(scrollBehavior({ hash: "" } as never, {} as never, null)).toEqual({
+      left: 0,
+      top: 0,
+    });
+  });
+
+  it("is wired into router navigations", async () => {
+    const spy = vi.mocked(window.scrollTo);
+    spy.mockClear();
+    await router.push("/search?scroll-test=1");
+    await vi.waitFor(() => {
+      expect(spy).toHaveBeenCalledWith({ left: 0, top: 0 });
+    });
   });
 });

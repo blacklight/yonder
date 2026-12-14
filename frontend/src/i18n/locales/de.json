@@ -33,6 +33,7 @@
     "profile": "Profil",
     "notifications": "Mitteilungen",
     "security": "Konto & Sicherheit",
+    "filters": "Filter",
     "moderation": "Moderation",
     "tokens": "API-Tokens",
     "invites": "Einladungslinks",
@@ -290,6 +291,56 @@
         "follower": "Meinen Followern",
         "none": "Niemandem"
       }
+    }
+  },
+  "settingsFilters": {
+    "title": "Filter",
+    "hint": "Beiträge mit bestimmten Wörtern oder Hashtags in den von dir gewählten Timelines ausblenden.",
+    "groupCreate": "Neuer Filter",
+    "groupList": "Deine Filter",
+    "create": "Filter hinzufügen",
+    "edit": "Bearbeiten",
+    "save": "Speichern",
+    "cancel": "Abbrechen",
+    "delete": "Löschen",
+    "confirmDelete": "Löschen bestätigen?",
+    "empty": "Noch keine Filter.",
+    "expired": "Abgelaufen",
+    "expiresOn": "läuft {when} ab",
+    "expiredOn": "abgelaufen {when}",
+    "neverExpires": "läuft nie ab",
+    "form": {
+      "title": "Titel",
+      "titlePlaceholder": "z. B. Spoiler",
+      "context": "Gilt in",
+      "action": "Aktion",
+      "expires": "Läuft ab",
+      "errorTitle": "Gib dem Filter einen Titel.",
+      "errorContext": "Wähle mindestens einen Kontext."
+    },
+    "expires": {
+      "never": "Nie",
+      "days": "1 Tag | {n} Tage",
+      "keep": "Behalten ({when})"
+    },
+    "contexts": {
+      "home": "Start",
+      "notifications": "Benachrichtigungen",
+      "public": "Öffentliche Timelines",
+      "thread": "Threads",
+      "account": "Profile"
+    },
+    "actions": {
+      "warn": "Warnen",
+      "blur": "Verwischen",
+      "hide": "Ausblenden"
+    },
+    "keywords": {
+      "add": "Wort hinzufügen",
+      "wholeWord": "Ganzes Wort",
+      "remove": "Wort entfernen",
+      "empty": "Noch keine Wörter.",
+      "placeholder": "Wort oder #Hashtag"
     }
   },
   "settingsModeration": {

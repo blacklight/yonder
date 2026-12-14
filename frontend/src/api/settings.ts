@@ -96,6 +96,16 @@ export function deleteFilterKeyword(id: string): Promise<unknown> {
     method: "DELETE",
   });
 }
+export function updateFilterKeyword(
+  id: string,
+  wholeWord: boolean,
+): Promise<FilterKeyword> {
+  return request<FilterKeyword>({
+    path: `/api/v2/filters/keywords/${encodeURIComponent(id)}`,
+    method: "PUT",
+    body: { whole_word: wholeWord },
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Security: sessions, tokens, 2FA, OAuth apps

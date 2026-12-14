@@ -33,6 +33,7 @@
     "profile": "الملف الشخصي",
     "notifications": "التنبيهات",
     "security": "الحساب والأمان",
+    "filters": "الفلاتر",
     "moderation": "الإشراف",
     "tokens": "رموز API",
     "invites": "روابط الدعوة",
@@ -290,6 +291,56 @@
         "follower": "متابعيّ",
         "none": "لا أحد"
       }
+    }
+  },
+  "settingsFilters": {
+    "title": "الفلاتر",
+    "hint": "إخفاء المنشورات التي تحتوي على كلمات أو وسوم معينة في الخيوط الزمنية التي تختارها.",
+    "groupCreate": "فلتر جديد",
+    "groupList": "فلاترك",
+    "create": "إضافة فلتر",
+    "edit": "تعديل",
+    "save": "حفظ",
+    "cancel": "إلغاء",
+    "delete": "حذف",
+    "confirmDelete": "تأكيد الحذف؟",
+    "empty": "لا توجد فلاتر بعد.",
+    "expired": "منتهٍ",
+    "expiresOn": "ينتهي {when}",
+    "expiredOn": "انتهى {when}",
+    "neverExpires": "لا ينتهي أبدًا",
+    "form": {
+      "title": "العنوان",
+      "titlePlaceholder": "مثال: مكشوف",
+      "context": "يُطبَّق في",
+      "action": "الإجراء",
+      "expires": "الانتهاء",
+      "errorTitle": "أعطِ الفلتر عنوانًا.",
+      "errorContext": "اختر سياقًا واحدًا على الأقل."
+    },
+    "expires": {
+      "never": "أبدًا",
+      "days": "يوم واحد | {n} يوم",
+      "keep": "الإبقاء ({when})"
+    },
+    "contexts": {
+      "home": "الرئيسية",
+      "notifications": "الإشعارات",
+      "public": "الخيوط الزمنية العامة",
+      "thread": "المحادثات",
+      "account": "الملفات الشخصية"
+    },
+    "actions": {
+      "warn": "تحذير",
+      "blur": "تشويش",
+      "hide": "إخفاء"
+    },
+    "keywords": {
+      "add": "إضافة كلمة",
+      "wholeWord": "كلمة كاملة",
+      "remove": "إزالة الكلمة",
+      "empty": "لا توجد كلمات بعد.",
+      "placeholder": "كلمة أو #وسم"
     }
   },
   "settingsModeration": {

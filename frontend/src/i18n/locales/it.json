@@ -33,6 +33,7 @@
     "profile": "Profilo",
     "notifications": "Notifiche",
     "security": "Account e sicurezza",
+    "filters": "Filtri",
     "moderation": "Moderazione",
     "tokens": "Token API",
     "invites": "Link d'invito",
@@ -290,6 +291,56 @@
         "follower": "I miei follower",
         "none": "Nessuno"
       }
+    }
+  },
+  "settingsFilters": {
+    "title": "Filtri",
+    "hint": "Nasconde i post contenenti determinate parole o hashtag nelle timeline che scegli.",
+    "groupCreate": "Nuovo filtro",
+    "groupList": "I tuoi filtri",
+    "create": "Aggiungi filtro",
+    "edit": "Modifica",
+    "save": "Salva",
+    "cancel": "Annulla",
+    "delete": "Elimina",
+    "confirmDelete": "Confermi l'eliminazione?",
+    "empty": "Ancora nessun filtro.",
+    "expired": "Scaduto",
+    "expiresOn": "scade {when}",
+    "expiredOn": "scaduto {when}",
+    "neverExpires": "non scade mai",
+    "form": {
+      "title": "Titolo",
+      "titlePlaceholder": "es. Spoiler",
+      "context": "Si applica in",
+      "action": "Azione",
+      "expires": "Scadenza",
+      "errorTitle": "Dai un titolo al filtro.",
+      "errorContext": "Scegli almeno un contesto."
+    },
+    "expires": {
+      "never": "Mai",
+      "days": "1 giorno | {n} giorni",
+      "keep": "Mantieni ({when})"
+    },
+    "contexts": {
+      "home": "Home",
+      "notifications": "Notifiche",
+      "public": "Timeline pubbliche",
+      "thread": "Thread",
+      "account": "Profili"
+    },
+    "actions": {
+      "warn": "Avvisa",
+      "blur": "Sfoca",
+      "hide": "Nascondi"
+    },
+    "keywords": {
+      "add": "Aggiungi parola",
+      "wholeWord": "Parola intera",
+      "remove": "Rimuovi parola",
+      "empty": "Ancora nessuna parola.",
+      "placeholder": "parola o #hashtag"
     }
   },
   "settingsModeration": {

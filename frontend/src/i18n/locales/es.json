@@ -33,6 +33,7 @@
     "profile": "Perfil",
     "notifications": "Notificaciones",
     "security": "Cuenta y seguridad",
+    "filters": "Filtros",
     "moderation": "Moderación",
     "tokens": "Tokens de API",
     "invites": "Enlaces de invitación",
@@ -290,6 +291,56 @@
         "follower": "Mis seguidores",
         "none": "Nadie"
       }
+    }
+  },
+  "settingsFilters": {
+    "title": "Filtros",
+    "hint": "Oculta las publicaciones que contienen ciertas palabras o hashtags en los cronológicos que elijas.",
+    "groupCreate": "Nuevo filtro",
+    "groupList": "Tus filtros",
+    "create": "Añadir filtro",
+    "edit": "Editar",
+    "save": "Guardar",
+    "cancel": "Cancelar",
+    "delete": "Eliminar",
+    "confirmDelete": "¿Confirmar eliminación?",
+    "empty": "Todavía no hay filtros.",
+    "expired": "Caducado",
+    "expiresOn": "caduca {when}",
+    "expiredOn": "caducó {when}",
+    "neverExpires": "no caduca nunca",
+    "form": {
+      "title": "Título",
+      "titlePlaceholder": "p. ej. Spoilers",
+      "context": "Se aplica en",
+      "action": "Acción",
+      "expires": "Caducidad",
+      "errorTitle": "Ponle un título al filtro.",
+      "errorContext": "Elige al menos un contexto."
+    },
+    "expires": {
+      "never": "Nunca",
+      "days": "1 día | {n} días",
+      "keep": "Mantener ({when})"
+    },
+    "contexts": {
+      "home": "Inicio",
+      "notifications": "Notificaciones",
+      "public": "Cronológicos públicos",
+      "thread": "Hilos",
+      "account": "Perfiles"
+    },
+    "actions": {
+      "warn": "Avisar",
+      "blur": "Difuminar",
+      "hide": "Ocultar"
+    },
+    "keywords": {
+      "add": "Añadir palabra",
+      "wholeWord": "Palabra completa",
+      "remove": "Quitar palabra",
+      "empty": "Todavía no hay palabras.",
+      "placeholder": "palabra o #hashtag"
     }
   },
   "settingsModeration": {

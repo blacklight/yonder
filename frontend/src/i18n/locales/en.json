@@ -33,6 +33,7 @@
     "profile": "Profile",
     "notifications": "Notifications",
     "security": "Account & security",
+    "filters": "Filters",
     "moderation": "Moderation",
     "tokens": "API tokens",
     "invites": "Invite links",
@@ -290,6 +291,56 @@
         "follower": "My followers",
         "none": "No one"
       }
+    }
+  },
+  "settingsFilters": {
+    "title": "Filters",
+    "hint": "Hide posts containing certain words or hashtags in the timelines you choose.",
+    "groupCreate": "New filter",
+    "groupList": "Your filters",
+    "create": "Add filter",
+    "edit": "Edit",
+    "save": "Save",
+    "cancel": "Cancel",
+    "delete": "Delete",
+    "confirmDelete": "Confirm delete?",
+    "empty": "No filters yet.",
+    "expired": "Expired",
+    "expiresOn": "expires {when}",
+    "expiredOn": "expired {when}",
+    "neverExpires": "never expires",
+    "form": {
+      "title": "Title",
+      "titlePlaceholder": "e.g. Spoilers",
+      "context": "Applies in",
+      "action": "Action",
+      "expires": "Expires",
+      "errorTitle": "Give the filter a title.",
+      "errorContext": "Pick at least one context."
+    },
+    "expires": {
+      "never": "Never",
+      "days": "1 day | {n} days",
+      "keep": "Keep ({when})"
+    },
+    "contexts": {
+      "home": "Home",
+      "notifications": "Notifications",
+      "public": "Public timelines",
+      "thread": "Threads",
+      "account": "Profiles"
+    },
+    "actions": {
+      "warn": "Warn",
+      "blur": "Blur",
+      "hide": "Hide"
+    },
+    "keywords": {
+      "add": "Add keyword",
+      "wholeWord": "Whole word",
+      "remove": "Remove keyword",
+      "empty": "No keywords yet.",
+      "placeholder": "word or #hashtag"
     }
   },
   "settingsModeration": {

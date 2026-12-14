@@ -37,6 +37,11 @@ export const stubRoutes: RouteRecordRaw[] = [
     component: stub,
   },
   {
+    path: "/settings/filters",
+    name: "settings-filters",
+    component: stub,
+  },
+  {
     path: "/settings/tokens",
     name: "settings-tokens",
     component: stub,

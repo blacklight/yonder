@@ -487,6 +487,12 @@ export const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: "/settings/filters",
+      name: "settings-filters",
+      component: () => import("@/pages/settings/FiltersSettingsPage.vue"),
+      meta: { requiresAuth: true },
+    },
+    {
       path: "/settings/tokens",
       name: "settings-tokens",
       component: () => import("@/pages/settings/TokensSettingsPage.vue"),

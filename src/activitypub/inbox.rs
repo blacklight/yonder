@@ -256,4 +256,8 @@ fn transient_key_fetch(e: &pubby_sdk::ActivityPubError) -> bool {
     let msg = e.to_string();
     msg.contains("Cannot fetch actor for key verification")
         || msg.contains("Cannot fetch expected actor for key ownership check")
+        // pubby 0.7.3: the embedded-proof path reports an unreachable
+        // claimed-actor document with its own wording — same
+        // "couldn't reach the key right now" semantics.
+        || msg.contains("Cannot fetch expected actor for embedded proof verification")
 }

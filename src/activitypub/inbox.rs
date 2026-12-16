@@ -152,6 +152,13 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
             }
         })
         .map(str::to_string);
+    // Computed before verification so rejections can name the activity
+    // in the log — the dedupe insert below reuses it.
+    let activity_id = activity
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("urn:sha256:{}", hex::encode(Sha256::digest(&body))));
     let verify = {
         let path = path.clone();
         let headers = headers.clone();
@@ -174,25 +181,20 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
             // of forgery. Enqueue unverified: the worker verifies when
             // it processes the job, and the Date is still fresh enough
             // under normal queue lag.
-            tracing::warn!(error = %e, "inbox key fetch failed at receipt; deferring verification");
+            tracing::warn!(error = %e, activity_id = %activity_id, "inbox key fetch failed at receipt; deferring verification");
             false
         }
         Err(e) => {
             // Bad signature, wrong key, stale or future Date — the
             // sender must see this: answering 202 would silently drop
             // the activity, since no remote retries a success.
-            tracing::warn!(error = %e, "inbox signature verification failed at receipt");
+            tracing::warn!(error = %e, activity_id = %activity_id, "inbox signature verification failed at receipt");
             return err(StatusCode::UNAUTHORIZED, "signature verification failed");
         }
     };
 
     // Dedupe: one `local=false` row per activity_id. Activities without
     // an `id` dedupe on their body hash.
-    let activity_id = activity
-        .get("id")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| format!("urn:sha256:{}", hex::encode(Sha256::digest(&body))));
     let activity_type = activity
         .get("type")
         .and_then(|v| v.as_str())

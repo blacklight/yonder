@@ -1,5 +1,47 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- `settings`: Add a content filters management page
+  ([`237e460`](https://git.platypush.tech/blacklight/yonder/commit/237e460c58229e542e9f4bbe75d1b274241aaa8e)).
+- `router`: Restore scroll position when navigating back and forth
+  ([`88b6a26`](https://git.platypush.tech/blacklight/yonder/commit/88b6a269f49dbaddab86cc31a7d89fcb1aa1d803)).
+
+### Fixed
+
+- `frontend`: Adjust mobile margins for events status cards
+  ([`9a8d386`](https://git.platypush.tech/blacklight/yonder/commit/9a8d3869e040e9ac2f4bab37d370b9b4eba69e50)).
+- `deps`: Upgrade pubby-sdk to 0.7.3 — forwarded activities carrying an
+  embedded proof (LD-Signature or FEP-8b32) are now accepted instead of
+  being dropped, restoring forwarded federation content
+  ([`4ef2ba1`](https://git.platypush.tech/blacklight/yonder/commit/4ef2ba1d02f658850b9ee66f9f96b1060c99af50)).
+- `activitypub`: Defer verification when a key or actor document cannot
+  be fetched at receipt, instead of rejecting the delivery permanently
+  ([`fbd9153`](https://git.platypush.tech/blacklight/yonder/commit/fbd91534506d17a6258511e8dd00fab1601e17df)).
+- `deps`: Upgrade pubby-sdk to 0.7.6 — LD-Signatures with a
+  fragment-less `creator` (the PeerTube and Wafrn signing style) are no
+  longer rejected as "not owned"; forwarded PeerTube and Wafrn content
+  is no longer dropped
+  ([`e06105b`](https://git.platypush.tech/blacklight/yonder/commit/e06105bbda06fa583bb3b1a83e9424862eebc18e)).
+- `deps`: Upgrade pubby-sdk to 0.7.7 — dual-signed activities (an
+  LD-Signature and a FEP-8b32 integrity proof on the same document, the
+  Hubzilla style) are no longer rejected
+  ([`db27bbc`](https://git.platypush.tech/blacklight/yonder/commit/db27bbcb5e17fbf9666521b8e335790e0433e6f6)).
+
+### Changed
+
+- `activitypub`: Receipt-side signature rejections and deferrals now log
+  the activity id, so retried deliveries can be correlated
+  ([`f624f28`](https://git.platypush.tech/blacklight/yonder/commit/f624f2813edbb2bd53d8d74569537458f8fdc546)).
+- `deps`: Upgrade pubby-sdk to 0.7.5 — signature verification failures
+  now name the proof creator and the claimed actor
+  ([`80adbad`](https://git.platypush.tech/blacklight/yonder/commit/80adbad195e138d1c4114feaa4d2065c0f3a7bab)).
+- `activitypub`: Capture the signed body (capped at 64 KiB) when an
+  embedded proof fails cryptographically, for offline diagnosis
+  ([`3213ed1`](https://git.platypush.tech/blacklight/yonder/commit/3213ed18d81a9292a8281c53767ba4085c08dbfd)).
+
 ## 1.1.1
 
 ### Added

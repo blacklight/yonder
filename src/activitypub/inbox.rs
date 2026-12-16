@@ -188,7 +188,27 @@ async fn handle(state: Arc<AppState>, username: Option<String>, req: Request) ->
             // Bad signature, wrong key, stale or future Date — the
             // sender must see this: answering 202 would silently drop
             // the activity, since no remote retries a success.
-            tracing::warn!(error = %e, activity_id = %activity_id, "inbox signature verification failed at receipt");
+            //
+            // Proof crypto failures ("did not verify") are the one
+            // class that can't be diagnosed from the error alone: the
+            // body isn't stored (the dedupe insert follows
+            // verification), and telling a spoof attempt from a
+            // canonicalization divergence requires the signed bytes.
+            // They are rare — capture the body for offline
+            // reproduction. It may carry non-public content; it goes
+            // to the operator's own journal only.
+            if e.to_string().contains("did not verify") {
+                const CAPTURE_LIMIT: usize = 64 * 1024;
+                let captured = String::from_utf8_lossy(&body[..body.len().min(CAPTURE_LIMIT)]);
+                tracing::warn!(
+                    error = %e,
+                    activity_id = %activity_id,
+                    captured_body = %captured,
+                    "inbox signature verification failed at receipt"
+                );
+            } else {
+                tracing::warn!(error = %e, activity_id = %activity_id, "inbox signature verification failed at receipt");
+            }
             return err(StatusCode::UNAUTHORIZED, "signature verification failed");
         }
     };

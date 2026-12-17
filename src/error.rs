@@ -336,10 +336,7 @@ mod tests {
         assert!(rendered.contains("invalid type"), "{rendered}");
         assert!(rendered.contains("expected u16"), "{rendered}");
         assert!(rendered.contains("key `port`"), "{rendered}");
-        assert!(
-            !rendered.contains("hunter2"),
-            "value leaked: {rendered}"
-        );
+        assert!(!rendered.contains("hunter2"), "value leaked: {rendered}");
     }
 
     #[test]
@@ -348,10 +345,7 @@ mod tests {
         let rendered = sanitize_config_error(&err);
         assert!(rendered.contains("invalid value"), "{rendered}");
         assert!(rendered.contains("key `port`"), "{rendered}");
-        assert!(
-            !rendered.contains("99999"),
-            "value leaked: {rendered}"
-        );
+        assert!(!rendered.contains("99999"), "value leaked: {rendered}");
     }
 
     #[test]

@@ -187,6 +187,22 @@ pub async fn list_directory(
             binds.len()
         ));
     }
+    let excluded: Vec<String> = config
+        .instance
+        .directory_excluded_domains
+        .iter()
+        .map(|d| d.to_lowercase())
+        .collect();
+    if !excluded.is_empty() {
+        // Instance-level curation, independent of moderation: the
+        // domain keeps federating, its accounts simply do not rank in
+        // the directory. NULL-safe so local accounts never match.
+        binds.push(Bind::Texts(excluded));
+        clauses.push(format!(
+            "NOT (COALESCE(a.domain, '') = ANY(${}))",
+            binds.len()
+        ));
+    }
 
     let mut alloc = |bind: Bind| {
         binds.push(bind);

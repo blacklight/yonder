@@ -115,13 +115,24 @@ async fn set_followers(db: &PgPool, username: &str, domain: Option<&str>, count:
 /// Insert a remote actor carrying a real actor document — exactly the
 /// established shape the directory is allowed to surface.
 async fn insert_remote(db: &PgPool, username: &str, followers: i32, discoverable: bool) -> i64 {
-    let actor_id = format!("https://remote.example/users/{username}");
+    insert_remote_on(db, "remote.example", username, followers, discoverable).await
+}
+
+/// Same as [`insert_remote`] but on a caller-chosen domain.
+async fn insert_remote_on(
+    db: &PgPool,
+    domain: &str,
+    username: &str,
+    followers: i32,
+    discoverable: bool,
+) -> i64 {
+    let actor_id = format!("https://{domain}/users/{username}");
     sqlx::query_scalar::<_, i64>(
         "INSERT INTO accounts ( \
              domain, username, actor_id, url, inbox, actor_data, \
              actor_type, followers_count, discoverable \
          ) VALUES ( \
-             'remote.example', $1, $2, $2, $3, $4, 'Person', $5, $6 \
+             $7, $1, $2, $2, $3, $4, 'Person', $5, $6 \
          ) RETURNING id",
     )
     .bind(username)
@@ -130,6 +141,7 @@ async fn insert_remote(db: &PgPool, username: &str, followers: i32, discoverable
     .bind(json!({"preferredUsername": username}))
     .bind(followers)
     .bind(discoverable)
+    .bind(domain)
     .fetch_one(db)
     .await
     .unwrap()
@@ -248,6 +260,23 @@ async fn local_scope_applies_instance_and_account_gates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_domains_are_excluded_from_every_scope() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.instance.directory_excluded_domains = vec!["news.example".to_string()];
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+
+    insert_remote(&env.state.db, "ada", 20, true).await;
+    insert_remote_on(&env.state.db, "news.example", "flipboard", 9000, true).await;
+
+    let (status, body, _) = get(&env.app, "/api/v1/directory").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(accts(&body), vec!["ada@remote.example".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bots_are_excluded_unless_explicitly_included() {
     let _permit = harness::acquire().await;
     let mut config = Config::default();
@@ -257,19 +286,16 @@ async fn bots_are_excluded_unless_explicitly_included() {
     };
     register(&env.app, "alice").await;
     register(&env.app, "robot").await;
-    sqlx::query(
-        "UPDATE accounts SET bot = true WHERE username = 'robot' AND domain IS NULL",
-    )
-    .execute(&env.state.db)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE accounts SET bot = true WHERE username = 'robot' AND domain IS NULL")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
 
     let (status, body, _) = get(&env.app, "/api/v1/directory?local=true").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(accts(&body), vec!["alice".to_string()]);
 
-    let (status, body, _) =
-        get(&env.app, "/api/v1/directory?local=true&exclude_bots=false").await;
+    let (status, body, _) = get(&env.app, "/api/v1/directory?local=true&exclude_bots=false").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(accts(&body).contains(&"robot".to_string()), "{body}");
 }

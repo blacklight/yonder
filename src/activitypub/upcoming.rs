@@ -23,7 +23,6 @@ use crate::http::AppState;
 use crate::posts::{self, PostContext};
 use crate::Error;
 
-use super::actors::sync_block;
 
 /// The doc-cache key — same shape pubby uses for collection routes.
 pub fn upcoming_key(username: &str) -> pubby_sdk::cache::CacheKey {
@@ -113,20 +112,21 @@ async fn serve_upcoming_inner(
     let doc = ap
         .core
         .doc_cache
-        .get_or_render(
+        .get_or_render_async(
             upcoming_key(&username),
             move || {
                 let ctx = ctx.clone();
-                sync_block(async move {
+                async move {
                     build_collection(&ctx, account_id, &actor_id)
                         .await
                         .map(Some)
                         .map_err(|e| pubby_sdk::ActivityPubError::General(e.to_string()))
-                })
+                }
             },
             None,
             None,
         )
+        .await
         .map_err(|e| Error::Internal(e.to_string()))?;
     doc.ok_or_else(|| Error::NotFound("upcoming_events".into()))
 }

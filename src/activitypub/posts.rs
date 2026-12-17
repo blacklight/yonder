@@ -1278,11 +1278,11 @@ async fn serve_object_inner(
         let cached = ap
             .core
             .doc_cache
-            .get_or_render(
+            .get_or_render_async(
                 key,
                 move || {
                     let ctx = ctx2.clone();
-                    super::actors::sync_block(async move {
+                    async move {
                         let status = posts::load_any(&ctx.db, status_id)
                             .await
                             .map_err(|e| pubby_sdk::ActivityPubError::General(e.to_string()))?;
@@ -1293,11 +1293,12 @@ async fn serve_object_inner(
                                 .map_err(|e| pubby_sdk::ActivityPubError::General(e.to_string())),
                             _ => Ok(None),
                         }
-                    })
+                    }
                 },
                 None,
                 None,
             )
+            .await
             .map_err(|e| Error::Internal(e.to_string()))?;
         return cached
             .map(|doc| (doc, true))

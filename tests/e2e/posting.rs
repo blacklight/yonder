@@ -3615,6 +3615,81 @@ async fn web_permalinks_serve_ap_documents() {
     );
 }
 
+// Regression: the document cache's single-flight used to be the
+// *blocking* `get_or_render`, called directly on tokio worker threads.
+// Concurrent requests for the same cold document pinned every worker
+// on its Condvar (30s waiter timeout) and froze the whole runtime —
+// unrelated endpoints stalled and timed-out waiters turned valid
+// public statuses into 404s. The async single-flight must keep both
+// the permalink burst and an unrelated read responsive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_cold_permalink_requests_do_not_stall_the_runtime() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let token = register(&env.app, "olga", "olga@example.com").await;
+    let (_, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&token),
+        Some(json!({"status": "freeze me", "visibility": "public"})),
+        &[],
+    )
+    .await;
+    let id = body["id"].as_str().unwrap().to_string();
+    let path = format!("{BASE}/ap/users/olga/statuses/{id}");
+
+    // More concurrent requests than worker threads: with the blocking
+    // single-flight this deadlocked the 2-worker runtime.
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let app = env.app.clone();
+        let path = path.clone();
+        tasks.push(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let resp = app
+                .oneshot(
+                    Request::get(&path)
+                        .header("accept", "application/activity+json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (resp.status(), started.elapsed())
+        }));
+    }
+
+    // An unrelated read must not queue behind the burst.
+    let probe_app = env.app.clone();
+    let probe = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let resp = probe_app
+            .oneshot(
+                Request::get("/api/v1/timelines/public?limit=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (resp.status(), started.elapsed())
+    });
+
+    for task in tasks {
+        let (status, elapsed) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "permalink after {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+    }
+    let (status, elapsed) = probe.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "public timeline stalled behind the permalink burst: {elapsed:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn orphan_cleanup_respects_scheduled_reservation() {
     let _permit = harness::acquire().await;

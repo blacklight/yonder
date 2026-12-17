@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { compactCount } from "@/utils/count";
 import { useRouter } from "vue-router";
 import {
   createGroup,
@@ -363,7 +364,11 @@ onMounted(async () => {
             </span>
           </button>
           <p class="group-card__stats">
-            {{ t("groups.members", { count: group.followers_count ?? 0 }) }}
+            {{
+              t("groups.members", {
+                count: compactCount(group.followers_count ?? 0),
+              })
+            }}
           </p>
           <div class="group-card__actions">
             <Button

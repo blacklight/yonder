@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { compactCount, fullCount } from "@/utils/count";
 import { useRoute, useRouter } from "vue-router";
 import {
   blockAccount,
@@ -1065,9 +1066,11 @@ watch([showReplies, showBoosts], () => {
               :plural="account.followers_count"
             >
               <template #count>
-                <strong class="profile__counter-num">{{
-                  account.followers_count
-                }}</strong>
+                <strong
+                  class="profile__counter-num"
+                  :title="fullCount(account.followers_count)"
+                  >{{ compactCount(account.followers_count) }}</strong
+                >
               </template>
             </i18n-t>
           </router-link>
@@ -1080,18 +1083,22 @@ watch([showReplies, showBoosts], () => {
               :plural="account.following_count"
             >
               <template #count>
-                <strong class="profile__counter-num">{{
-                  account.following_count
-                }}</strong>
+                <strong
+                  class="profile__counter-num"
+                  :title="fullCount(account.following_count)"
+                  >{{ compactCount(account.following_count) }}</strong
+                >
               </template>
             </i18n-t>
           </router-link>
           <span class="profile__counter">
             <i18n-t keypath="profile.statuses" :plural="account.statuses_count">
               <template #count>
-                <strong class="profile__counter-num">{{
-                  account.statuses_count
-                }}</strong>
+                <strong
+                  class="profile__counter-num"
+                  :title="fullCount(account.statuses_count)"
+                  >{{ compactCount(account.statuses_count) }}</strong
+                >
               </template>
             </i18n-t>
           </span>

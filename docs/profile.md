@@ -214,7 +214,8 @@ accounts ordered by `followers_count` descending (ties by descending
 account id, so the order is deterministic). It supports `offset` and
 `limit` (default 40, maximum 80) and emits offset-based `Link` headers
 with `rel="next"`/`rel="prev"`. `order=followers` is accepted as the
-only explicit ordering; any other order is a 422.
+only explicit ordering; any other order is a 422. Bot accounts are
+excluded by default; pass `exclude_bots=false` to include them.
 
 Two instance gates are independent:
 

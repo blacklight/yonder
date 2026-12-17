@@ -728,7 +728,8 @@
     "prev": "Zurück",
     "next": "Weiter",
     "page": "Seite {n}",
-    "pagination": "Seiten des Profilverzeichnisses"
+    "pagination": "Seiten des Profilverzeichnisses",
+    "excludeBots": "Bots ausschließen"
   },
   "compose": {
     "placeholder": "Was beschäftigt dich?",

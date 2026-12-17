@@ -728,7 +728,8 @@
     "prev": "Anterior",
     "next": "Siguiente",
     "page": "Página {n}",
-    "pagination": "Páginas del directorio de perfiles"
+    "pagination": "Páginas del directorio de perfiles",
+    "excludeBots": "Excluir bots"
   },
   "compose": {
     "placeholder": "¿Qué estás pensando?",

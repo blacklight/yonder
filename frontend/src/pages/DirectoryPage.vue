@@ -21,6 +21,7 @@ const instance = useInstanceStore();
 
 const scope = ref<DirectoryScope>("global");
 const pageSize = ref<number>(20);
+const excludeBots = ref(true);
 const page = ref(0);
 const accounts = ref<Account[]>([]);
 const loading = ref(true);
@@ -48,6 +49,7 @@ async function load() {
   try {
     const result = await listDirectory({
       local: scope.value === "local",
+      excludeBots: excludeBots.value,
       limit: pageSize.value,
       offset: page.value * pageSize.value,
     });
@@ -90,7 +92,7 @@ function nextPage() {
   }
 }
 
-watch(pageSize, reload);
+watch([pageSize, excludeBots], reload);
 
 onMounted(async () => {
   await instance.ensure();
@@ -120,6 +122,14 @@ onMounted(async () => {
     />
 
     <div class="directory-page__controls">
+      <label class="directory-page__control directory-page__control--check">
+        <input
+          v-model="excludeBots"
+          type="checkbox"
+          data-testid="exclude-bots"
+        />
+        <span>{{ t("directory.excludeBots") }}</span>
+      </label>
       <label class="directory-page__control">
         <span>{{ t("directory.perPage") }}</span>
         <select v-model.number="pageSize" data-testid="per-page">

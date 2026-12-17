@@ -698,7 +698,8 @@
     "prev": "Previous",
     "next": "Next",
     "page": "Page {n}",
-    "pagination": "Profile directory pages"
+    "pagination": "Profile directory pages",
+    "excludeBots": "Exclude bots"
   },
   "compose": {
     "placeholder": "What's on your mind?",

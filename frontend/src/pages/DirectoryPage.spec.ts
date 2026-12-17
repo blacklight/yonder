@@ -63,6 +63,7 @@ describe("DirectoryPage", () => {
 
     expect(listDirectory).toHaveBeenCalledWith({
       local: false,
+      excludeBots: true,
       limit: 20,
       offset: 0,
     });
@@ -122,6 +123,16 @@ describe("DirectoryPage", () => {
     await flushPromises();
 
     expect(lastCall()).toMatchObject({ limit: 10, offset: 0 });
+  });
+
+  it("excludes bots by default and includes them when untoggled", async () => {
+    const { wrapper } = mountWith(DirectoryPage);
+    await flushPromises();
+    expect(lastCall()).toMatchObject({ excludeBots: true });
+
+    await wrapper.get("[data-testid='exclude-bots']").setValue(false);
+    await flushPromises();
+    expect(lastCall()).toMatchObject({ excludeBots: false, offset: 0 });
   });
 
   it("shows empty and error states", async () => {

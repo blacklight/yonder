@@ -23,7 +23,6 @@ use crate::http::AppState;
 use crate::posts::{self, PostContext};
 use crate::Error;
 
-
 /// The doc-cache key — same shape pubby uses for collection routes.
 pub fn upcoming_key(username: &str) -> pubby_sdk::cache::CacheKey {
     pubby_sdk::cache::route_key(&["collection", username, "/collections/upcoming_events"])

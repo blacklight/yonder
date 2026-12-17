@@ -265,7 +265,8 @@ export interface paths {
      *     `search.unauthenticated_enabled`); counted against the `search`
      *     bucket at the router.
      * @description Accepted `acct` shapes: `user`, `@user`, `user@domain`,
-     *     `@user@domain`; a domain equal to `instance.domain` normalizes to
+     *     `@user@domain` (the search-only `!group@domain` sigil is rejected);
+     *     a domain equal to `instance.domain` normalizes to
      *     the bare local handle (local rows carry `domain IS NULL`).
      *
      *     Error contract the SPA relies on: malformed or missing `acct` →
@@ -899,6 +900,90 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/admin/domain_allows": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/admin/domain_allows` — all entries, newest first. */
+    get: operations["list_3"];
+    put?: never;
+    /** `POST /api/v1/admin/domain_allows` — allow `domain` (upsert). */
+    post: operations["create_2"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/admin/domain_allows/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/admin/domain_allows/export` — every entry as a
+     *     Mastodon-compatible CSV download (`#domain` header).
+     */
+    get: operations["export_csv"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/admin/domain_allows/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/admin/domain_allows/import` — bulk-import an
+     *     allowlist CSV (`file` or `data` multipart field). Mastodon's
+     *     `#domain`-headed exports, unprefixed `domain` headers and
+     *     headerless one-domain-per-line lists are accepted. Existing
+     *     entries are skipped (there is nothing to overwrite — an allow
+     *     entry has no fields beyond the domain).
+     */
+    post: operations["import_csv"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/admin/domain_allows/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/admin/domain_allows/{id}`. */
+    get: operations["show_2"];
+    put?: never;
+    post?: never;
+    /**
+     * `DELETE /api/v1/admin/domain_allows/{id}` — revoke the allow
+     *     entry. Under an active allowlist the domain becomes blocked
+     *     immediately.
+     */
+    delete: operations["delete_allow"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/admin/domain_blocks": {
     parameters: {
       query?: never;
@@ -907,10 +992,10 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/admin/domain_blocks` — all blocks, newest first. */
-    get: operations["list_3"];
+    get: operations["list_4"];
     put?: never;
     /** `POST /api/v1/admin/domain_blocks` — create or update a block. */
-    post: operations["create_2"];
+    post: operations["create_3"];
     delete?: never;
     options?: never;
     head?: never;
@@ -928,7 +1013,7 @@ export interface paths {
      * `GET /api/v1/admin/domain_blocks/export` — every block as a
      *     Mastodon-compatible CSV download.
      */
-    get: operations["export_csv"];
+    get: operations["export_csv_2"];
     put?: never;
     post?: never;
     delete?: never;
@@ -954,7 +1039,7 @@ export interface paths {
      *     Existing rows are skipped by default (Mastodon's behavior); pass
      *     `overwrite=true` to update them.
      */
-    post: operations["import_csv"];
+    post: operations["import_csv_2"];
     delete?: never;
     options?: never;
     head?: never;
@@ -969,7 +1054,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/admin/domain_blocks/{id}`. */
-    get: operations["show_2"];
+    get: operations["show_3"];
     put?: never;
     post?: never;
     /** `DELETE /api/v1/admin/domain_blocks/{id}` — lift the block. */
@@ -1030,13 +1115,13 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/admin/emojis` — local rows, optionally pack-filtered. */
-    get: operations["list_4"];
+    get: operations["list_5"];
     put?: never;
     /**
      * `POST /api/v1/admin/emojis` — multipart `file` + `shortcode`
      *     (+optional `pack_id`, `category`).
      */
-    post: operations["create_3"];
+    post: operations["create_4"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1088,7 +1173,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/admin/emojis/{id}` — one emoji. */
-    get: operations["show_3"];
+    get: operations["show_4"];
     put?: never;
     post?: never;
     /**
@@ -1115,10 +1200,10 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/admin/relays` — every relay with its state. */
-    get: operations["list_5"];
+    get: operations["list_6"];
     put?: never;
     /** `POST /api/v1/admin/relays` — add a relay; starts `pending`. */
-    post: operations["create_4"];
+    post: operations["create_5"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1312,7 +1397,7 @@ export interface paths {
      * `GET /api/v1/announcements?with_dismissed=` — empty list; there
      *     are no announcements to deliver.
      */
-    get: operations["list_6"];
+    get: operations["list_7"];
     put?: never;
     post?: never;
     delete?: never;
@@ -1523,7 +1608,24 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/custom_emojis` — enabled, picker-visible local emoji. */
-    get: operations["list_7"];
+    get: operations["list_8"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/directory": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/directory` — discoverable accounts, most-followed first. */
+    get: operations["list_directory"];
     put?: never;
     post?: never;
     delete?: never;
@@ -1619,13 +1721,13 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/featured_tags` — the caller's featured list. */
-    get: operations["list_8"];
+    get: operations["list_9"];
     put?: never;
     /**
      * `POST /api/v1/featured_tags` — feature `name` (form or JSON).
      *     Idempotent: featuring an already-featured tag is a no-op 200.
      */
-    post: operations["create_5"];
+    post: operations["create_6"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1677,13 +1779,13 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/filters` — one v1 entity per stored keyword. */
-    get: operations["list_9"];
+    get: operations["list_10"];
     put?: never;
     /**
      * `POST /api/v1/filters` — mint a v2 filter titled after the phrase
      *     with a single keyword, then answer in v1 shape.
      */
-    post: operations["create_6"];
+    post: operations["create_7"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1698,7 +1800,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/filters/{id}` — id is a `filter_keywords.id`. */
-    get: operations["show_4"];
+    get: operations["show_5"];
     /**
      * `PUT /api/v1/filters/{id}` — update the keyword's phrase/word flag
      *     and/or the parent filter's context/expiry/action.
@@ -1726,7 +1828,7 @@ export interface paths {
      * `GET /api/v1/follow_requests` — accounts with a pending request on
      *     the caller, newest first.
      */
-    get: operations["list_10"];
+    get: operations["list_11"];
     put?: never;
     post?: never;
     delete?: never;
@@ -1926,8 +2028,10 @@ export interface paths {
      *     of (Mastodon-compatible): remote account domains ∪ delivery
      *     targets ∪ configured relays, minus silence/suspend-blocked
      *     domains — Mastodon's `Instance.searchable` semantics keep
-     *     moderated names from leaking through the listing. Gated by
-     *     `instance.peers_api_enabled` — off means 404.
+     *     moderated names from leaking through the listing. Under an active
+     *     federation allowlist the listing shrinks to the allowed domains
+     *     for the same reason. Gated by `instance.peers_api_enabled` — off
+     *     means 404.
      */
     get: operations["peers"];
     put?: never;
@@ -1946,10 +2050,10 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/lists` — the caller's lists. */
-    get: operations["list_11"];
+    get: operations["list_12"];
     put?: never;
     /** `POST /api/v1/lists` — `{title, replies_policy?, exclusive?}`. */
-    post: operations["create_7"];
+    post: operations["create_8"];
     delete?: never;
     options?: never;
     head?: never;
@@ -1964,7 +2068,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/lists/{id}`. */
-    get: operations["show_5"];
+    get: operations["show_6"];
     /** `PUT /api/v1/lists/{id}` — `{title?, replies_policy?, exclusive?}`. */
     put: operations["update_4"];
     post?: never;
@@ -2052,7 +2156,7 @@ export interface paths {
      *     contract as `/api/v2/media/{id}` — the official Android app and
      *     Moshidon poll the v1 path after upload.
      */
-    get: operations["show_6"];
+    get: operations["show_7"];
     /**
      * `PUT /api/v1/media/{id}` — update `description`/`focus` (owner
      *     only); re-federates the owning status's `Update` when attached.
@@ -2094,11 +2198,11 @@ export interface paths {
      *     newest-first, `Link`-header paginated. `types[]` /
      *     `exclude_types[]` filter by notification type or Yonder alias
      *     (`all`, `likes`, `boosts`, `quotes`, `mentions`, `reports`,
-     *     `reaction`). Unrecognized names are accepted and match/exclude
+     *     `followers`, `follow_requests`, `reaction`). Unrecognized names are accepted and match/exclude
      *     nothing — Mastodon's semantics — so clients enumerating newer
      *     types (`severed_relationships`, …) don't get 422'd.
      */
-    get: operations["list_12"];
+    get: operations["list_13"];
     put?: never;
     post?: never;
     delete?: never;
@@ -2261,7 +2365,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/notifications/{id}` — one notification, owner-scoped. */
-    get: operations["show_7"];
+    get: operations["show_8"];
     put?: never;
     post?: never;
     delete?: never;
@@ -2373,7 +2477,7 @@ export interface paths {
      * `GET /api/v1/polls/{id}` — results; `voted`/`own_votes` only when
      *     authenticated.
      */
-    get: operations["show_8"];
+    get: operations["show_9"];
     put?: never;
     post?: never;
     delete?: never;
@@ -2434,7 +2538,7 @@ export interface paths {
      * `GET /api/v1/push/subscription` — the caller's current
      *     subscription; 404 when none was registered (Mastodon semantics).
      */
-    get: operations["show_9"];
+    get: operations["show_10"];
     /**
      * `PUT /api/v1/push/subscription` — update alerts/policy of the
      *     caller's current subscription (Mastodon also accepts `id` to name
@@ -2448,7 +2552,7 @@ export interface paths {
      *     Mastodon's upsert semantics; an endpoint owned by another account
      *     is re-keyed to this one.
      */
-    post: operations["create_8"];
+    post: operations["create_9"];
     /**
      * `DELETE /api/v1/push/subscription` — drop the caller's
      *     subscription(s); idempotent 200 like Mastodon.
@@ -2489,7 +2593,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/scheduled_statuses` — the caller's scheduled posts. */
-    get: operations["list_13"];
+    get: operations["list_14"];
     put?: never;
     post?: never;
     delete?: never;
@@ -2506,7 +2610,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v1/scheduled_statuses/{id}` — one scheduled post. */
-    get: operations["show_10"];
+    get: operations["show_11"];
     /**
      * `PUT /api/v1/scheduled_statuses/{id}` — reschedule; a stale earlier
      *     job is neutralized by the publish handler's due-time check.
@@ -2601,7 +2705,7 @@ export interface paths {
      * `POST /api/v1/statuses` — create. `Idempotency-Key` replays the
      *     stored result. Returns the Status (or ScheduledStatus) entity.
      */
-    post: operations["create_9"];
+    post: operations["create_10"];
     delete?: never;
     options?: never;
     head?: never;
@@ -2619,7 +2723,7 @@ export interface paths {
      * `GET /api/v1/statuses/{id}` — the Status entity, subject to
      *     `can_see` (anonymous sees public/unlisted only).
      */
-    get: operations["show_11"];
+    get: operations["show_12"];
     /** `PUT /api/v1/statuses/{id}` — owner edit; republishes `Update`. */
     put: operations["update_8"];
     post?: never;
@@ -3013,7 +3117,7 @@ export interface paths {
      * `GET /api/v1/tags/{name}` — public or authenticated. `following`
      *     is viewer-specific; `history` carries the last 7 days.
      */
-    get: operations["show_12"];
+    get: operations["show_13"];
     put?: never;
     post?: never;
     delete?: never;
@@ -3761,6 +3865,197 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/yonder/groups": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/groups` — list groups.
+     * @description The public directory scopes (`all`, `local`) only list groups that
+     *     set `discoverable`; `subscribed` and `mine` intentionally show
+     *     non-discoverable groups the viewer already has a relationship with.
+     */
+    get: operations["list_groups"];
+    put?: never;
+    /** `POST /api/v1/yonder/groups` — create a local group. */
+    post: operations["create_group"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/yonder/groups/{id}` — public group read. */
+    get: operations["show_group"];
+    put?: never;
+    post?: never;
+    /** `DELETE /api/v1/yonder/groups/{id}` — owner/admin delete. */
+    delete: operations["delete_group"];
+    options?: never;
+    head?: never;
+    /** `PATCH /api/v1/yonder/groups/{id}` — owner/moderator edit. */
+    patch: operations["update_group"];
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/avatar": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** `POST /api/v1/yonder/groups/{id}/avatar` — owner avatar upload. */
+    post: operations["upload_avatar"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/follow_requests": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/yonder/groups/{id}/follow_requests` — moderator queue. */
+    get: operations["follow_requests"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/authorize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** `POST /api/v1/yonder/groups/{id}/follow_requests/{account_id}/authorize`. */
+    post: operations["authorize_follow_request"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/follow_requests/{account_id}/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** `POST /api/v1/yonder/groups/{id}/follow_requests/{account_id}/reject`. */
+    post: operations["reject_follow_request"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/header": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** `POST /api/v1/yonder/groups/{id}/header` — owner header upload. */
+    post: operations["upload_header"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/moderators": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** `GET /api/v1/yonder/groups/{id}/moderators`. */
+    get: operations["list_moderators"];
+    put?: never;
+    /** `POST /api/v1/yonder/groups/{id}/moderators` — owner adds a moderator. */
+    post: operations["add_moderator"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/moderators/{account_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** `DELETE /api/v1/yonder/groups/{id}/moderators/{account_id}`. */
+    delete: operations["remove_moderator"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/groups/{id}/transfer": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/groups/{id}/transfer` — ownership transfer to
+     *     a live local person. Two callers: an admin (the escape hatch for a
+     *     group whose owner is remote or otherwise not locally actionable)
+     *     or the current owner themselves (a voluntary hand-off — they are
+     *     demoted to plain moderator either way). The target must be local
+     *     even for a voluntary hand-off: a deliberate transfer to a remote
+     *     account would freeze the group irreversibly — nobody local could
+     *     edit, moderate membership or even delete it — while an inherited
+     *     remote ownership is an accident an admin can still repair. (The
+     *     remote-moderator succession fallback exists to avoid tombstoning a
+     *     live community, not as an ownership model worth choosing.)
+     */
+    post: operations["transfer_ownership"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/yonder/history/messages": {
     parameters: {
       query?: never;
@@ -4084,6 +4379,24 @@ export interface paths {
     patch: operations["patch_settings"];
     trace?: never;
   };
+  "/api/v1/yonder/statuses/{id}/downvote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** `POST /api/v1/yonder/statuses/{id}/downvote`. */
+    post: operations["downvote"];
+    /** `DELETE /api/v1/yonder/statuses/{id}/downvote`. */
+    delete: operations["undownvote"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/yonder/statuses/{id}/history": {
     parameters: {
       query?: never;
@@ -4104,6 +4417,60 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/yonder/statuses/{id}/thread_subscription": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/statuses/{id}/thread_subscription` — current
+     *     state for the thread containing the status.
+     */
+    get: operations["state"];
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/statuses/{id}/thread_subscription` — follow a
+     *     thread or update the follow flags. Repeating the call is idempotent
+     *     for identical flags; omitted flags preserve the current setting.
+     */
+    post: operations["subscribe"];
+    /**
+     * `DELETE /api/v1/yonder/statuses/{id}/thread_subscription` —
+     *     unfollow. Chain-aware and idempotent: orphan-keyed duplicates go
+     *     away even when the asynchronous re-key pass has not run yet.
+     */
+    delete: operations["unsubscribe"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/threads": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/threads?scope=subscribed` — followed threads.
+     *     Every item carries the root status, the associated group when one
+     *     is known, and up to twenty of the oldest visible replies newer than
+     *     the previous read marker. Reading advances that marker as a cursor:
+     *     repeated reads drain longer backlogs in batches instead of skipping
+     *     the overflow.
+     */
+    get: operations["list_subscribed"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v2/filters": {
     parameters: {
       query?: never;
@@ -4112,13 +4479,13 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/filters` — the caller's filters, newest-first. */
-    get: operations["list_14"];
+    get: operations["list_15"];
     put?: never;
     /**
      * `POST /api/v2/filters` — create a filter with optional nested
      *     `keywords_attributes`.
      */
-    post: operations["create_10"];
+    post: operations["create_11"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4169,7 +4536,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/filters/{id}` — a single owned filter. */
-    get: operations["show_13"];
+    get: operations["show_14"];
     /** `PUT /api/v2/filters/{id}` — partial update. */
     put: operations["update_9"];
     post?: never;
@@ -4258,7 +4625,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/media/{id}` — processing status (owner only). */
-    get: operations["show_14"];
+    get: operations["show_15"];
     put?: never;
     post?: never;
     delete?: never;
@@ -4295,7 +4662,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/suggestions` — empty page. */
-    get: operations["list_15"];
+    get: operations["list_16"];
     put?: never;
     post?: never;
     delete?: never;
@@ -4352,6 +4719,17 @@ export interface components {
       redirect_uris: components["schemas"]["RedirectUrisParam"];
       scopes?: string | null;
       website?: string | null;
+    };
+    /** @description Group creation payload. */
+    CreateGroup: {
+      discoverable?: boolean;
+      display_name?: string | null;
+      downvote_policy?: string | null;
+      locked?: boolean;
+      note?: string | null;
+      posting_policy?: string | null;
+      rules?: string | null;
+      username: string;
     };
     CreateInviteParams: {
       /** @description Absolute expiry, RFC 3339 (mutually exclusive with `expires_in`). */
@@ -4476,6 +4854,16 @@ export interface components {
       description?: string | null;
       focus?: components["schemas"]["FocusSchema"] | null;
     };
+    ModeratorBody: {
+      account_id?: components["schemas"]["EntityId"] | null;
+      /**
+       * @description Free-text handle or actor URL — `user`, `@user@domain` or
+       *     `https://…` — resolved server-side, fetching the remote actor
+       *     when the search resolution gates hold. Ignored when
+       *     `account_id` is present.
+       */
+      query?: string | null;
+    };
     MoveParams: {
       /** @description `user@domain` handle or actor URI to move to. */
       acct: string;
@@ -4485,6 +4873,18 @@ export interface components {
     PasswordParams: {
       /** @description Current password. */
       password: string;
+    };
+    /** @description Group patch payload. Empty strings clear nullable text fields. */
+    PatchGroup: {
+      avatar?: string | null;
+      discoverable?: boolean | null;
+      display_name?: string | null;
+      downvote_policy?: string | null;
+      header?: string | null;
+      locked?: boolean | null;
+      note?: string | null;
+      posting_policy?: string | null;
+      rules?: string | null;
     };
     /** @description `poll` object shape. */
     PollSchema: {
@@ -4633,9 +5033,23 @@ export interface components {
       /** @description `public|unlisted|private|direct|local`. */
       visibility?: string | null;
     };
+    /**
+     * @description Subscription mutation payload. Missing booleans keep the current
+     *     value on an existing subscription and default to `true` for a new
+     *     one — the same defaults as the `thread_subscriptions` table.
+     */
+    ThreadSubscriptionBody: {
+      /** @description Add future thread replies to the follower's home timeline. */
+      in_timeline?: boolean | null;
+      /** @description Notify about future thread replies. */
+      notify?: boolean | null;
+    };
     TotpConfirmParams: {
       /** @description The 6-digit code from the authenticator app. */
       code: string;
+    };
+    TransferBody: {
+      account_id: components["schemas"]["EntityId"];
     };
     /** @description OpenAPI shape of the translate body. */
     TranslateSchema: {
@@ -6674,7 +7088,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description Array of Admin::DomainBlock */
+      /** @description Array of Admin::DomainAllow */
       200: {
         headers: {
           [name: string]: unknown;
@@ -6693,6 +7107,215 @@ export interface operations {
     };
   };
   create_2: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": unknown;
+      };
+    };
+    responses: {
+      /** @description The Admin::DomainAllow */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid domain or blocks exist */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  export_csv: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Mastodon-compatible domain allow CSV */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/csv": unknown;
+        };
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  import_csv: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** @description Multipart CSV upload: file (or data) */
+    requestBody: {
+      content: {
+        "multipart/form-data": string;
+      };
+    };
+    responses: {
+      /** @description Import counters plus row-level validation errors */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Malformed CSV or multipart body, or blocks exist */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  show_2: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The Admin::DomainAllow */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description No such allow entry */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  delete_allow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Allow entry removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description No such allow entry */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_4: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Array of Admin::DomainBlock */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  create_3: {
     parameters: {
       query?: never;
       header?: never;
@@ -6732,7 +7355,7 @@ export interface operations {
       };
     };
   };
-  export_csv: {
+  export_csv_2: {
     parameters: {
       query?: never;
       header?: never;
@@ -6761,7 +7384,7 @@ export interface operations {
       };
     };
   };
-  import_csv: {
+  import_csv_2: {
     parameters: {
       query?: never;
       header?: never;
@@ -6802,7 +7425,7 @@ export interface operations {
       };
     };
   };
-  show_2: {
+  show_3: {
     parameters: {
       query?: never;
       header?: never;
@@ -7027,7 +7650,7 @@ export interface operations {
       };
     };
   };
-  list_4: {
+  list_5: {
     parameters: {
       query?: {
         /** @description Limit to one pack */
@@ -7050,7 +7673,7 @@ export interface operations {
       };
     };
   };
-  create_3: {
+  create_4: {
     parameters: {
       query?: never;
       header?: never;
@@ -7170,7 +7793,7 @@ export interface operations {
       };
     };
   };
-  show_3: {
+  show_4: {
     parameters: {
       query?: never;
       header?: never;
@@ -7273,7 +7896,7 @@ export interface operations {
       };
     };
   };
-  list_5: {
+  list_6: {
     parameters: {
       query?: never;
       header?: never;
@@ -7300,7 +7923,7 @@ export interface operations {
       };
     };
   };
-  create_4: {
+  create_5: {
     parameters: {
       query?: never;
       header?: never;
@@ -7701,7 +8324,7 @@ export interface operations {
       };
     };
   };
-  list_6: {
+  list_7: {
     parameters: {
       query?: {
         /** @description Include dismissed announcements */
@@ -8162,7 +8785,7 @@ export interface operations {
       };
     };
   };
-  list_7: {
+  list_8: {
     parameters: {
       query?: never;
       header?: never;
@@ -8180,6 +8803,51 @@ export interface operations {
       };
       /** @description Rate limited */
       429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_directory: {
+    parameters: {
+      query?: {
+        /** @description Only list accounts local to this instance */
+        local?: boolean;
+        /** @description Yonder extension: only `followers` is supported (the default) */
+        order?: string;
+        /** @description Skip this many results (default 0) */
+        offset?: number;
+        /** @description Page size (1-80, default 40) */
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Account entities, sorted by descending follower count */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description The requested directory scope is disabled */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid ordering */
+      422: {
         headers: {
           [name: string]: unknown;
         };
@@ -8354,7 +9022,7 @@ export interface operations {
       };
     };
   };
-  list_8: {
+  list_9: {
     parameters: {
       query?: never;
       header?: never;
@@ -8381,7 +9049,7 @@ export interface operations {
       };
     };
   };
-  create_5: {
+  create_6: {
     parameters: {
       query?: never;
       header?: never;
@@ -8465,7 +9133,7 @@ export interface operations {
       };
     };
   };
-  list_9: {
+  list_10: {
     parameters: {
       query?: never;
       header?: never;
@@ -8492,7 +9160,7 @@ export interface operations {
       };
     };
   };
-  create_6: {
+  create_7: {
     parameters: {
       query?: never;
       header?: never;
@@ -8519,7 +9187,7 @@ export interface operations {
       };
     };
   };
-  show_4: {
+  show_5: {
     parameters: {
       query?: never;
       header?: never;
@@ -8618,7 +9286,7 @@ export interface operations {
       };
     };
   };
-  list_10: {
+  list_11: {
     parameters: {
       query?: never;
       header?: never;
@@ -8944,7 +9612,7 @@ export interface operations {
       };
     };
   };
-  list_11: {
+  list_12: {
     parameters: {
       query?: never;
       header?: never;
@@ -8971,7 +9639,7 @@ export interface operations {
       };
     };
   };
-  create_7: {
+  create_8: {
     parameters: {
       query?: never;
       header?: never;
@@ -9007,7 +9675,7 @@ export interface operations {
       };
     };
   };
-  show_5: {
+  show_6: {
     parameters: {
       query?: never;
       header?: never;
@@ -9374,7 +10042,7 @@ export interface operations {
       };
     };
   };
-  show_6: {
+  show_7: {
     parameters: {
       query?: never;
       header?: never;
@@ -9483,7 +10151,7 @@ export interface operations {
       };
     };
   };
-  list_12: {
+  list_13: {
     parameters: {
       query?: {
         /** @description Repeatable type/alias filter */
@@ -9776,7 +10444,7 @@ export interface operations {
       };
     };
   };
-  show_7: {
+  show_8: {
     parameters: {
       query?: never;
       header?: never;
@@ -10023,7 +10691,7 @@ export interface operations {
       };
     };
   };
-  show_8: {
+  show_9: {
     parameters: {
       query?: never;
       header?: never;
@@ -10141,7 +10809,7 @@ export interface operations {
       };
     };
   };
-  show_9: {
+  show_10: {
     parameters: {
       query?: never;
       header?: never;
@@ -10204,7 +10872,7 @@ export interface operations {
       };
     };
   };
-  create_8: {
+  create_9: {
     parameters: {
       query?: never;
       header?: never;
@@ -10307,7 +10975,7 @@ export interface operations {
       };
     };
   };
-  list_13: {
+  list_14: {
     parameters: {
       query?: never;
       header?: never;
@@ -10334,7 +11002,7 @@ export interface operations {
       };
     };
   };
-  show_10: {
+  show_11: {
     parameters: {
       query?: never;
       header?: never;
@@ -10440,10 +11108,12 @@ export interface operations {
   search_v1: {
     parameters: {
       query: {
-        /** @description Search query: text, #tag, @user@domain or URL */
+        /** @description Search query: text, #tag, @user@domain, !group@domain or URL */
         q: string;
-        /** @description accounts|statuses|hashtags */
+        /** @description accounts|statuses|hashtags|groups (groups is a Yonder extension) */
         type?: string;
+        /** @description Yonder extension: restrict account results to Group actors */
+        group?: boolean;
         /** @description Attempt WebFinger/AP remote lookup (auth required) */
         resolve?: boolean;
         /** @description Only accounts the caller follows */
@@ -10593,7 +11263,7 @@ export interface operations {
       };
     };
   };
-  create_9: {
+  create_10: {
     parameters: {
       query?: never;
       header?: never;
@@ -10651,7 +11321,7 @@ export interface operations {
       };
     };
   };
-  show_11: {
+  show_12: {
     parameters: {
       query?: never;
       header?: never;
@@ -11517,7 +12187,7 @@ export interface operations {
       };
     };
   };
-  show_12: {
+  show_13: {
     parameters: {
       query?: never;
       header?: never;
@@ -11998,7 +12668,7 @@ export interface operations {
   statuses_trending: {
     parameters: {
       query?: {
-        /** @description day|week|month (default week) — yonder extension */
+        /** @description day|week|month — overrides the configured trending-posts window — yonder extension */
         period?: string;
         /** @description Max results (default 10) */
         limit?: number;
@@ -13406,6 +14076,539 @@ export interface operations {
       };
     };
   };
+  list_groups: {
+    parameters: {
+      query?: {
+        /** @description subscribed | all | local | mine */
+        scope?: string;
+        /** @description For scope=subscribed, also include groups with a pending outbound follow request */
+        include_requested?: boolean;
+        /** @description Case-insensitive filter: username/display-name (all scopes) plus domain for all/subscribed */
+        q?: string;
+        max_id?: number;
+        min_id?: number;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Group account entities */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Token required for subscribed/mine */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  create_group: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateGroup"];
+      };
+    };
+    responses: {
+      /** @description The created group Account entity */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Creation disabled or admin-only */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Username taken */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Validation failure */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  show_group: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Group Account entity */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description No such group */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  delete_group: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Group deleted */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Group owner or instance admin required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description No such group */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  update_group: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PatchGroup"];
+      };
+    };
+    responses: {
+      /** @description Updated group Account entity */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Group moderator role required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description No such group */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  upload_avatar: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated group Account entity */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Owner required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid or missing image */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  follow_requests: {
+    parameters: {
+      query?: {
+        max_id?: number;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Requesting Account entities */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  authorize_follow_request: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+        account_id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Request authorized */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  reject_follow_request: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+        account_id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Request rejected */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  upload_header: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated group Account entity */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Owner required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid or missing image */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_moderators: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Moderator Account entities, owner first */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  add_moderator: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ModeratorBody"];
+      };
+    };
+    responses: {
+      /** @description Moderator added or already present */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Owner required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Group or account not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remove_moderator: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+        account_id: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Moderator removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Owner required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  transfer_ownership: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        id: number;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TransferBody"];
+      };
+    };
+    responses: {
+      /** @description Ownership transferred (or already held) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Admin role or current owner required */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Group not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Target is not a live local person */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
   history_messages: {
     parameters: {
       query?: {
@@ -14079,6 +15282,93 @@ export interface operations {
       };
     };
   };
+  downvote: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The status, with vote state */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Status or actor is ineligible */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  undownvote: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The status, with vote state */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
   status_history: {
     parameters: {
       query?: never;
@@ -14100,7 +15390,188 @@ export interface operations {
       };
     };
   };
-  list_14: {
+  state: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id anywhere in the thread */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Thread subscription state */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  subscribe: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id anywhere in the thread */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ThreadSubscriptionBody"];
+      };
+    };
+    responses: {
+      /** @description Thread subscription state */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Scope or account-state gate */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Malformed body */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  unsubscribe: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id anywhere in the thread */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Thread subscription state after removal */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_subscribed: {
+    parameters: {
+      query?: {
+        /** @description Only subscribed is supported */
+        scope?: string;
+        max_id?: number;
+        min_id?: number;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Followed threads (Link header carries cursors) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Unknown scope */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_15: {
     parameters: {
       query?: never;
       header?: never;
@@ -14127,7 +15598,7 @@ export interface operations {
       };
     };
   };
-  create_10: {
+  create_11: {
     parameters: {
       query?: never;
       header?: never;
@@ -14291,7 +15762,7 @@ export interface operations {
       };
     };
   };
-  show_13: {
+  show_14: {
     parameters: {
       query?: never;
       header?: never;
@@ -14598,7 +16069,7 @@ export interface operations {
       };
     };
   };
-  show_14: {
+  show_15: {
     parameters: {
       query?: never;
       header?: never;
@@ -14631,10 +16102,12 @@ export interface operations {
   search_v2: {
     parameters: {
       query: {
-        /** @description Search query: text, #tag, @user@domain or URL */
+        /** @description Search query: text, #tag, @user@domain, !group@domain or URL */
         q: string;
-        /** @description accounts|statuses|hashtags */
+        /** @description accounts|statuses|hashtags|groups (groups is a Yonder extension) */
         type?: string;
+        /** @description Yonder extension: restrict account results to Group actors */
+        group?: boolean;
         /** @description Attempt WebFinger/AP remote lookup (auth required) */
         resolve?: boolean;
         /** @description Only accounts the caller follows */
@@ -14699,7 +16172,7 @@ export interface operations {
       };
     };
   };
-  list_15: {
+  list_16: {
     parameters: {
       query?: never;
       header?: never;

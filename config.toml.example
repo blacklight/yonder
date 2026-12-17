@@ -117,8 +117,12 @@ peers_api_enabled = true
 # (`user_count`, `status_count`, `domain_count`). Set to "" to disable;
 # a cache miss still computes them inline as a fallback.
 stats_refresh_schedule = "0 */3 * * *"
-# Enable the profile directory.
+# Enable the global profile directory, listing discoverable profiles
+# from the whole known Fediverse.
 directory_enabled = true
+# Enable the local profile directory. Local accounts appear in directory
+# results only while this is enabled *and* they opt in individually.
+directory_local_enabled = false
 # Personal-instance mode: anonymous visitors to `/` are redirected to
 # this local profile (`/@user`). Must be a valid local username; unset
 # or empty keeps the public landing feed. Signed-in users still get the

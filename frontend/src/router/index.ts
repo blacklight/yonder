@@ -25,6 +25,13 @@ async function requireEventsEnabled() {
   return instance.eventsEnabled ? true : { name: "home" };
 }
 
+/** The profile directory exists only while at least one scope is enabled. */
+async function requireDirectoryEnabled() {
+  const instance = useInstanceStore();
+  await instance.ensure();
+  return instance.profileDirectoryEnabled ? true : { name: "home" };
+}
+
 export const scrollBehavior: RouterScrollBehavior = (
   to,
   _from,
@@ -98,6 +105,12 @@ export const router = createRouter({
       path: "/explore",
       name: "explore",
       component: () => import("@/pages/ExplorePage.vue"),
+    },
+    {
+      path: "/directory",
+      name: "directory",
+      component: () => import("@/pages/DirectoryPage.vue"),
+      beforeEnter: requireDirectoryEnabled,
     },
     {
       // Threadiverse groups directory — plus the viewer's followed
@@ -294,6 +307,7 @@ export const router = createRouter({
             extraKeys: [
               "content.max_post_length",
               "instance.directory_enabled",
+              "instance.directory_local_enabled",
             ],
           },
         },

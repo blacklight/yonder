@@ -449,8 +449,11 @@ pub struct InstanceConfig {
     /// Set to `""` to disable; a cache miss still computes the counts
     /// inline as a fallback.
     pub stats_refresh_schedule: Option<String>,
-    /// Enable the profile directory.
+    /// Enable the global profile directory (the whole known Fediverse).
     pub directory_enabled: bool,
+    /// Enable the local profile directory and the inclusion of local
+    /// accounts in directory results.
+    pub directory_local_enabled: bool,
     /// Personal-instance mode: anonymous visitors to `/` are redirected
     /// to this local profile (`/@user`). Unset/empty keeps the public
     /// landing feed. Must be a valid local username — validated in
@@ -488,6 +491,7 @@ impl Default for InstanceConfig {
             peers_api_enabled: true,
             stats_refresh_schedule: Some("0 */3 * * *".to_string()),
             directory_enabled: true,
+            directory_local_enabled: false,
             single_user: None,
         }
     }

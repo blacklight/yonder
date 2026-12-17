@@ -106,6 +106,13 @@ const menuSource = computed<MenuEntry[]>(() => [
     visible: !auth.restricted,
   },
   {
+    id: "directory",
+    label: t("nav.directory"),
+    to: "/directory",
+    icon: "user-group",
+    visible: !auth.restricted && instance.profileDirectoryEnabled,
+  },
+  {
     id: "notifications",
     label: t("nav.notifications"),
     to: "/notifications",

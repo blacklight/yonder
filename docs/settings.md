@@ -111,8 +111,9 @@ This epic owns persistence and the API; the flags take effect in:
   `private` *is* followers-only, so a decision or mapping is needed
   before the setting can drive posting.
 - epic 14 — `hide_network` gates followers/following collections
-  (REST + AP); `directory_opt_in` feeds the directory (gated by
-  `instance.directory_enabled`).
+  (REST + AP); `directory_opt_in` feeds the profile directory (gated
+  by `instance.directory_enabled` and, for local accounts,
+  `instance.directory_local_enabled`; see [profile.md](profile.md)).
 - epic 15 — `filter_languages` on timelines.
 - epic 16 — `block_stranger_notifications`, `email_notif_*`,
   `show_app_display`.

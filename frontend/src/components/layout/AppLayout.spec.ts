@@ -148,6 +148,31 @@ describe("AppLayout", () => {
     expect(labels(w)).not.toContain("Communities");
   });
 
+  it("shows Directory when either directory scope is enabled", async () => {
+    useInstanceStore().entity = {
+      yonder: { directory_enabled: true, directory_local_enabled: false },
+    } as never;
+    let names = labels(layout());
+    await flushPromises();
+    expect(names).toContain("Directory");
+
+    useInstanceStore().entity = {
+      yonder: { directory_enabled: false, directory_local_enabled: true },
+    } as never;
+    names = labels(layout());
+    await flushPromises();
+    expect(names).toContain("Directory");
+  });
+
+  it("hides Directory when both directory scopes are disabled", async () => {
+    useInstanceStore().entity = {
+      yonder: { directory_enabled: false, directory_local_enabled: false },
+    } as never;
+    const w = layout();
+    await flushPromises();
+    expect(labels(w)).not.toContain("Directory");
+  });
+
   it("restricted session hides feeds, nav and compose", () => {
     const auth = useAuthStore();
     auth.signInRestricted("t");

@@ -7,6 +7,7 @@
     "settings": "Einstellungen",
     "local": "Lokal",
     "explore": "Entdecken",
+    "directory": "Verzeichnis",
     "notifications": "Mitteilungen",
     "favourites": "Favoriten",
     "bookmarks": "Lesezeichen",
@@ -447,6 +448,9 @@
     "explore": {
       "title": "Entdecken"
     },
+    "directory": {
+      "title": "Profilverzeichnis"
+    },
     "tag": {
       "title": "Hashtag"
     },
@@ -709,6 +713,22 @@
       "trending": "Beiträge im Trend",
       "federated": "Föderierte Chronik"
     }
+  },
+  "directory": {
+    "title": "Profilverzeichnis",
+    "intro": "Auffindbare Profile, sortiert nach Followerzahl.",
+    "tabs": {
+      "label": "Verzeichnisbereich",
+      "global": "Fediverse",
+      "local": "Dieser Server"
+    },
+    "perPage": "Pro Seite",
+    "empty": "Noch keine auffindbaren Profile.",
+    "followers": "{count} Follower",
+    "prev": "Zurück",
+    "next": "Weiter",
+    "page": "Seite {n}",
+    "pagination": "Seiten des Profilverzeichnisses"
   },
   "compose": {
     "placeholder": "Was beschäftigt dich?",

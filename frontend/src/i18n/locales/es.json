@@ -7,6 +7,7 @@
     "settings": "Ajustes",
     "local": "Local",
     "explore": "Explorar",
+    "directory": "Directorio",
     "notifications": "Notificaciones",
     "favourites": "Favoritos",
     "bookmarks": "Guardados",
@@ -447,6 +448,9 @@
     "explore": {
       "title": "Explorar"
     },
+    "directory": {
+      "title": "Directorio de perfiles"
+    },
     "tag": {
       "title": "Etiqueta"
     },
@@ -709,6 +713,22 @@
       "trending": "Posts en tendencia",
       "federated": "Cronología federada"
     }
+  },
+  "directory": {
+    "title": "Directorio de perfiles",
+    "intro": "Perfiles detectables, ordenados por número de seguidores.",
+    "tabs": {
+      "label": "Alcance del directorio",
+      "global": "Fediverso",
+      "local": "Este servidor"
+    },
+    "perPage": "Por página",
+    "empty": "Todavía no hay perfiles detectables.",
+    "followers": "{count} seguidores",
+    "prev": "Anterior",
+    "next": "Siguiente",
+    "page": "Página {n}",
+    "pagination": "Páginas del directorio de perfiles"
   },
   "compose": {
     "placeholder": "¿Qué estás pensando?",

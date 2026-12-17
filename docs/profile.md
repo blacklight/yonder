@@ -207,6 +207,40 @@ every non-tombstone status including `direct` — Mastodon's
 account-level semantics. Remote-media caching and cleanup rules are in
 `docs/media.md`.
 
+## Profile directory
+
+`GET /api/v1/directory` is an anonymous-eligible listing of profile-like
+accounts ordered by `followers_count` descending (ties by descending
+account id, so the order is deterministic). It supports `offset` and
+`limit` (default 40, maximum 80) and emits offset-based `Link` headers
+with `rel="next"`/`rel="prev"`. `order=followers` is accepted as the
+only explicit ordering; any other order is a 422.
+
+Two instance gates are independent:
+
+- `instance.directory_enabled` (default `true`) enables the global
+  scope — the default view over the whole known Fediverse.
+- `instance.directory_local_enabled` (default `false`) enables
+  `?local=true` and is also the instance-level consent for local users
+  to appear in either directory scope. When it is disabled, local
+  accounts are excluded from the global directory even if their
+  account-level settings allow inclusion.
+
+Local accounts must have both `accounts.discoverable` and the
+Yonder-specific `accounts.directory_opt_in` enabled, and must be real
+user accounts. Remote accounts use the `discoverable` boolean ingested
+from their actor document; partial refreshes that omit the flag preserve
+the previously stored consent. Bare remote stubs without evidence of a
+fetched actor document are not listed. Groups, application actors,
+suspended/deleted/limited accounts, accounts on instance-silenced or
+suspended domains, and domains outside an active federation allowlist
+are excluded. For authenticated callers, blocks, mutes and per-user
+domain blocks are also applied.
+
+The SPA exposes the listing at `/directory`, with Fediverse/local tabs
+when both scopes are enabled, and hides the navigation entry when the
+instance metadata reports both gates as disabled.
+
 ## Remote outbox sync ("Sync posts from <domain>")
 
 `POST /api/v1/accounts/{id}/sync_remote` (auth: `read` scope; remote

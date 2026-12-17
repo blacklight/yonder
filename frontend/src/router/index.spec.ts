@@ -160,6 +160,30 @@ describe("events gate", () => {
   });
 });
 
+describe("profile-directory gate", () => {
+  beforeEach(() => {
+    useAuthStore().setToken(null);
+    mockedGetInstance.mockReset();
+  });
+
+  it("sends visitors home when both directory scopes are disabled", async () => {
+    mockedGetInstance.mockResolvedValue({
+      yonder: { directory_enabled: false, directory_local_enabled: false },
+    } as never);
+    await router.push("/about");
+    await router.push("/directory");
+    expect(router.currentRoute.value.name).toBe("home");
+  });
+
+  it("admits the directory when either scope is enabled", async () => {
+    mockedGetInstance.mockResolvedValue({
+      yonder: { directory_enabled: true, directory_local_enabled: false },
+    } as never);
+    await router.push("/directory");
+    expect(router.currentRoute.value.name).toBe("directory");
+  });
+});
+
 describe("feed document route", () => {
   // `*.atom`/`*.rss` URLs resolve to the `feed` route, whose guard
   // bounces to the backend document (`location.assign` is not

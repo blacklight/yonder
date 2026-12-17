@@ -7,6 +7,7 @@
     "settings": "Impostazioni",
     "local": "Locale",
     "explore": "Esplora",
+    "directory": "Directory",
     "notifications": "Notifiche",
     "favourites": "Preferiti",
     "bookmarks": "Segnalibri",
@@ -447,6 +448,9 @@
     "explore": {
       "title": "Esplora"
     },
+    "directory": {
+      "title": "Directory dei profili"
+    },
     "tag": {
       "title": "Hashtag"
     },
@@ -709,6 +713,22 @@
       "trending": "Post di tendenza",
       "federated": "Timeline federata"
     }
+  },
+  "directory": {
+    "title": "Directory dei profili",
+    "intro": "Profili rilevabili, ordinati per numero di follower.",
+    "tabs": {
+      "label": "Ambito della directory",
+      "global": "Fediverso",
+      "local": "Questo server"
+    },
+    "perPage": "Per pagina",
+    "empty": "Ancora nessun profilo rilevabile.",
+    "followers": "{count} follower",
+    "prev": "Precedente",
+    "next": "Successiva",
+    "page": "Pagina {n}",
+    "pagination": "Pagine della directory dei profili"
   },
   "compose": {
     "placeholder": "A cosa stai pensando?",

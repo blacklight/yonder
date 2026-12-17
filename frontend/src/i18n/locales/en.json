@@ -7,6 +7,7 @@
     "settings": "Settings",
     "local": "Local",
     "explore": "Explore",
+    "directory": "Directory",
     "notifications": "Notifications",
     "favourites": "Favourites",
     "bookmarks": "Bookmarks",
@@ -447,6 +448,9 @@
     "explore": {
       "title": "Explore"
     },
+    "directory": {
+      "title": "Profile directory"
+    },
     "tag": {
       "title": "Hashtag"
     },
@@ -679,6 +683,22 @@
       "trending": "Trending posts",
       "federated": "Federated timeline"
     }
+  },
+  "directory": {
+    "title": "Profile directory",
+    "intro": "Discoverable profiles, ordered by follower count.",
+    "tabs": {
+      "label": "Directory scope",
+      "global": "Fediverse",
+      "local": "This server"
+    },
+    "perPage": "Per page",
+    "empty": "No discoverable profiles yet.",
+    "followers": "{count} followers",
+    "prev": "Previous",
+    "next": "Next",
+    "page": "Page {n}",
+    "pagination": "Profile directory pages"
   },
   "compose": {
     "placeholder": "What's on your mind?",

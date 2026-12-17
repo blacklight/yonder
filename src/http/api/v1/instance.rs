@@ -207,6 +207,10 @@ pub(crate) fn yonder_metadata(config: &crate::config::Config) -> Value {
         // `groups_enabled` — the SPA exposes group creation/discovery
         // surfaces only while local groups are enabled.
         "groups_enabled": config.groups.enabled,
+        // Profile-directory gates — global covers the whole known
+        // Fediverse, local additionally admits this instance's users.
+        "directory_enabled": config.instance.directory_enabled,
+        "directory_local_enabled": config.instance.directory_local_enabled,
         // `events_geocoding` — the configured provider name
         // (`nominatim`/`google`) or null; the composer shows address
         // autocomplete only when set (and can attribute Nominatim).

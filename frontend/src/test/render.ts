@@ -70,6 +70,7 @@ export const stubRoutes: RouteRecordRaw[] = [
   { path: "/compose", name: "compose", component: stub },
   { path: "/local", name: "local", component: stub },
   { path: "/explore", name: "explore", component: stub },
+  { path: "/directory", name: "directory", component: stub },
   { path: "/notifications", name: "notifications", component: stub },
   { path: "/messages", name: "messages", component: stub },
   { path: "/messages/:id", name: "conversation", component: stub },

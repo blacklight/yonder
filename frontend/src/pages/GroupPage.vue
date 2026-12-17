@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { compactCount } from "@/utils/count";
 import { useRoute, useRouter } from "vue-router";
 import {
   addGroupModerator,
@@ -468,7 +469,12 @@ onMounted(async () => {
         </h1>
         <p class="group-hero__acct">!{{ group.acct }}</p>
         <p class="group-hero__stats">
-          {{ t("groups.members", { count: group.followers_count ?? 0 }) }} ·
+          {{
+            t("groups.members", {
+              count: compactCount(group.followers_count ?? 0),
+            })
+          }}
+          ·
           {{ t("groups.posts", { count: group.statuses_count ?? 0 }) }}
         </p>
         <p v-if="actionError" class="group-page__error" role="alert">

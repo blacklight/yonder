@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { compactCount } from "@/utils/count";
 import { listDirectory } from "@/api/directory";
 import type { Account } from "@/api/entities";
 import AccountRowSkeleton from "@/components/ui/AccountRowSkeleton.vue";
@@ -167,7 +168,7 @@ onMounted(async () => {
             <span class="directory-page__followers">
               {{
                 t("directory.followers", {
-                  count: account.followers_count ?? 0,
+                  count: compactCount(account.followers_count ?? 0),
                 })
               }}
             </span>

@@ -308,6 +308,7 @@ export const router = createRouter({
               "content.max_post_length",
               "instance.directory_enabled",
               "instance.directory_local_enabled",
+              "instance.directory_excluded_domains",
             ],
           },
         },

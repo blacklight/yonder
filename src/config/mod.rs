@@ -454,6 +454,13 @@ pub struct InstanceConfig {
     /// Enable the local profile directory and the inclusion of local
     /// accounts in directory results.
     pub directory_local_enabled: bool,
+    /// Domains excluded from the profile directory in every scope,
+    /// without otherwise affecting federation with them — for
+    /// instances whose automated accounts (news pages, mirror bots)
+    /// would dominate the follower-count ordering. Matched against
+    /// the account's registration domain, case-insensitively.
+    #[serde(deserialize_with = "de::string_or_seq")]
+    pub directory_excluded_domains: Vec<String>,
     /// Personal-instance mode: anonymous visitors to `/` are redirected
     /// to this local profile (`/@user`). Unset/empty keeps the public
     /// landing feed. Must be a valid local username — validated in
@@ -492,6 +499,7 @@ impl Default for InstanceConfig {
             stats_refresh_schedule: Some("0 */3 * * *".to_string()),
             directory_enabled: true,
             directory_local_enabled: false,
+            directory_excluded_domains: Vec::new(),
             single_user: None,
         }
     }

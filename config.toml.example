@@ -123,6 +123,11 @@ directory_enabled = true
 # Enable the local profile directory. Local accounts appear in directory
 # results only while this is enabled *and* they opt in individually.
 directory_local_enabled = false
+# Domains excluded from the profile directory in every scope. Use this
+# for instances whose automated accounts (news pages, mirror bots) would
+# otherwise dominate the follower-count ordering — federation with them
+# is unaffected. Accepts a single string or a list.
+# directory_excluded_domains = ["flipboard.social"]
 # Personal-instance mode: anonymous visitors to `/` are redirected to
 # this local profile (`/@user`). Must be a valid local username; unset
 # or empty keeps the public landing feed. Signed-in users still get the

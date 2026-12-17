@@ -216,6 +216,10 @@ account id, so the order is deterministic). It supports `offset` and
 with `rel="next"`/`rel="prev"`. `order=followers` is accepted as the
 only explicit ordering; any other order is a 422. Bot accounts are
 excluded by default; pass `exclude_bots=false` to include them.
+`instance.directory_excluded_domains` drops every account of the listed
+domains from either scope — curation aimed at instances whose automated
+accounts would otherwise dominate the ordering; federation with those
+domains is unaffected.
 
 Two instance gates are independent:
 

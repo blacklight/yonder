@@ -19,6 +19,8 @@ export type TimelineQuery = {
   min_id?: string;
   since_id?: string;
   limit?: number;
+  /** Ranked endpoints (`/trends/statuses`) page by offset instead. */
+  offset?: number;
 };
 
 async function pageOfStatuses(
@@ -48,6 +50,16 @@ export function publicTimeline(
   query?: PublicTimelineQuery,
 ): Promise<Page<Status>> {
   return pageOfStatuses("/timelines/public", query);
+}
+
+/**
+ * `GET /api/v1/trends/statuses` — interaction-ranked public posts.
+ * The backend emits offset-based `Link` headers so this pages through
+ * the same `Page` shape as the chronological timelines.
+ */
+export function trendingTimeline(query?: TimelineQuery): Promise<Page<Status>> {
+  const { limit, ...rest } = query ?? {};
+  return pageOfStatuses("/trends/statuses", { limit: limit ?? 20, ...rest });
 }
 
 /** `GET /api/v1/timelines/tag/{tag}` — hashtag feed. */

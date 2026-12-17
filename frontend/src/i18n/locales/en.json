@@ -668,9 +668,17 @@
     "empty_home": "Your home timeline is empty. Follow people to fill it.",
     "empty_local": "No local posts yet.",
     "empty_explore": "No posts to explore yet.",
+    "empty_trending": "No trending posts yet.",
     "empty_tag": "No posts with this hashtag.",
     "empty_list": "This list is empty.",
-    "homeIntro": "Latest posts from across the fediverse."
+    "trendingIntro": "Trending posts from across the fediverse."
+  },
+  "explore": {
+    "tabs": {
+      "label": "Explore sections",
+      "trending": "Trending posts",
+      "federated": "Federated timeline"
+    }
   },
   "compose": {
     "placeholder": "What's on your mind?",

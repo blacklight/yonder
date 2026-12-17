@@ -9,12 +9,12 @@ const auth = useAuthStore();
 
 <template>
   <p v-if="!auth.isLoggedIn" class="home__intro">
-    {{ t("timeline.homeIntro") }}
+    {{ t("timeline.trendingIntro") }}
   </p>
   <TimelinePage
-    :timeline="auth.isLoggedIn ? 'home' : 'public'"
-    :stream="auth.isLoggedIn ? 'user' : 'public'"
-    :empty-key="auth.isLoggedIn ? 'home' : 'explore'"
+    :timeline="auth.isLoggedIn ? 'home' : 'trending'"
+    :stream="auth.isLoggedIn ? 'user' : undefined"
+    :empty-key="auth.isLoggedIn ? 'home' : 'trending'"
   />
 </template>
 

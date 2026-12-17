@@ -64,8 +64,8 @@ not an afterthought.
 - 💬 **Quotes & reactions** — quote posts with author authorization and
   custom emoji reactions, on top of the usual replies, boosts and likes
 - 🏠 **Every timeline Mastodon has** — home, local and federated feeds,
-  hashtag timelines, and user-defined lists — with real-time updates over
-  WebSocket streaming
+  hashtag timelines, user-defined lists and interaction-ranked trending
+  posts — with live WebSocket updates on chronological timelines
 - #️⃣ **Hashtags that work for you** — follow tags into your home feed,
   trending tags, and server-side filters (`warn`/`hide`/`blur`) that work
   across every timeline

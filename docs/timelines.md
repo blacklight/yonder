@@ -12,9 +12,10 @@ hooks.
 | `GET /api/v1/timelines/public` | optional | `?local=true` local only; `?remote=true` remote only |
 | `GET /api/v1/timelines/list/{id}` | required | members of the caller's list |
 | `GET /api/v1/timelines/tag/{hashtag}` | optional | public statuses carrying the tag (`?local=true` supported) |
+| `GET /api/v1/trends/statuses` | optional | public local + remote statuses ranked by recent engagement |
 
-All four accept `max_id` / `min_id` / `since_id` / `limit` (default 20,
-max 40) and `only_media`; all emit Mastodon `Link` headers
+The four chronological endpoints accept `max_id` / `min_id` / `since_id` /
+`limit` (default 20, max 40) and `only_media`; they emit Mastodon `Link` headers
 (`rel="next"` = `max_id`, `rel="prev"` = `min_id`) and are rate-limited
 under the `timeline` bucket.
 
@@ -27,13 +28,47 @@ under the `timeline` bucket.
   `fanout_batch_size`; the SQL top-up covers the rest).
 - **Content filters**: `Filters::hide` carries the viewer's compiled
   `hide` predicate (`filters::apply::hide_clause`) for the context in
-  play — `Home` for home/list, `Public` for public/tag, `Account` for
-  `accounts/{id}/statuses`. `warn`/`blur` rules surface as the
-  `filtered` attribute via `filters::apply::attach_filtered`.
+  play — `Home` for home/list, `Public` for public/tag/trending,
+  `Account` for `accounts/{id}/statuses`. `warn`/`blur` rules surface
+  as the `filtered` attribute via `filters::apply::attach_filtered`.
 - **Trends**: `GET /api/v1/trends/tags?period=day|week|month`
   (`tags::trends`) counts anonymous-visible tag usage in the window,
   floored at `timelines.trends_min_accounts` and cached for
   `timelines.trends_cache_seconds`.
+
+## Trending posts
+
+`GET /api/v1/trends/statuses` ranks public posts — local and remote
+alike — by the engagement they received during
+`timelines.trending_posts_window_hours` (default 6 hours). Counted
+interaction kinds are favourites, boosts, quotes, replies, custom
+emoji reactions and poll votes. Boosts, quotes and replies count only
+when the interaction itself is public or unlisted. Bookmarks are
+private and downvotes are negative, so neither is a trend signal.
+Each account contributes at most one point of each kind per post.
+Interactions by the post's own author — or by suspended, deleted,
+silenced or domain-blocked accounts — do not count; this keeps repeat
+replies, reaction spam and moderated actors from overwhelming
+genuinely broad engagement.
+
+Only the interaction needs to fall inside the window: an old post can
+trend when it receives fresh engagement. Candidate statuses themselves
+must be original (non-boost), top-level (non-reply) `public` posts
+and non-tombstoned. Authors who opted out of discovery, sensitive or
+content-warning posts, suspended or deleted authors, suspended/silenced
+domains and limited accounts are excluded at ranking time.
+Viewer-specific blocks, mutes, language preferences and content
+filters are applied again at read time, so the cached ranking never
+widens visibility.
+
+The ranking is capped at 1000 rows and Redis-cached for
+`timelines.trends_cache_seconds` (default 300; `0` disables caching),
+making responses a periodically refreshed snapshot. `limit` and
+`offset` page through the snapshot; responses carry offset-based
+`Link` headers for clients that prefer cursor-style pagination.
+`period=day|week|month` remains a Yonder extension and overrides the
+configured window for one request. Trending is deliberately not a
+live-streamed timeline; clients reload the ranked snapshot.
 
 ## Read path
 
@@ -158,6 +193,11 @@ cross-process fan-out is a later concern.
 | `home_max_entries` | 800 | ZSET trim size per home feed |
 | `fanout_batch_size` | 500 | followers per fan-out batch |
 | `rebuild_page_size` | 400 | ids pulled when repopulating a cold index |
+| `trends_include_remote` | true | include remote authors in tag trends/history |
+| `trends_cache_seconds` | 300 | TTL for cached trend rankings (`0` disables) |
+| `trends_max_limit` | 20 | maximum `limit` on trend endpoints |
+| `trending_posts_window_hours` | 6 | interaction window for trending posts |
+| `trends_min_accounts` | 2 | distinct-author floor for trending tags |
 
 ## Known gaps
 

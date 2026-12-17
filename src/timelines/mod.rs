@@ -30,6 +30,7 @@ pub mod jobs;
 pub mod query;
 pub mod scope;
 pub mod stream;
+pub mod trending;
 
 pub use filter::Filters;
 pub use scope::TimelineScope;

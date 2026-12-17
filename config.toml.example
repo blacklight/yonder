@@ -500,10 +500,13 @@ fanout_batch_size = 500
 rebuild_page_size = 400
 # Include remote authors' tags in trends/history (default: true).
 trends_include_remote = true
-# Seconds the trending-tags ranking is cached in Redis (0 = no cache).
+# Seconds trend rankings are cached in Redis (0 = no cache).
 trends_cache_seconds = 300
-# `limit` cap on /api/v1/trends/tags (default: 20).
+# `limit` cap on /api/v1/trends/* (default: 20).
 trends_max_limit = 20
+# Hours of interaction history ranked by /api/v1/trends/statuses
+# (default: 6, range 1-720, close to Mastodon's fast-moving window).
+trending_posts_window_hours = 6
 # Minimum distinct authors for a tag to trend (default: 2; 0 disables).
 trends_min_accounts = 2
 

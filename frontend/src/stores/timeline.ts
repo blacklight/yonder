@@ -10,14 +10,16 @@ import {
   listTimeline,
   publicTimeline,
   tagTimeline,
+  trendingTimeline,
   type TimelineQuery,
 } from "@/api/statuses";
 import type { Page } from "@/api/pagination";
 
 /**
- * Timeline keys mirror the live stream names so the streaming store
- * routes events by key: `home` (stream `user`), `public`,
- * `public:local`, `hashtag:<name>`, `list:<id>`.
+ * Timeline keys mostly mirror the live stream names so the streaming
+ * store routes events by key: `home` (stream `user`), `public`,
+ * `public:local`, `hashtag:<name>`, `list:<id>`. `trending` is the
+ * ranked, non-streamed exception.
  */
 export type TimelineKey = string;
 
@@ -46,6 +48,7 @@ function fetchPage(key: TimelineKey, query?: TimelineQuery) {
   if (key === "home") return homeTimeline(query);
   if (key === "public") return publicTimeline(query);
   if (key === "public:local") return publicTimeline({ ...query, local: true });
+  if (key === "trending") return trendingTimeline(query);
   if (key.startsWith("hashtag:")) return tagTimeline(key.slice(8), query);
   if (key.startsWith("list:")) return listTimeline(key.slice(5), query);
   throw new Error(`unknown timeline key: ${key}`);
@@ -60,10 +63,16 @@ function nextQuery(next: string | undefined): TimelineQuery | undefined {
   try {
     const url = new URL(next, window.location.origin);
     const q: TimelineQuery = {};
-    for (const k of ["max_id", "min_id", "since_id", "limit"] as const) {
+    for (const k of [
+      "max_id",
+      "min_id",
+      "since_id",
+      "limit",
+      "offset",
+    ] as const) {
       const v = url.searchParams.get(k);
       if (v !== null) {
-        if (k === "limit") q[k] = Number(v);
+        if (k === "limit" || k === "offset") q[k] = Number(v);
         else q[k] = v;
       }
     }

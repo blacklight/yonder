@@ -45,7 +45,7 @@ paging stays correct. Context mapping:
 | Context | Applies to |
 |---|---|
 | `home` | home + list timelines |
-| `public` | public/local/federated/tag timelines, `/api/{v1,v2}/search` status results |
+| `public` | public/local/federated/tag timelines, trending statuses, `/api/{v1,v2}/search` status results |
 | `account` | `GET /api/v1/accounts/{id}/statuses` |
 | `notifications` | `GET /api/v1/notifications` list + `/{id}`, the live WebSocket push, and the unread-count badge |
 

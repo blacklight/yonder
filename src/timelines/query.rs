@@ -128,8 +128,8 @@ pub async fn fetch_by_ids(
     .fetch_all(db)
     .await?;
     let mut statuses: Vec<StatusRow> = rows.iter().map(row_to_status).collect();
-    // `= ANY` doesn't preserve order — restore the index's order
-    // (ids arrive newest-first by construction).
+    // `= ANY` doesn't preserve order — restore the caller's input
+    // order (newest-first for timeline indexes, rank order for trends).
     statuses.sort_by_key(|s| ids.iter().position(|id| *id == s.id).unwrap_or(usize::MAX));
     Ok(statuses)
 }

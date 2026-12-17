@@ -3231,9 +3231,12 @@ export interface paths {
     };
     /**
      * `GET /api/v1/trends/statuses` — public statuses ranked by
-     *     favourites + boosts over the window (`period`, same day/week/
-     *     month extension as `trends/tags`). Public reads only; the viewer
-     *     gets fully rendered entities.
+     *     distinct `(account, kind)` interactions over the configured
+     *     `timelines.trending_posts_window_hours` window (default six hours).
+     *     `period=day|week|month` remains as a Mastodon-compatible Yonder
+     *     extension and overrides the configured window for that request.
+     *     Public reads only; viewer moderation and content filters are
+     *     re-applied before entities render.
      */
     get: operations["statuses_trending"];
     put?: never;

@@ -136,7 +136,7 @@ the listing shrinks to the allowed domains. Gated by
 | Delivery | `FederationDelivery` job marks rows `failed` for suspended domains at send time. |
 | Timelines | `timelines/filter.rs`: `suspend` excluded everywhere, `silence` + `limited_at` from public scopes only (the `Account` profile scope is exempt). |
 | Search | `search/statuses.rs`: `suspend` + `silence`; `search/accounts.rs`: `suspend` only (Mastodon: limited accounts stay findable). `search/resolve.rs` refuses suspended lookups. |
-| Trends | `tags/trends.rs`: `suspend` + `silence` + `limited_at`. |
+| Trends | `tags/trends.rs` and `timelines/trending.rs`: `suspend` + `silence` + `limited_at`; trending statuses also drop moderated interaction actors. |
 | Remote media | `posts/remote.rs` enqueue + `media/jobs.rs` fetch both check `reject_media`/`suspend`. |
 | Inbound reports | `handle_flag` drops `reject_reports`/`suspend` domains. |
 | Inbound follows | `follow_policy` returns `Manual` for silenced followers (pubby seam). |

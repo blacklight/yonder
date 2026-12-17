@@ -698,9 +698,17 @@
     "empty_home": "Deine Startseite ist leer. Folge Leuten, um sie zu füllen.",
     "empty_local": "Noch keine lokalen Beiträge.",
     "empty_explore": "Nichts zu entdecken.",
+    "empty_trending": "Noch keine Beiträge im Trend.",
     "empty_tag": "Keine Beiträge mit diesem Hashtag.",
     "empty_list": "Diese Liste ist leer.",
-    "homeIntro": "Neueste Beiträge aus dem Fediverse."
+    "trendingIntro": "Beiträge im Trend aus dem gesamten Fediverse."
+  },
+  "explore": {
+    "tabs": {
+      "label": "Entdecken-Bereiche",
+      "trending": "Beiträge im Trend",
+      "federated": "Föderierte Chronik"
+    }
   },
   "compose": {
     "placeholder": "Was beschäftigt dich?",

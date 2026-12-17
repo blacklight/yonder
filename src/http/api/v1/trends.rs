@@ -7,14 +7,18 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, Uri},
     Json,
 };
 use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::{
+    activitypub::federation_base_url,
+    filters::FilterContext,
     http::{middleware::auth::MaybeAuth, AppState},
     tags::{self, entity::tag_json, trends::Period},
+    timelines::TimelineScope,
     Error, Result,
 };
 
@@ -185,15 +189,18 @@ pub async fn trends_legacy(
 }
 
 /// `GET /api/v1/trends/statuses` — public statuses ranked by
-/// favourites + boosts over the window (`period`, same day/week/
-/// month extension as `trends/tags`). Public reads only; the viewer
-/// gets fully rendered entities.
+/// distinct `(account, kind)` interactions over the configured
+/// `timelines.trending_posts_window_hours` window (default six hours).
+/// `period=day|week|month` remains as a Mastodon-compatible Yonder
+/// extension and overrides the configured window for that request.
+/// Public reads only; viewer moderation and content filters are
+/// re-applied before entities render.
 #[utoipa::path(
     get,
     path = "/api/v1/trends/statuses",
     tag = "trends",
     params(
-        ("period" = Option<String>, Query, description = "day|week|month (default week) — yonder extension"),
+        ("period" = Option<String>, Query, description = "day|week|month — overrides the configured trending-posts window — yonder extension"),
         ("limit" = Option<i64>, Query, description = "Max results (default 10)"),
         ("offset" = Option<i64>, Query, description = "Skip the first n results")
     ),
@@ -205,53 +212,111 @@ pub async fn trends_legacy(
 pub async fn statuses_trending(
     State(state): State<Arc<AppState>>,
     auth: MaybeAuth,
+    uri: Uri,
     Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<Value>> {
-    let period = match params.get("period") {
-        Some(p) => Period::parse(p)?.unwrap_or(Period::Week),
-        None => Period::Week,
+) -> Result<(HeaderMap, Json<Value>)> {
+    let config = state.config();
+    let window_hours = match params.get("period") {
+        Some(p) => Period::parse(p)?.unwrap_or(Period::Week).days() * 24,
+        None => config.timelines.trending_posts_window_hours,
     };
     let limit = params
         .get("limit")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(10)
-        .clamp(1, state.config().timelines.trends_max_limit as i64);
+        .clamp(1, config.timelines.trends_max_limit as i64);
     let offset = params
         .get("offset")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
         .max(0);
-    let viewer = auth.0.as_ref().map(|a| a.account_id);
+    let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
 
-    // Interaction rows in the window drive the ranking: a favourite
-    // and a boost count one point each toward the target.
-    let window = format!("{} days", period.days());
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT target, count(*) AS score FROM ( \
-             SELECT status_id AS target FROM favourites \
-             WHERE created_at > now() - $2::interval \
-             UNION ALL \
-             SELECT reblog_of_id AS target FROM statuses \
-             WHERE reblog_of_id IS NOT NULL AND created_at > now() - $2::interval \
-         ) hits \
-         JOIN statuses s ON s.id = target \
-         WHERE s.visibility = 'public' AND NOT s.tombstone \
-         GROUP BY target ORDER BY score DESC, target DESC \
-         LIMIT $1 OFFSET $3",
+    let ranked = crate::timelines::trending::trending(
+        &state.db,
+        &state.cache,
+        &config.timelines,
+        window_hours,
     )
-    .bind(limit)
-    .bind(&window)
-    .bind(offset)
-    .fetch_all(&state.db)
     .await?;
-    let by_id = crate::posts::load_many(&state.db, &ids).await?;
-    // `load_many` is hash-keyed — restore the ranking order.
-    let rows: Vec<_> = ids.iter().filter_map(|i| by_id.get(i).cloned()).collect();
-    let mut ctx = crate::posts::PostContext::new(&state);
-    ctx.set_client_app(auth.0.as_ref().and_then(|a| a.app_name.as_deref()));
-    Ok(Json(json!(
-        crate::posts::entity::status_entities(&ctx, &rows, viewer).await?
-    )))
+    let ids: Vec<i64> = ranked
+        .iter()
+        .skip(offset_usize)
+        .take(limit as usize)
+        .map(|row| row.status_id)
+        .collect();
+    let candidate_count = ids.len();
+
+    // Trending is a public surface with a ranked rather than
+    // chronological order. Reuse the federated timeline predicate so
+    // blocks, mutes, domain/account moderation, language preferences
+    // and hide filters can't be bypassed through the cached ranking.
+    let (filters, rules) =
+        super::timelines::filters(&state, auth.0.as_ref(), &params, FilterContext::Public).await?;
+    let rows = crate::timelines::query::fetch_by_ids(
+        &state.db,
+        &TimelineScope::Federated { remote_only: false },
+        &filters,
+        &ids,
+    )
+    .await?;
+
+    let out = super::timelines::render_entities(&state, &rows, auth.0.as_ref(), &rules).await?;
+    let has_next = offset_usize.saturating_add(candidate_count) < ranked.len();
+    let headers = offset_headers(&config, &uri, &params, has_next, limit, offset);
+    Ok((headers, Json(json!(out))))
+}
+
+fn offset_link(
+    config: &crate::config::Config,
+    uri: &Uri,
+    params: &HashMap<String, String>,
+    offset: i64,
+) -> String {
+    let mut q: Vec<(String, String)> = params
+        .iter()
+        .filter(|(k, _)| k.as_str() != "offset")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    q.push(("offset".to_string(), offset.to_string()));
+    q.sort();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(q.iter())
+        .finish();
+    format!("{}{}?{}", federation_base_url(config), uri.path(), query)
+}
+
+/// Offset pagination for ranked trend pages. Viewer filtering can
+/// make a rendered page shorter than the raw ranking page; `prev`
+/// walks back by one page.
+fn offset_headers(
+    config: &crate::config::Config,
+    uri: &Uri,
+    params: &HashMap<String, String>,
+    has_next: bool,
+    limit: i64,
+    offset: i64,
+) -> HeaderMap {
+    let mut parts = Vec::new();
+    if has_next {
+        parts.push(format!(
+            "<{}>; rel=\"next\"",
+            offset_link(config, uri, params, offset.saturating_add(limit))
+        ));
+    }
+    if offset > 0 {
+        parts.push(format!(
+            "<{}>; rel=\"prev\"",
+            offset_link(config, uri, params, offset.saturating_sub(limit))
+        ));
+    }
+    let mut map = HeaderMap::new();
+    if !parts.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&parts.join(", ")) {
+            map.insert(header::LINK, value);
+        }
+    }
+    map
 }
 
 /// `GET /api/v1/trends/links` — preview cards ranked by the number of

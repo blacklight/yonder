@@ -698,9 +698,17 @@
     "empty_home": "Tu inicio está vacío. Sigue a gente para llenarlo.",
     "empty_local": "Aún no hay posts locales.",
     "empty_explore": "Nada que explorar todavía.",
+    "empty_trending": "Aún no hay posts en tendencia.",
     "empty_tag": "No hay posts con esta etiqueta.",
     "empty_list": "Esta lista está vacía.",
-    "homeIntro": "Últimos posts de todo el fediverso."
+    "trendingIntro": "Posts en tendencia de todo el fediverso."
+  },
+  "explore": {
+    "tabs": {
+      "label": "Secciones de Explorar",
+      "trending": "Posts en tendencia",
+      "federated": "Cronología federada"
+    }
   },
   "compose": {
     "placeholder": "¿Qué estás pensando?",

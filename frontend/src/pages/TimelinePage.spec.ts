@@ -7,9 +7,14 @@ import type { Status } from "@/api/entities";
 
 vi.mock("@/api/statuses", async (orig) => {
   const m = await orig<typeof import("@/api/statuses")>();
-  return { ...m, publicTimeline: vi.fn(), tagTimeline: vi.fn() };
+  return {
+    ...m,
+    publicTimeline: vi.fn(),
+    tagTimeline: vi.fn(),
+    trendingTimeline: vi.fn(),
+  };
 });
-import { publicTimeline, tagTimeline } from "@/api/statuses";
+import { publicTimeline, tagTimeline, trendingTimeline } from "@/api/statuses";
 
 vi.mock("@/api/tags", async (orig) => {
   const m = await orig<typeof import("@/api/tags")>();
@@ -72,6 +77,7 @@ describe("TimelinePage", () => {
     vi.restoreAllMocks();
     vi.mocked(publicTimeline).mockReset();
     vi.mocked(tagTimeline).mockReset();
+    vi.mocked(trendingTimeline).mockReset();
     vi.mocked(getTag).mockReset();
     vi.mocked(followTag).mockReset();
     vi.mocked(unfollowTag).mockReset();
@@ -107,6 +113,18 @@ describe("TimelinePage", () => {
     });
     await flushPromises();
     expect(wrapper.text()).toContain("explore");
+  });
+
+  it("loads ranked timelines without a live subscription", async () => {
+    vi.mocked(trendingTimeline).mockResolvedValue({ items: [status("1")] });
+    const { useStreamingStore } = await import("@/stores/streaming");
+    const subscribe = vi.spyOn(useStreamingStore(), "subscribe");
+    const { wrapper } = mountWith(TimelinePage, {
+      props: { timeline: "trending" },
+    });
+    await flushPromises();
+    expect(wrapper.findAll(".status-card")).toHaveLength(1);
+    expect(subscribe).not.toHaveBeenCalled();
   });
 
   it("pending buffer shows and flushes new posts", async () => {

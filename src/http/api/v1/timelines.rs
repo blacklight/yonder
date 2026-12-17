@@ -39,7 +39,7 @@ pub(crate) fn truthy(params: &HashMap<String, String>, key: &str) -> bool {
 /// `Filters` plus the viewer's active content-filter rules for one
 /// context — anonymous requests carry neither `filter_languages` nor
 /// content filters (there is no user to read them from).
-async fn filters(
+pub(crate) async fn filters(
     state: &AppState,
     auth: Option<&AuthContext>,
     params: &HashMap<String, String>,
@@ -70,9 +70,25 @@ async fn filters(
     ))
 }
 
-/// Render rows to Status entities, attach the epic-20 `filtered`
-/// attribute for matching `warn`/`blur` rules, and emit the pagination
-/// `Link` header — the shared tail of every handler.
+/// Render rows to Status entities and attach the epic-20 `filtered`
+/// attribute for matching `warn`/`blur` rules. Shared by chronological
+/// timelines and the ranked trending-posts read.
+pub(crate) async fn render_entities(
+    state: &AppState,
+    rows: &[StatusRow],
+    auth: Option<&AuthContext>,
+    rules: &[Rule],
+) -> Result<Vec<Value>> {
+    let mut ctx = PostContext::new(state);
+    ctx.set_client_app(auth.and_then(|a| a.app_name.as_deref()));
+    let viewer = auth.map(|a| a.account_id);
+    let mut out = posts::entity::status_entities(&ctx, rows, viewer).await?;
+    content_filters::apply::attach_filtered(&state.db, rules, rows, &mut out).await?;
+    Ok(out)
+}
+
+/// Render rows and emit the pagination `Link` header — the shared tail
+/// of every chronological timeline handler.
 async fn render(
     state: &AppState,
     rows: Vec<StatusRow>,
@@ -82,11 +98,7 @@ async fn render(
     params: &HashMap<String, String>,
     limit: i64,
 ) -> Result<(HeaderMap, Json<Value>)> {
-    let mut ctx = PostContext::new(state);
-    ctx.set_client_app(auth.and_then(|a| a.app_name.as_deref()));
-    let viewer = auth.map(|a| a.account_id);
-    let mut out = posts::entity::status_entities(&ctx, &rows, viewer).await?;
-    content_filters::apply::attach_filtered(&state.db, rules, &rows, &mut out).await?;
+    let out = render_entities(state, &rows, auth, rules).await?;
     let cursors = timelines::query::cursors(&rows);
     let headers = paginate::headers(&state.config(), uri, params, &cursors, limit);
     Ok((headers, Json(json!(out))))

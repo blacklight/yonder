@@ -698,9 +698,17 @@
     "empty_home": "La tua home è vuota. Segui qualcuno per riempirla.",
     "empty_local": "Ancora nessun post locale.",
     "empty_explore": "Niente da esplorare.",
+    "empty_trending": "Ancora nessun post di tendenza.",
     "empty_tag": "Nessun post con questo hashtag.",
     "empty_list": "Questa lista è vuota.",
-    "homeIntro": "Ultimi post dal fediverso."
+    "trendingIntro": "Post di tendenza da tutto il fediverso."
+  },
+  "explore": {
+    "tabs": {
+      "label": "Sezioni di Esplora",
+      "trending": "Post di tendenza",
+      "federated": "Timeline federata"
+    }
   },
   "compose": {
     "placeholder": "A cosa stai pensando?",

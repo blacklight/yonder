@@ -15,6 +15,7 @@ import {
   reblog,
   scheduledStatuses,
   tagTimeline,
+  trendingTimeline,
   unbookmark,
   unfavourite,
   unpin,
@@ -55,6 +56,21 @@ describe("statuses api", () => {
     await publicTimeline({ local: true, only_media: true });
     expect(spy.mock.calls[0][0]).toBe(
       "/api/v1/timelines/public?local=true&only_media=true",
+    );
+  });
+
+  it("trendingTimeline defaults to a 20-post page and keeps offsets", async () => {
+    const spy = mockFetch(200, [{ id: "1" }], {
+      link: '</api/v1/trends/statuses?limit=20&offset=20>; rel="next"',
+    });
+    const page = await trendingTimeline();
+    expect(spy.mock.calls[0][0]).toBe("/api/v1/trends/statuses?limit=20");
+    expect(page.next).toBe("/api/v1/trends/statuses?limit=20&offset=20");
+
+    mockFetch(200, []);
+    await trendingTimeline({ offset: 20 });
+    expect(spy.mock.calls[1][0]).toBe(
+      "/api/v1/trends/statuses?limit=20&offset=20",
     );
   });
 

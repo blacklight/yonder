@@ -8,6 +8,7 @@ vi.mock("@/api/statuses", () => ({
   publicTimeline: vi.fn(),
   tagTimeline: vi.fn(),
   listTimeline: vi.fn(),
+  trendingTimeline: vi.fn(),
 }));
 
 import {
@@ -15,12 +16,14 @@ import {
   listTimeline,
   publicTimeline,
   tagTimeline,
+  trendingTimeline,
 } from "@/api/statuses";
 
 const home = vi.mocked(homeTimeline);
 const pub = vi.mocked(publicTimeline);
 const tag = vi.mocked(tagTimeline);
 const list = vi.mocked(listTimeline);
+const trending = vi.mocked(trendingTimeline);
 
 function status(id: string): Status {
   return { id } as Status;
@@ -77,15 +80,30 @@ describe("timeline store", () => {
     pub.mockResolvedValue(page([]));
     tag.mockResolvedValue(page([]));
     list.mockResolvedValue(page([]));
+    trending.mockResolvedValue(page([]));
     const tl = useTimelineStore();
     await tl.load("public");
     await tl.load("public:local");
+    await tl.load("trending");
     await tl.load("hashtag:rust");
     await tl.load("list:7");
     expect(pub).toHaveBeenCalledWith(undefined);
     expect(pub).toHaveBeenCalledWith({ local: true });
+    expect(trending).toHaveBeenCalledWith(undefined);
     expect(tag).toHaveBeenCalledWith("rust", undefined);
     expect(list).toHaveBeenCalledWith("7", undefined);
+  });
+
+  it("parses offset cursors for ranked timelines", async () => {
+    trending.mockResolvedValue(
+      page([status("1")], "http://x/api/v1/trends/statuses?limit=20&offset=20"),
+    );
+    const tl = useTimelineStore();
+    await tl.load("trending");
+    expect(tl.get("trending").next).toEqual({ limit: 20, offset: 20 });
+    trending.mockResolvedValue(page([status("2")]));
+    await tl.loadMore("trending");
+    expect(trending).toHaveBeenLastCalledWith({ limit: 20, offset: 20 });
   });
 
   it("buffers live updates until flushPending", async () => {

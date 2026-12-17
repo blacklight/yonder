@@ -470,8 +470,9 @@ async fn trends_endpoints() {
         return;
     };
     let token = register(&env.app, "tr", "t@x.test").await;
+    let fan = register(&env.app, "trfan", "trf@x.test").await;
     let status = post_status(&env.app, &token, "trending #trendtest").await;
-    // A favourite makes it trend.
+    // Another account's favourite makes it trend (self-approval doesn't).
     let (code, _, _) = request(
         &env.app,
         "POST",
@@ -479,7 +480,7 @@ async fn trends_endpoints() {
             "/api/v1/statuses/{}/favourite",
             status["id"].as_str().unwrap()
         ),
-        Some(&token),
+        Some(&fan),
         None,
     )
     .await;
@@ -508,6 +509,366 @@ async fn trends_endpoints() {
         .filter_map(|s| s["id"].as_str())
         .collect();
     assert!(ids.contains(&status["id"].as_str().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trending_statuses_window_ranking_remote_and_pagination() {
+    let mut config = Config::default();
+    config.timelines.trending_posts_window_hours = 6;
+    // The test mutates interaction timestamps after the first read —
+    // disable the snapshot cache so every request ranks the current rows.
+    config.timelines.trends_cache_seconds = 0;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let author = register(&env.app, "trwa", "trwa@x.test").await;
+    let fan1 = register(&env.app, "trwf1", "trwf1@x.test").await;
+    let fan2 = register(&env.app, "trwf2", "trwf2@x.test").await;
+    let hot = post_status(&env.app, &author, "hot post").await;
+    let cold = post_status(&env.app, &author, "cold post").await;
+    let hot_id = hot["id"].as_str().unwrap();
+    let cold_id = cold["id"].as_str().unwrap();
+
+    // Two kinds of engagement outrank one; likes on a materialized
+    // remote post count toward the same chart as local posts.
+    for (token, path) in [
+        (&fan1, format!("/api/v1/statuses/{hot_id}/favourite")),
+        (&fan2, format!("/api/v1/statuses/{hot_id}/reblog")),
+        (&fan1, format!("/api/v1/statuses/{cold_id}/favourite")),
+    ] {
+        let (code, _, body) = request(&env.app, "POST", &path, Some(token), None).await;
+        assert_eq!(code, StatusCode::OK, "{path}: {body}");
+    }
+    let remote_account: i64 = sqlx::query_scalar(concat!(
+        "INSERT INTO accounts (username, domain, actor_id) ",
+        "VALUES ('remote_trw', 'remote.example', 'https://remote.example/users/remote_trw') ",
+        "RETURNING id"
+    ))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let remote_status: i64 = sqlx::query_scalar(concat!(
+        "INSERT INTO statuses (account_id, content, visibility, local, uri) ",
+        "VALUES ($1, 'remote hot post', 'public', false, ",
+        "'https://remote.example/statuses/trw-remote') RETURNING id"
+    ))
+    .bind(remote_account)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{remote_status}/favourite"),
+        Some(&fan2),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (code, headers, body) = request(
+        &env.app,
+        "GET",
+        "/api/v1/trends/statuses?limit=2",
+        Some(&fan1),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(ids.first(), Some(&hot_id), "{ids:?}");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let link = headers
+        .get(axum::http::header::LINK)
+        .expect("full ranked page emits a pagination Link")
+        .to_str()
+        .unwrap();
+    assert!(link.contains("rel=\"next\""), "{link}");
+    assert!(link.contains("offset=2"), "{link}");
+
+    let (code, _, page2) = request(
+        &env.app,
+        "GET",
+        "/api/v1/trends/statuses?limit=2&offset=2",
+        Some(&fan1),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{page2}");
+    assert_eq!(page2.as_array().unwrap().len(), 1, "{page2}");
+    let mut all_ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+    all_ids.extend(
+        page2
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str().map(str::to_string)),
+    );
+    let remote_id = remote_status.to_string();
+    assert!(all_ids.contains(&cold_id.to_string()), "{all_ids:?}");
+    assert!(all_ids.contains(&remote_id), "{all_ids:?}");
+
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v1/trends/statuses?offset=9223372036854775807",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0, "{body}");
+
+    // The rest of the interaction ledgers join the score as distinct
+    // kinds: one favourite (above) + reaction + reply + quote + vote.
+    let cold_db_id: i64 = cold_id.parse().unwrap();
+    let fan1_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'trwf1' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let fan2_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'trwf2' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    sqlx::query(concat!(
+        "INSERT INTO emoji_reactions (account_id, status_id, emoji) ",
+        "VALUES ($1, $2, '🔥')"
+    ))
+    .bind(fan1_id)
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    // A second reaction of the same kind from the same account is
+    // engagement noise, not another point.
+    sqlx::query(concat!(
+        "INSERT INTO emoji_reactions (account_id, status_id, emoji) ",
+        "VALUES ($1, $2, '🚀')"
+    ))
+    .bind(fan1_id)
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let reply_candidate_id: i64 = sqlx::query_scalar(concat!(
+        "INSERT INTO statuses (account_id, content, visibility, local, in_reply_to_id, ",
+        "in_reply_to_account_id) VALUES ($1, 'a reply', 'public', true, $2, ",
+        "(SELECT account_id FROM statuses WHERE id = $2)) RETURNING id"
+    ))
+    .bind(fan2_id)
+    .bind(cold_db_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    // A private reply is conversation traffic, not a public trend
+    // signal; it must not add fan1's missing reply kind.
+    sqlx::query(concat!(
+        "INSERT INTO statuses (account_id, content, visibility, local, in_reply_to_id, ",
+        "in_reply_to_account_id) VALUES ($1, 'a private reply', 'private', true, $2, ",
+        "(SELECT account_id FROM statuses WHERE id = $2))"
+    ))
+    .bind(fan1_id)
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(concat!(
+        "INSERT INTO statuses (account_id, content, visibility, local, quote_of_id) ",
+        "VALUES ($1, 'a quote', 'public', true, $2)"
+    ))
+    .bind(fan1_id)
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let poll_id: i64 = sqlx::query_scalar("INSERT INTO polls (status_id) VALUES ($1) RETURNING id")
+        .bind(cold_db_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO poll_options (poll_id, idx, title) VALUES ($1, 0, 'yes')")
+        .bind(poll_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE statuses SET poll_id = $1 WHERE id = $2")
+        .bind(poll_id)
+        .bind(cold_db_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO poll_votes (poll_id, account_id, option_idx) VALUES ($1, $2, 0)")
+        .bind(poll_id)
+        .bind(fan2_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // Even an interacted-with boost wrapper is not itself a trending
+    // post; engagement belongs on the original it points at.
+    let boost_wrapper_id: i64 =
+        sqlx::query_scalar("SELECT id FROM statuses WHERE reblog_of_id = $1")
+            .bind(hot_id.parse::<i64>().unwrap())
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO favourites (account_id, status_id) VALUES ($1, $2)")
+        .bind(fan1_id)
+        .bind(boost_wrapper_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    // A reply can be engaging, but the reply itself is not a
+    // top-level trending post.
+    sqlx::query("INSERT INTO favourites (account_id, status_id) VALUES ($1, $2)")
+        .bind(fan1_id)
+        .bind(reply_candidate_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let cfg = env.state.config();
+    let ranked =
+        yonder::timelines::trending::trending(&env.state.db, &env.state.cache, &cfg.timelines, 6)
+            .await
+            .unwrap();
+    let cold_score = ranked
+        .iter()
+        .find(|row| row.status_id == cold_db_id)
+        .map(|row| row.score);
+    assert_eq!(cold_score, Some(5), "{ranked:?}");
+    assert!(
+        !ranked.iter().any(|row| row.status_id == boost_wrapper_id),
+        "{ranked:?}"
+    );
+    assert!(
+        !ranked.iter().any(|row| row.status_id == reply_candidate_id),
+        "{ranked:?}"
+    );
+
+    // Discovery amplification is consent- and context-sensitive:
+    // sensitive posts and discovery opt-outs drop out of the chart.
+    sqlx::query("UPDATE statuses SET sensitive = true WHERE id = $1")
+        .bind(cold_db_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let ranked =
+        yonder::timelines::trending::trending(&env.state.db, &env.state.cache, &cfg.timelines, 6)
+            .await
+            .unwrap();
+    assert!(
+        !ranked.iter().any(|row| row.status_id == cold_db_id),
+        "{ranked:?}"
+    );
+    sqlx::query("UPDATE statuses SET sensitive = false WHERE id = $1")
+        .bind(cold_db_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query(concat!(
+        "UPDATE accounts SET discoverable = false ",
+        "WHERE id = (SELECT account_id FROM statuses WHERE id = $1)"
+    ))
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let ranked =
+        yonder::timelines::trending::trending(&env.state.db, &env.state.cache, &cfg.timelines, 6)
+            .await
+            .unwrap();
+    assert!(
+        !ranked.iter().any(|row| row.status_id == cold_db_id),
+        "{ranked:?}"
+    );
+    sqlx::query(concat!(
+        "UPDATE accounts SET discoverable = true ",
+        "WHERE id = (SELECT account_id FROM statuses WHERE id = $1)"
+    ))
+    .bind(cold_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    // Suspended actors stop contributing to the aggregate without
+    // erasing the legitimate engagement that remains.
+    sqlx::query("UPDATE accounts SET suspended_at = now() WHERE id = $1")
+        .bind(fan2_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let ranked =
+        yonder::timelines::trending::trending(&env.state.db, &env.state.cache, &cfg.timelines, 6)
+            .await
+            .unwrap();
+    let cold_score = ranked
+        .iter()
+        .find(|row| row.status_id == cold_db_id)
+        .map(|row| row.score);
+    assert_eq!(cold_score, Some(3), "{ranked:?}");
+    sqlx::query("UPDATE accounts SET suspended_at = NULL WHERE id = $1")
+        .bind(fan2_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // The configured six-hour window is driven by interaction time,
+    // not by the post's own age: aging hot's like and boost drops it.
+    let hot_db_id: i64 = hot_id.parse().unwrap();
+    sqlx::query(concat!(
+        "UPDATE favourites SET created_at = now() - interval '7 hours' ",
+        "WHERE status_id = $1"
+    ))
+    .bind(hot_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(concat!(
+        "UPDATE statuses SET created_at = now() - interval '7 hours' ",
+        "WHERE reblog_of_id = $1"
+    ))
+    .bind(hot_db_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (code, _, body) = request(&env.app, "GET", "/api/v1/trends/statuses", None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(!ids.contains(&hot_id), "{ids:?}");
+    assert!(ids.contains(&cold_id), "{ids:?}");
+
+    // The API's explicit period remains an override for clients that
+    // deliberately ask for a wider window.
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v1/trends/statuses?period=month",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let ids: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(ids.contains(&hot_id), "{ids:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

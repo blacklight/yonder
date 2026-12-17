@@ -97,8 +97,7 @@ export const router = createRouter({
     {
       path: "/explore",
       name: "explore",
-      component: () => import("@/pages/TimelinePage.vue"),
-      props: { timeline: "public", stream: "public", emptyKey: "explore" },
+      component: () => import("@/pages/ExplorePage.vue"),
     },
     {
       // Threadiverse groups directory — plus the viewer's followed

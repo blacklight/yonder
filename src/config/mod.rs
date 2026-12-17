@@ -222,6 +222,11 @@ impl Config {
                 "timelines.trends_max_limit must be in 1..=100".to_string(),
             ));
         }
+        if !(1..=720).contains(&self.timelines.trending_posts_window_hours) {
+            return Err(crate::Error::Validation(
+                "timelines.trending_posts_window_hours must be in 1..=720".to_string(),
+            ));
+        }
         if !(1..=64).contains(&self.events.max_locations) {
             return Err(crate::Error::Validation(
                 "events.max_locations must be in 1..=64".to_string(),
@@ -1480,10 +1485,14 @@ pub struct TimelinesConfig {
     /// Whether trending hashtags count remote (federated) statuses in
     /// addition to local ones.
     pub trends_include_remote: bool,
-    /// Redis TTL for the trending-tags result cache (seconds).
+    /// Redis TTL for cached trend rankings (seconds).
     pub trends_cache_seconds: u64,
-    /// Upper bound on `GET /api/v1/trends/tags?limit=`.
+    /// Upper bound on `GET /api/v1/trends/*?limit=`.
     pub trends_max_limit: u32,
+    /// Hours of interaction history considered when ranking trending
+    /// posts. Six hours keeps the chart close to Mastodon's fast-moving
+    /// trends while giving small instances enough signal.
+    pub trending_posts_window_hours: u32,
     /// Minimum distinct accounts that must have used a tag for it to
     /// trend (keeps single-user spam off the list).
     pub trends_min_accounts: u32,
@@ -1498,6 +1507,7 @@ impl Default for TimelinesConfig {
             trends_include_remote: true,
             trends_cache_seconds: 300,
             trends_max_limit: 20,
+            trending_posts_window_hours: 6,
             trends_min_accounts: 2,
         }
     }

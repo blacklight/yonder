@@ -16,7 +16,8 @@ import type { Status, Tag } from "@/api/entities";
 /**
  * One component for every timeline — `key` is the folded stream name
  * (`public`, `public:local`, `hashtag:<tag>`, `list:<id>`); `stream`
- * is the subscription name to send (`user` for home).
+ * is the optional live subscription name (`user` for home). Ranked
+ * timelines such as trending omit it because they have no live stream.
  */
 const props = defineProps<{
   timeline: TimelineKey;
@@ -77,8 +78,8 @@ const { vInfinite, ioSupported } = useInfiniteScroll(
 );
 let offStream: (() => void) | null = null;
 
-function streamKey(): string {
-  return props.stream ?? props.timeline;
+function subscribeStream() {
+  return props.stream ? streaming.subscribe(props.stream, onStreamEvent) : null;
 }
 
 function onStreamEvent(ev: { event: string; payload: unknown }) {
@@ -93,14 +94,14 @@ function onStreamEvent(ev: { event: string; payload: unknown }) {
 onMounted(() => {
   void timelines.load(props.timeline);
   if (feedTag.value) void loadTag(feedTag.value);
-  offStream = streaming.subscribe(streamKey(), onStreamEvent);
+  offStream = subscribeStream();
 });
 
 watch(
   () => props.timeline,
   (key, old) => {
     offStream?.();
-    offStream = streaming.subscribe(streamKey(), onStreamEvent);
+    offStream = subscribeStream();
     void timelines.load(key);
     if (feedTag.value) void loadTag(feedTag.value);
     void old;

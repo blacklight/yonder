@@ -248,6 +248,33 @@ async fn local_scope_applies_instance_and_account_gates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bots_are_excluded_unless_explicitly_included() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.instance.directory_local_enabled = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    register(&env.app, "alice").await;
+    register(&env.app, "robot").await;
+    sqlx::query(
+        "UPDATE accounts SET bot = true WHERE username = 'robot' AND domain IS NULL",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (status, body, _) = get(&env.app, "/api/v1/directory?local=true").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(accts(&body), vec!["alice".to_string()]);
+
+    let (status, body, _) =
+        get(&env.app, "/api/v1/directory?local=true&exclude_bots=false").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(accts(&body).contains(&"robot".to_string()), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moderated_and_unapproved_accounts_are_hidden() {
     let _permit = harness::acquire().await;
     let mut config = Config::default();

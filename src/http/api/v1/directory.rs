@@ -83,6 +83,7 @@ fn link_header(
     tag = "accounts",
     params(
         ("local" = Option<bool>, Query, description = "Only list accounts local to this instance"),
+        ("exclude_bots" = Option<bool>, Query, description = "Yonder extension: exclude bot accounts (default true; pass `false` to include them)"),
         ("order" = Option<String>, Query, description = "Yonder extension: only `followers` is supported (the default)"),
         ("offset" = Option<i64>, Query, description = "Skip this many results (default 0)"),
         ("limit" = Option<i64>, Query, description = "Page size (1-80, default 40)"),
@@ -107,6 +108,12 @@ pub async fn list_directory(
         }
     }
     let local = super::timelines::truthy(&params, "local");
+    // Bots are noise on a discovery surface: they are excluded unless
+    // the caller explicitly opts back in with `exclude_bots=false`.
+    let exclude_bots = !matches!(
+        params.get("exclude_bots").map(String::as_str),
+        Some("false") | Some("0")
+    );
     let config = state.config();
     let enabled = if local {
         config.instance.directory_local_enabled
@@ -152,6 +159,9 @@ pub async fn list_directory(
         clauses.push(visibility::BLOCKS_EXCLUSION.to_string());
         clauses.push(visibility::MUTES_EXCLUSION.to_string());
         clauses.push(visibility::DOMAIN_BLOCKS_EXCLUSION.to_string());
+    }
+    if exclude_bots {
+        clauses.push("NOT a.bot".to_string());
     }
     if local {
         clauses.push("a.domain IS NULL".to_string());

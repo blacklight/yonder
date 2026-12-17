@@ -8817,6 +8817,8 @@ export interface operations {
       query?: {
         /** @description Only list accounts local to this instance */
         local?: boolean;
+        /** @description Yonder extension: exclude bot accounts (default true; pass `false` to include them) */
+        exclude_bots?: boolean;
         /** @description Yonder extension: only `followers` is supported (the default) */
         order?: string;
         /** @description Skip this many results (default 0) */

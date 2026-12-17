@@ -5,6 +5,8 @@ import type { Account } from "./entities";
 export interface DirectoryQuery {
   /** Restrict the listing to this instance's users. */
   local?: boolean;
+  /** Include bot accounts — the API excludes them unless this is false. */
+  excludeBots?: boolean;
   offset?: number;
   limit?: number;
 }
@@ -17,6 +19,7 @@ export async function listDirectory(
     path: "/directory",
     query: {
       local: query.local || undefined,
+      exclude_bots: query.excludeBots,
       offset: query.offset,
       limit: query.limit,
     },

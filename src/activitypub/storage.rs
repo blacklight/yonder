@@ -297,27 +297,28 @@ async fn upsert_remote_account(
         .rows_affected()
             > 0;
         if !rekeyed {
-            if let Some(name) = doc_str(actor_data, "preferredUsername") {
-                if let Some(domain) = url_domain(canonical_id) {
-                    let spare = super::lookup::free_username(
-                        pool,
-                        &domain,
-                        &format!("{name}.alias"),
-                        actor_id,
-                    )
-                    .await
-                    .unwrap_or_else(|_| format!("{name}.alias"));
-                    sqlx::query(
-                        "UPDATE accounts SET username = $2, updated_at = now() \
-                         WHERE actor_id = $1 AND lower(username) = lower($3)",
-                    )
+            // The canonical row already owns the actor: the row keyed
+            // by the fetched URI is a duplicate minted when the actor
+            // was first met through this alias (its `(username,
+            // domain)` collision was disambiguated to `X.2`-style
+            // names). Merge it into the canonical row instead of
+            // leaving a second live copy of the same person — the
+            // merge also frees the claimed username, so the guarded
+            // rename below lands the real name on the canonical row.
+            let alias_row: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
                     .bind(actor_id)
-                    .bind(&spare)
-                    .bind(name)
-                    .execute(pool)
+                    .fetch_optional(pool)
                     .await
                     .map_err(db_err)?;
-                }
+            let canonical_row: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+                    .bind(canonical_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(db_err)?;
+            if let (Some(alias_id), Some(canonical_id)) = (alias_row, canonical_row) {
+                merge_alias_actor_row(pool, alias_id, canonical_id).await?;
             }
         }
     }
@@ -1411,6 +1412,173 @@ pub async fn upsert_remote_actor_row(
     dispatcher: &crate::jobs::Dispatcher,
 ) -> Result<Option<i64>> {
     upsert_remote_account(pool, config, actor_id, actor_data, dispatcher).await
+}
+
+/// Merge a duplicate alias-keyed account row into the canonical row
+/// of the same actor.
+///
+/// The same remote actor is reachable under several URI forms — the
+/// canonical AP id (`/users/X`) and the profile URL (`/@X`), which
+/// Mastodon-family servers both serve the actor document from. A row
+/// minted through the alias form (a mention href, a stub insert)
+/// duplicates the canonical row and, having lost the `(username,
+/// domain)` race, lives under a disambiguated name (`X.2`, `X.alias`).
+/// This repoints the edges such a row can carry and deletes it; the
+/// canonical row keeps its own data. Keep the table list in sync with
+/// `migrations/0073_dedupe_alias_actors.up.sql`.
+pub(crate) async fn merge_alias_actor_row(
+    pool: &PgPool,
+    alias_id: i64,
+    canonical_id: i64,
+) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    // Lock the alias row first: a concurrent insert referencing it takes
+    // a KEY SHARE lock that now waits for this merge, then fails its
+    // foreign key instead of being cascaded away by the final DELETE.
+    sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+        .bind(alias_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    // Unique-keyed tables: drop rows that would collide with the
+    // canonical twin's row, then repoint the rest.
+    sqlx::query(
+        "DELETE FROM status_mentions m USING status_mentions c \
+         WHERE m.account_id = $1 AND c.status_id = m.status_id AND c.account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE status_mentions SET account_id = $2 WHERE account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM favourites m USING favourites c \
+         WHERE m.account_id = $1 AND c.status_id = m.status_id AND c.account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE favourites SET account_id = $2 WHERE account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM status_pins m USING status_pins c \
+         WHERE m.account_id = $1 AND c.status_id = m.status_id AND c.account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE status_pins SET account_id = $2 WHERE account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM remote_network_syncs m USING remote_network_syncs c \
+         WHERE m.account_id = $1 AND c.direction = m.direction AND c.account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE remote_network_syncs SET account_id = $2 WHERE account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM remote_network_edges m USING remote_network_edges c \
+         WHERE m.member_account_id = $1 AND c.account_id = m.account_id \
+           AND c.direction = m.direction AND c.member_account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "UPDATE remote_network_edges SET member_account_id = $2 WHERE member_account_id = $1",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM remote_network_edges m USING remote_network_edges c \
+         WHERE m.account_id = $1 AND c.member_account_id = m.member_account_id \
+           AND c.direction = m.direction AND c.account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE remote_network_edges SET account_id = $2 WHERE account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    // Pending follow requests aimed at the alias are re-aimed at the
+    // canonical account; a request already pending there wins.
+    sqlx::query(
+        "DELETE FROM follow_requests m USING follow_requests c \
+         WHERE m.target_account_id = $1 AND c.account_id = m.account_id \
+           AND c.target_account_id = $2",
+    )
+    .bind(alias_id)
+    .bind(canonical_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("UPDATE follow_requests SET target_account_id = $2 WHERE target_account_id = $1")
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    // Constraint-free references update in place.
+    for (table, column) in [
+        ("statuses", "account_id"),
+        ("statuses", "in_reply_to_account_id"),
+        ("media_attachments", "account_id"),
+        ("notifications", "from_account_id"),
+        ("private_history_messages", "sender_account_id"),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET {column} = $2 WHERE {column} = $1"
+        ))
+        .bind(alias_id)
+        .bind(canonical_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    }
+    // Anything not repointed above cascades away with the row.
+    sqlx::query("DELETE FROM accounts WHERE id = $1")
+        .bind(alias_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(())
 }
 
 /// SQL predicate over an `accounts` row alias for remote actors safe

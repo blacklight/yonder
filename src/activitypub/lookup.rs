@@ -252,7 +252,7 @@ pub(crate) async fn self_actor_account(
 /// the account id. Callers wanting the row enriched either enqueue
 /// `RemoteActorFetch` themselves ([`upsert_remote_stub`]) or rely on
 /// the lazy refresh on the next profile read.
-pub(crate) async fn upsert_remote_stub_row(
+pub async fn upsert_remote_stub_row(
     db: &PgPool,
     config: &crate::config::Config,
     actor_url: &str,
@@ -271,6 +271,25 @@ async fn upsert_remote_stub_row_inner(
     actor_url: &str,
 ) -> Result<i64> {
     if let Some(id) = self_actor_account(db, config, actor_url).await? {
+        return Ok(id);
+    }
+    // The URL may be an alias of an already-known actor: Mastodon-family
+    // servers serve the actor document from both the canonical AP id
+    // (`/users/X`) and the profile URL (`/@X`), and mention hrefs carry
+    // the profile form. Reusing the known row prevents minting a
+    // duplicate keyed by the alias — the duplicate would lose the
+    // `(username, domain)` race and live on as an `X.2` phantom. An
+    // actor_id match wins over a url match (the canonical row is
+    // preferred when an alias-keyed duplicate already exists).
+    if let Some(id) = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE actor_id = $1 OR url = $1 \
+         ORDER BY (url = $1), id LIMIT 1",
+    )
+    .bind(actor_url)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| ActivityPubError::General(format!("storage error: {e}")))?
+    {
         return Ok(id);
     }
     let domain = crate::activitypub::moderation::actor_domain(actor_url)

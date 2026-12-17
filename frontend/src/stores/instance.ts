@@ -36,6 +36,18 @@ export const useInstanceStore = defineStore("instance", () => {
     () =>
       entity.value !== null && entity.value.yonder?.groups_enabled !== false,
   );
+  // Profile-directory gates are advertised only by servers that implement
+  // the directory; absent values therefore mean off rather than on.
+  const profileDirectoryGlobalEnabled = computed(
+    () => entity.value?.yonder?.directory_enabled === true,
+  );
+  const profileDirectoryLocalEnabled = computed(
+    () => entity.value?.yonder?.directory_local_enabled === true,
+  );
+  const profileDirectoryEnabled = computed(
+    () =>
+      profileDirectoryGlobalEnabled.value || profileDirectoryLocalEnabled.value,
+  );
   let inflight: Promise<InstanceEntity | null> | null = null;
 
   /** Fetch the instance entity once; failures stay unloaded — every
@@ -56,6 +68,9 @@ export const useInstanceStore = defineStore("instance", () => {
     eventsGeocoding,
     eventsMapProvider,
     groupsEnabled,
+    profileDirectoryGlobalEnabled,
+    profileDirectoryLocalEnabled,
+    profileDirectoryEnabled,
     ensure,
   };
 });

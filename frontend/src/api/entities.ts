@@ -688,6 +688,10 @@ export interface InstanceEntity {
     events_enabled?: boolean;
     /** `groups.enabled` — absent on older servers. */
     groups_enabled?: boolean;
+    /** Global profile directory (`instance.directory_enabled`). */
+    directory_enabled?: boolean;
+    /** Local profile directory (`instance.directory_local_enabled`). */
+    directory_local_enabled?: boolean;
     /** `[events.geocoding]` provider name, or null/absent when off. */
     events_geocoding?: "nominatim" | "google" | null;
     /** `[events] map_provider` — `osm` (default) or `google`. */

@@ -20,6 +20,7 @@ pub mod apps;
 pub mod blocks;
 pub mod conversations;
 pub mod custom_emojis;
+pub mod directory;
 pub mod emoji_admin;
 pub mod events;
 pub mod featured_tags;
@@ -180,6 +181,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // unlayered (cheap reads) or carries its own bucket — axum's
         // `route_layer` wraps only routes registered *before* it.
         .route_layer(ratelimit::layer(state, "authentication"))
+        // Public profile directory — scope-specific instance gates live
+        // in the handler so global and local directories can be toggled
+        // independently.
+        .route("/api/v1/directory", get(directory::list_directory))
         .route("/api/v1/instance", get(instance::instance))
         // Long-form about text — static segment must outrank
         // `/instance/{anything}` fallthroughs; it doesn't conflict
@@ -1276,6 +1281,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     accounts::account_featured_tags,
     accounts::sync_remote,
     accounts::resend_confirmation,
+    directory::list_directory,
     markers::get_markers,
     markers::save_markers,
     announcements::list,

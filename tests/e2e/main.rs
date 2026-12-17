@@ -17,6 +17,7 @@ mod cli;
 mod client_compat;
 mod conversations;
 mod db;
+mod directory;
 mod feeds;
 mod filters_tags_emoji;
 mod frontends;

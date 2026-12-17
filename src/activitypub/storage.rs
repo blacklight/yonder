@@ -409,6 +409,9 @@ async fn upsert_remote_account(
         .as_deref()
         .map(|t| matches!(t, "Service" | "Application"))
         .unwrap_or(false);
+    // The origin actor's directory/discovery consent. Partial documents
+    // that omit the flag leave the stored value untouched below.
+    let discoverable = actor_data.get("discoverable").and_then(Value::as_bool);
     let avatar = actor_data
         .get("icon")
         .and_then(|i| i.get("url"))
@@ -487,11 +490,11 @@ async fn upsert_remote_account(
             outbox_url, public_key, actor_data, display_name, bio, bot,
             avatar_remote_url, banner_remote_url,
             followers_count, following_count, statuses_count,
-            profile_fields, created_at, actor_type
+            profile_fields, created_at, actor_type, discoverable
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
                   COALESCE($15, 0), COALESCE($16, 0), COALESCE($17, 0),
                   COALESCE($18, '[]'::jsonb), COALESCE($19, now()),
-                  COALESCE($20, 'Person'))
+                  COALESCE($20, 'Person'), COALESCE($21, true))
         ON CONFLICT (actor_id) DO UPDATE SET
             url = EXCLUDED.url,
             inbox = EXCLUDED.inbox,
@@ -510,6 +513,7 @@ async fn upsert_remote_account(
             profile_fields = COALESCE($18, accounts.profile_fields),
             created_at = COALESCE($19, accounts.created_at),
             actor_type = COALESCE($20, accounts.actor_type),
+            discoverable = COALESCE($21, accounts.discoverable),
             updated_at = now()
         RETURNING id
         "#,
@@ -534,6 +538,7 @@ async fn upsert_remote_account(
     .bind(&profile_fields)
     .bind(published)
     .bind(actor_type)
+    .bind(discoverable)
     .fetch_one(pool)
     .await
     .map(Some)

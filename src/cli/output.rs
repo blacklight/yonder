@@ -140,19 +140,18 @@ fn redact_url_userinfo(message: &str) -> String {
 /// `{"error": "...", "kind": "..."}` on stderr, human mode writes
 /// `error: ...`. Machine output keeps the client-facing
 /// [`Error::public_message`] — infrastructure variants stay generic
-/// so internals (and any config value a figment error might echo)
-/// never leak, and URL user-info is scrubbed either way. Human mode
-/// shows the real message (a migration checksum mismatch is
-/// undiagnosable behind "Internal server error") — except `Config`,
-/// whose figment text can echo config-file values.
+/// so internals never leak — and URL user-info is scrubbed either
+/// way. Human mode shows the real message (a migration checksum
+/// mismatch is undiagnosable behind "Internal server error").
+/// `Config` errors go through [`crate::error::sanitize_config_error`]
+/// in both modes: figment's own text can echo config-file values,
+/// while the sanitized form keeps the key, line and column an
+/// operator needs.
 pub fn render_error(error: &Error, json: bool) {
-    let raw = if json {
-        error.public_message().into_owned()
-    } else {
-        match error {
-            Error::Config(_) => error.public_message().into_owned(),
-            e => e.to_string(),
-        }
+    let raw = match (json, error) {
+        (_, Error::Config(inner)) => crate::error::sanitize_config_error(inner),
+        (true, _) => error.public_message().into_owned(),
+        (false, e) => e.to_string(),
     };
     let message = redact_url_userinfo(&raw);
     if json {

@@ -175,3 +175,194 @@ impl IntoResponse for Error {
             .into_response()
     }
 }
+
+/// Render a `figment` configuration error for an operator without
+/// echoing configuration values.
+///
+/// figment's own `Display` is not safe to print: `InvalidType` and
+/// `InvalidValue` kinds quote the offending value, and TOML parse
+/// errors quote the offending source line — both can hold secrets.
+/// This renderer keeps the parts that make startup failures
+/// diagnosable: the line and column of a TOML parse error, the
+/// dotted key path of a deserialization error, the error description
+/// and the source file.
+pub fn sanitize_config_error(error: &figment::Error) -> String {
+    error
+        .clone()
+        .into_iter()
+        .map(|err| sanitize_one(&err))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn sanitize_one(err: &figment::Error) -> String {
+    use figment::error::Kind;
+    let mut out = match &err.kind {
+        Kind::Message(message) => sanitize_message(message),
+        Kind::InvalidType(_, expected) => format!("invalid type, expected {expected}"),
+        Kind::InvalidValue(_, expected) => format!("invalid value, expected {expected}"),
+        Kind::InvalidLength(n, expected) => format!("invalid length {n}, expected {expected}"),
+        // The offending variant is a configuration value — name only
+        // the key it was set on, never the value.
+        Kind::UnknownVariant(_, _) => "unknown value".to_string(),
+        Kind::UnknownField(field, _) => format!("unknown key `{field}`"),
+        Kind::MissingField(field) => format!("missing key `{field}`"),
+        Kind::DuplicateField(field) => format!("duplicate key `{field}`"),
+        Kind::ISizeOutOfRange(n) => format!("signed integer {n} out of range"),
+        Kind::USizeOutOfRange(n) => format!("unsigned integer {n} out of range"),
+        Kind::Unsupported(_) => "unsupported type".to_string(),
+        Kind::UnsupportedKey(_, expected) => format!("unsupported key type, need {expected}"),
+    };
+    if !err.path.is_empty() {
+        out.push_str(&format!(" for key `{}`", err.path.join(".")));
+    }
+    if let Some(path) = err
+        .metadata
+        .as_ref()
+        .and_then(|m| m.source.as_ref())
+        .and_then(|s| s.file_path())
+    {
+        out.push_str(&format!(" in {}", path.display()));
+    }
+    out
+}
+
+/// TOML parse errors look like:
+///
+/// ```text
+/// TOML parse error at line 2, column 1
+///   |
+/// 2 | port = 2
+///   | ^
+/// duplicate key `port` in document root
+/// ```
+///
+/// Keep the header's line and column plus the trailing description
+/// lines, and drop the middle source snippet — it echoes the file
+/// content verbatim, secrets included. Other message kinds come from
+/// providers and may quote arbitrary input, so they reduce to a
+/// generic phrase.
+fn sanitize_message(message: &str) -> String {
+    let Some(header) = message.lines().next() else {
+        return "invalid configuration".to_string();
+    };
+    if !header.starts_with("TOML parse error") {
+        return "invalid configuration".to_string();
+    }
+    let position = parse_position(header)
+        .map(|(line, column)| format!(" at line {line}, column {column}"))
+        .unwrap_or_default();
+    // Snippet lines are `  |`, `  | ^` or `42 | <source>`; everything
+    // else after the header is the error description.
+    let description: Vec<&str> = message
+        .lines()
+        .skip(1)
+        .filter(|line| !is_snippet_line(line))
+        .collect();
+    if description.is_empty() {
+        return format!("TOML parse error{position}");
+    }
+    format!("TOML parse error{position}: {}", description.join("; "))
+}
+
+fn is_snippet_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('|') {
+        return true;
+    }
+    match trimmed.split_once('|') {
+        Some((number, _)) => {
+            !number.is_empty() && number.trim().chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Extract `(line, column)` from a `TOML parse error at line L, column C`
+/// header. Returns `None` when either number is absent or malformed.
+fn parse_position(header: &str) -> Option<(usize, usize)> {
+    let parse_after = |marker: &str| -> Option<usize> {
+        let start = header.find(marker)? + marker.len();
+        let digits: String = header[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse().ok()
+    };
+    Some((parse_after("line ")?, parse_after("column ")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use figment::providers::{Format, Toml};
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    struct Mini {
+        port: u16,
+    }
+
+    fn extract_error(toml: &str) -> figment::Error {
+        figment::Figment::new()
+            .merge(Toml::string(toml))
+            .extract::<Mini>()
+            .map(|mini| mini.port)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn duplicate_key_keeps_position_and_key_without_source_lines() {
+        let err = extract_error("port = 1\nport = 2\n");
+        let rendered = sanitize_config_error(&err);
+        assert!(
+            rendered.contains("at line 2, column 1"),
+            "position missing: {rendered}"
+        );
+        assert!(
+            rendered.contains("duplicate key `port`"),
+            "description missing: {rendered}"
+        );
+        assert!(
+            !rendered.contains("port = 2"),
+            "source snippet leaked: {rendered}"
+        );
+    }
+
+    #[test]
+    fn wrong_type_keeps_key_but_not_value() {
+        let err = extract_error("port = \"hunter2\"\n");
+        let rendered = sanitize_config_error(&err);
+        assert!(rendered.contains("invalid type"), "{rendered}");
+        assert!(rendered.contains("expected u16"), "{rendered}");
+        assert!(rendered.contains("key `port`"), "{rendered}");
+        assert!(
+            !rendered.contains("hunter2"),
+            "value leaked: {rendered}"
+        );
+    }
+
+    #[test]
+    fn out_of_range_value_is_not_echoed() {
+        let err = extract_error("port = 99999\n");
+        let rendered = sanitize_config_error(&err);
+        assert!(rendered.contains("invalid value"), "{rendered}");
+        assert!(rendered.contains("key `port`"), "{rendered}");
+        assert!(
+            !rendered.contains("99999"),
+            "value leaked: {rendered}"
+        );
+    }
+
+    #[test]
+    fn syntax_error_description_survives_without_snippet() {
+        let err = extract_error("port = [unclosed\n");
+        let rendered = sanitize_config_error(&err);
+        assert!(rendered.contains("at line 1, column 9"), "{rendered}");
+        assert!(rendered.contains("invalid array"), "{rendered}");
+        assert!(
+            !rendered.contains("[unclosed"),
+            "source snippet leaked: {rendered}"
+        );
+    }
+}

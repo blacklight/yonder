@@ -1411,7 +1411,9 @@ async fn remote_fetch_materializes_trusted_objects() {
 /// stub INSERT collided on `uix_accounts_username_domain` and aborted
 /// the whole materialization — remote posts unresolvable by URL,
 /// quote targets parked forever. The stub must disambiguate, and a
-/// later fetch of the alias must rekey it onto the document `id`.
+/// later fetch of the alias must merge the duplicate row into the
+/// canonical one (they are the same actor — leaving both live is the
+/// phantom-pair shape migration 0073 cleans up).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_fetch_survives_stale_actor_alias() {
     let _permit = harness::acquire().await;
@@ -1453,10 +1455,12 @@ async fn remote_fetch_survives_stale_actor_alias() {
         .unwrap();
     assert_eq!(stub_name, "eve.2");
 
-    // Fetching the stale alias rekeys nothing while the canonical row
-    // exists — but it releases the claimed `eve` name so the canonical
-    // row wins the guarded rename, and the alias URL resolves to the
-    // canonical account.
+    // Fetching the stale alias merges the duplicate row into the
+    // canonical one: the document served at the alias claims the
+    // canonical `id`, so both rows are the same actor. The merge
+    // releases the claimed `eve` name, the canonical row wins the
+    // guarded rename, and the alias URL resolves to the canonical
+    // account.
     let ap = env.state.ap.clone().unwrap();
     let job = yonder::activitypub::incoming::RemoteActorFetchJob::new(ap);
     let ctx = yonder::jobs::JobContext {
@@ -1479,16 +1483,16 @@ async fn remote_fetch_survives_stale_actor_alias() {
             .await
             .unwrap();
     assert_eq!(canonical_name, "eve");
-    let alias_name: String =
-        sqlx::query_scalar("SELECT username FROM accounts WHERE actor_id = $1")
-            .bind(format!("{base}/@oldname"))
-            .fetch_one(&env.state.db)
-            .await
-            .unwrap();
-    assert_eq!(alias_name, "eve.alias");
+    let alias_row: Option<i64> = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(format!("{base}/@oldname"))
+        .fetch_optional(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(alias_row, None, "alias row must be merged away");
 
-    // The alias URL resolves from the DB to its (now clearly-named)
-    // stale row — an account result, not a crash or a miss.
+    // The alias URL still resolves — through a re-fetch that
+    // canonicalizes onto the document `id` — to the canonical account,
+    // not a crash, a miss, or a phantom duplicate.
     let encoded = url::form_urlencoded::byte_serialize(format!("{base}/@oldname").as_bytes())
         .collect::<String>();
     let (_, body) = request(
@@ -1499,7 +1503,7 @@ async fn remote_fetch_survives_stale_actor_alias() {
         None,
     )
     .await;
-    assert_eq!(body["accounts"][0]["username"], "eve.alias", "{body}");
+    assert_eq!(body["accounts"][0]["username"], "eve", "{body}");
 }
 
 /// Songhive/Funkwhale `/activities/…` URLs resolve: the doc can be a

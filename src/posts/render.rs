@@ -484,7 +484,7 @@ pub(crate) fn strip_anchor_text_trackers(html: &str) -> Cow<'_, str> {
                 .into_owned()
         };
         // Mastodon splits the URL across spans — flatten before comparing.
-        let text = decode_html_entities(&ANY_TAG_RE.replace_all(inner, "").to_string());
+        let text = decode_html_entities(ANY_TAG_RE.replace_all(inner, "").as_ref());
         let text = text.trim();
         if is_linkable_url(text)
             && text != stripped

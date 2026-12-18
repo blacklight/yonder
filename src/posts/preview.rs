@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     activitypub::ApContext,
+    config::Config,
     jobs::{Dispatcher, JobContext, JobHandler, JobKind, Queue},
     Error, Result,
 };
@@ -87,15 +88,26 @@ pub async fn enqueue(ctx: &PostContext, status: &StatusRow, media_ids: &[i64]) {
 /// profile-page card (Mastodon skips `mention`/`hashtag` anchors the
 /// same way). `None` → no preview.
 pub fn extract_first_url(ctx: &PostContext, source: &str, excl: &LinkExclusions) -> Option<String> {
-    let base = ctx.base_url();
-    let domain = ctx.config.instance.domain.to_lowercase();
+    first_card_url(source, excl, &ctx.config, &ctx.base_url())
+}
+
+/// The pure core of [`extract_first_url`] — unit-testable without a
+/// `PostContext` (db/redis/media).
+fn first_card_url(
+    source: &str,
+    excl: &LinkExclusions,
+    config: &Config,
+    base_url: &str,
+) -> Option<String> {
+    let base = base_url.to_lowercase();
+    let domain = config.instance.domain.to_lowercase();
     for m in url_scan(source) {
         let (url, _) = super::render::split_url_trailing(m);
         let lower = url.to_lowercase();
-        if !super::render::scheme_allowed(url, &ctx.config) {
+        if !super::render::scheme_allowed(url, config) {
             continue;
         }
-        if lower.starts_with(&base.to_lowercase())
+        if lower.starts_with(&base)
             || lower.starts_with(&format!("http://{domain}"))
             || lower.starts_with(&format!("https://{domain}"))
         {
@@ -104,7 +116,9 @@ pub fn extract_first_url(ctx: &PostContext, source: &str, excl: &LinkExclusions)
         if url_excluded(url, excl) {
             continue;
         }
-        return Some(url.to_string());
+        // The card fetch is an outbound request — it must not carry
+        // the link's trackers either.
+        return Some(crate::urls::strip_trackers(url).into_owned());
     }
     None
 }
@@ -855,6 +869,32 @@ mod tests {
         let e = excl();
         assert!(!url_excluded("https://example.com/article", &e));
         assert!(!url_excluded("https://remote.test/blog/post", &e));
+    }
+
+    #[test]
+    fn first_card_url_strips_utm() {
+        let cfg = Config::default();
+        let e = excl();
+        assert_eq!(
+            first_card_url(
+                "read https://blog.example/post?utm_source=rss&utm_medium=social&id=9 now",
+                &e,
+                &cfg,
+                "https://yonder.test",
+            )
+            .as_deref(),
+            Some("https://blog.example/post?id=9")
+        );
+        // Own-instance URLs stay ineligible, with or without trackers.
+        assert_eq!(
+            first_card_url(
+                "local https://yonder.test/notice/1?utm_source=x",
+                &e,
+                &cfg,
+                "https://yonder.test",
+            ),
+            None
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //! [`sanitize_html`] reuses the strict allowlist for inbound remote
 //! `content` — remote HTML is never trusted raw.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -105,9 +106,10 @@ pub fn render(
             RenderedPost { html, hashtags }
         }
         _ => {
+            let source = strip_source_url_trackers(source);
             let (masked, math_spans) = if config.math.enabled {
-                let protected = plain_url_ranges(source);
-                super::math::extract_source_math(source, &protected, &config.math)
+                let protected = plain_url_ranges(&source);
+                super::math::extract_source_math(&source, &protected, &config.math)
             } else {
                 (source.to_string(), Vec::new())
             };
@@ -170,6 +172,26 @@ fn plain_url_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
     URL_RE.find_iter(source).map(|m| m.range()).collect()
 }
 
+/// `source` with `utm_*` parameters stripped from every http(s) URL
+/// token — pubby's [`render_post_html`] linkifies tokens verbatim, so
+/// the strip must happen before it. Only the rendered HTML is cleaned;
+/// the caller keeps storing the author's source text untouched.
+fn strip_source_url_trackers(source: &str) -> Cow<'_, str> {
+    let ranges = plain_url_ranges(source);
+    if ranges.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0usize;
+    for r in ranges {
+        out.push_str(&source[last..r.start]);
+        out.push_str(&crate::urls::strip_trackers(&source[r.clone()]));
+        last = r.end;
+    }
+    out.push_str(&source[last..]);
+    Cow::Owned(out)
+}
+
 /// A Markdown `![alt](url)` image, normalized for federation: the URL
 /// is scheme-checked against `content.valid_url_schemes` and the alt
 /// text is the flattened image description (capped like media alt
@@ -224,6 +246,9 @@ pub fn markdown_images(source: &str, config: &Config) -> Vec<InlineImage> {
         }
         let alt: String = alt.split_whitespace().collect::<Vec<_>>().join(" ");
         let alt: String = alt.chars().take(5000).collect();
+        // The attachment URL federates — strip its trackers too, so it
+        // matches the sanitized inline `<img src>` (also stripped).
+        let dest_url = crate::urls::strip_trackers(&dest_url).into_owned();
         if !scheme_allowed(&dest_url, config) || !seen.insert((dest_url.clone(), alt.clone())) {
             continue;
         }
@@ -410,6 +435,13 @@ fn sanitize_html_inner(html: &str, config: &Config, allow_images: bool) -> Strin
         tag_attrs.insert("img", img_attrs);
     }
     builder.tag_attributes(tag_attrs);
+    // Link/image URLs lose their `utm_*` trackers here — the one pass
+    // every sanitized HTML takes, so markdown output, inbound remote
+    // content, webmentions and restores all come out clean.
+    builder.attribute_filter(|element, attribute, value| match (element, attribute) {
+        ("a", "href") | ("img", "src") => Some(crate::urls::strip_trackers(value)),
+        _ => Some(Cow::Borrowed(value)),
+    });
     builder.clean(html).to_string()
 }
 
@@ -816,10 +848,22 @@ fn enhance_segment(
                 .unwrap_or(segment.len());
             let raw = &segment[pos..end];
             let (url, tail) = split_url_trailing(raw);
-            if url.len() > "https://".len() && scheme_allowed(url, config) && is_linkable_url(url) {
-                out.push_str(&render_link_anchor(url, None, None));
+            // Text nodes carry pulldown/pubby-escaped entities — a
+            // query `&` arrives as `&`. Decode before matching so
+            // the anchor (and the tracker strip) sees the real URL;
+            // the escaped original goes back out when not linkable.
+            let decoded = decode_html_entities(url);
+            if decoded.len() > "https://".len()
+                && scheme_allowed(&decoded, config)
+                && is_linkable_url(&decoded)
+            {
+                out.push_str(&render_link_anchor(
+                    &crate::urls::strip_trackers(&decoded),
+                    None,
+                    None,
+                ));
             } else {
-                out.push_str(url);
+                out.push_str(&html_escape(&decoded));
             }
             // Anything stripped as trailing punctuation is plain text.
             out.push_str(tail);
@@ -1224,6 +1268,72 @@ mod tests {
         assert!(r.html.contains("href=\"https://example.com\""));
         assert!(r.html.contains("rel=\"tag\""));
         assert_eq!(r.hashtags, vec!["tag"]);
+    }
+
+    #[test]
+    fn plain_and_markdown_links_lose_utm_trackers() {
+        // Plain: pubby linkifies the pre-stripped source token;
+        // markdown: enhance_segment strips before `render_link_anchor`.
+        for content_type in ["text/plain", "text/markdown"] {
+            let r = render(
+                "see https://example.com/post?utm_source=rss&id=1 today",
+                content_type,
+                &[],
+                "https://y.test",
+                &cfg(),
+            );
+            assert!(
+                r.html.contains("href=\"https://example.com/post?id=1\""),
+                "{content_type}: {}",
+                r.html
+            );
+            assert!(!r.html.contains("utm_"), "{content_type}: {}", r.html);
+        }
+    }
+
+    #[test]
+    fn plain_source_strip_touches_only_url_tokens() {
+        assert_eq!(
+            strip_source_url_trackers("a https://e.com/p?utm_source=x&utm_i=1&b=2 b"),
+            "a https://e.com/p?b=2 b"
+        );
+        assert_eq!(strip_source_url_trackers("no urls here"), "no urls here");
+        assert_eq!(strip_source_url_trackers(""), "");
+    }
+
+    #[test]
+    fn sanitized_html_loses_utm_trackers() {
+        let html = sanitize_html(
+            "<p><a href=\"https://example.com/a?utm_source=m&id=2\">x</a></p>",
+            &cfg(),
+        );
+        assert!(
+            html.contains("href=\"https://example.com/a?id=2\""),
+            "{html}"
+        );
+        assert!(!html.contains("utm_"), "{html}");
+    }
+
+    #[test]
+    fn remote_html_utm_image_matches_stripped_attachment() {
+        // The inline `<img src>` is stripped by the sanitizer, so an
+        // attachment URL without trackers still matches and the image
+        // stays inline instead of duplicating as a media row.
+        let allowed: HashSet<String> = ["https://img.example/pic.png".to_string()].into();
+        let (html, kept) = render_remote_html(
+            "<p><img src=\"https://img.example/pic.png?utm_source=rss\" alt=\"a cat\"></p>",
+            &cfg(),
+            &allowed,
+            false,
+        );
+        assert_eq!(kept.len(), 1, "{html}");
+    }
+
+    #[test]
+    fn markdown_images_strip_utm() {
+        let imgs = markdown_images("![alt](https://img.example/pic.png?utm_source=rss)", &cfg());
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].url, "https://img.example/pic.png");
     }
 
     #[test]

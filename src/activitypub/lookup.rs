@@ -281,8 +281,15 @@ async fn upsert_remote_stub_row_inner(
     // `(username, domain)` race and live on as an `X.2` phantom. An
     // actor_id match wins over a url match (the canonical row is
     // preferred when an alias-keyed duplicate already exists).
+    // The `OR` defeats `ix_accounts_url` (partial on `domain IS NOT
+    // NULL`, which `url = $1` can't be proven to satisfy), forcing a
+    // seq scan over the whole table — probe each side separately so
+    // both branches hit their indexes.
     if let Some(id) = sqlx::query_scalar(
-        "SELECT id FROM accounts WHERE actor_id = $1 OR url = $1 \
+        "SELECT id FROM (\
+           SELECT id, url FROM accounts WHERE actor_id = $1 \
+           UNION ALL \
+           SELECT id, url FROM accounts WHERE url = $1 AND domain IS NOT NULL) s \
          ORDER BY (url = $1), id LIMIT 1",
     )
     .bind(actor_url)

@@ -334,7 +334,9 @@ async fn run(
             return Err(Error::NotFound("remote outbox".to_string()))
         }
         RemoteFetch::RateLimited | RemoteFetch::Failed => {
-            return Err(Error::Internal(format!(
+            // The remote is throttling us or broken — the caller's
+            // request isn't at fault, so 502 rather than a 500.
+            return Err(Error::Upstream(format!(
                 "remote outbox unreachable: {outbox_url}"
             )))
         }

@@ -549,8 +549,15 @@ pub async fn resolve_account(ctx: Ctx<'_>, input: &str) -> Result<i64> {
     // or `url` (the profile URL remote software sometimes addresses).
     if input.contains("://") || input.starts_with("acct:") {
         let uri = input.strip_prefix("acct:").unwrap_or(input);
+        // Split the `OR` into two indexed probes — `ix_accounts_url`
+        // is partial (`domain IS NOT NULL`) and unusable through the `OR`.
         let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM accounts WHERE (actor_id = $1 OR url = $1) AND deleted_at IS NULL",
+            "SELECT id FROM (\
+               SELECT id, url FROM accounts WHERE actor_id = $1 AND deleted_at IS NULL \
+               UNION ALL \
+               SELECT id, url FROM accounts \
+                WHERE url = $1 AND domain IS NOT NULL AND deleted_at IS NULL) s \
+             ORDER BY (url = $1) LIMIT 1",
         )
         .bind(uri)
         .fetch_optional(ctx.db)

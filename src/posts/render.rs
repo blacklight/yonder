@@ -442,7 +442,65 @@ fn sanitize_html_inner(html: &str, config: &Config, allow_images: bool) -> Strin
         ("a", "href") | ("img", "src") => Some(crate::urls::strip_trackers(value)),
         _ => Some(Cow::Borrowed(value)),
     });
-    builder.clean(html).to_string()
+    // Anchor *text* is not an attribute, so ammonia can't touch it —
+    // URL-shaped anchor text is re-emitted from the stripped href here.
+    strip_anchor_text_trackers(&builder.clean(html).to_string()).into_owned()
+}
+
+static ANCHOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#).unwrap());
+static ANCHOR_HREF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bhref="([^"]*)""#).unwrap());
+static ANY_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<[^>]*>"#).unwrap());
+
+/// Rewrite `<a>` anchors whose visible text *is* the linked URL: the
+/// href loses its trackers and the text is re-emitted from the stripped
+/// href. Remote content renders the URL as the anchor text (Mastodon's
+/// invisible-span markup), so a sanitized href beside tracker-laden
+/// text still displayed `utm_*` to readers. Descriptive anchors are
+/// untouched; idempotent, so it also runs over already-sanitized
+/// stored HTML (rows ingested before the href strip landed).
+pub(crate) fn strip_anchor_text_trackers(html: &str) -> Cow<'_, str> {
+    if !html.contains("<a") {
+        return Cow::Borrowed(html);
+    }
+    let mut changed = false;
+    let out = ANCHOR_RE.replace_all(html, |caps: &regex::Captures| {
+        let (attrs, inner) = (&caps[1], &caps[2]);
+        let Some(href) = ANCHOR_HREF_RE
+            .captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| decode_html_entities(m.as_str()))
+        else {
+            return caps[0].to_string();
+        };
+        let stripped = crate::urls::strip_trackers(&href).into_owned();
+        let open = if stripped == href {
+            attrs.to_string()
+        } else {
+            changed = true;
+            ANCHOR_HREF_RE
+                .replace(attrs, format!("href=\"{}\"", html_escape(&stripped)))
+                .into_owned()
+        };
+        // Mastodon splits the URL across spans — flatten before comparing.
+        let text = decode_html_entities(&ANY_TAG_RE.replace_all(inner, "").to_string());
+        let text = text.trim();
+        if is_linkable_url(text)
+            && text != stripped
+            && crate::urls::strip_trackers(text).into_owned() == stripped
+        {
+            changed = true;
+            format!("<a{open}>{}</a>", html_escape(&stripped))
+        } else {
+            format!("<a{open}>{inner}</a>")
+        }
+    });
+    if changed {
+        Cow::Owned(out.into_owned())
+    } else {
+        Cow::Borrowed(html)
+    }
 }
 
 /// The CW/summary render: escaped plain text, never markup.
@@ -1334,6 +1392,51 @@ mod tests {
         let imgs = markdown_images("![alt](https://img.example/pic.png?utm_source=rss)", &cfg());
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].url, "https://img.example/pic.png");
+    }
+
+    #[test]
+    fn remote_anchor_text_loses_utm_trackers() {
+        // Mastodon renders the URL as the anchor text across spans; the
+        // href is already stripped, the text is not.
+        let html = sanitize_html(
+            "<p>x <a href=\"https://www.comicsands.com/trump-threatens-epstein-veto\" \
+             rel=\"nofollow noopener\"><span>https://www.</span><span>comicsands.com/\
+             trump-threatens</span><span>-epstein-veto?utm_source=mastodon&utm_medium=\
+             infeed&utm_campaign=linkprogram</span></a></p>",
+            &cfg(),
+        );
+        assert!(
+            html.contains(">https://www.comicsands.com/trump-threatens-epstein-veto</a>"),
+            "text not rewritten: {html}"
+        );
+        assert!(!html.contains("utm_"), "{html}");
+    }
+
+    #[test]
+    fn legacy_anchor_href_and_text_lose_utm_trackers() {
+        // Rows stored before the href strip: trackers in both attribute
+        // and text.
+        let cleaned = strip_anchor_text_trackers(
+            "<a href=\"https://e.com/p?utm_source=m&id=2\"><span>https://e.com/p?\
+             utm_source=m&id=2</span></a>",
+        );
+        assert_eq!(
+            cleaned,
+            "<a href=\"https://e.com/p?id=2\">https://e.com/p?id=2</a>"
+        );
+        // Idempotent — a second pass is a no-op.
+        assert_eq!(strip_anchor_text_trackers(&cleaned), cleaned);
+    }
+
+    #[test]
+    fn descriptive_anchor_text_is_untouched() {
+        let html = sanitize_html(
+            "<p><a href=\"https://e.com/a?utm_source=m\">read this</a></p>",
+            &cfg(),
+        );
+        assert!(html.contains("href=\"https://e.com/a\""), "{html}");
+        assert!(html.contains(">read this</a>"), "{html}");
+        assert!(!html.contains("utm_"), "{html}");
     }
 
     #[test]

@@ -1342,9 +1342,13 @@ impl StatusBatch {
         // Event-aware apps (pl-fe, soapbox, nicolex) render the
         // structured block themselves, so the preamble is suppressed
         // for them (owner decision 1b).
+        // Stored `content_html` predating the tracker strip still shows
+        // `utm_*` in URL-shaped anchor text — clean it at serve time
+        // (idempotent; a no-op for already-clean rows).
         let desc_html = status
             .content_html
-            .clone()
+            .as_deref()
+            .map(|h| super::render::strip_anchor_text_trackers(h).into_owned())
             .unwrap_or_else(|| pubby_sdk::content::html_escape(&status.content));
         let event_bundle = self.events.get(&status.id);
         let event_aware = crate::events::entity::is_event_aware_client(ctx.client_app.as_deref());

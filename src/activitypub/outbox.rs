@@ -338,7 +338,7 @@ async fn run(
             // request isn't at fault, so 502 rather than a 500.
             return Err(Error::Upstream(format!(
                 "remote outbox unreachable: {outbox_url}"
-            )))
+            )));
         }
     };
 

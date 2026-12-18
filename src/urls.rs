@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 /// The URL's serialization when `raw` is an absolute `http`/`https`
@@ -95,27 +96,57 @@ fn is_tracker_key(key: &str) -> bool {
     TRACKER_PREFIXES.iter().any(|p| k.starts_with(p)) || TRACKER_PARAMS.contains(&k.as_str())
 }
 
+/// The form-urlencoded decoding of a raw query key — what
+/// [`url::Url::query_pairs`] matches on — so a percent-encoded key
+/// (`%75tm_source`) is still recognized as a tracker. `+` is folded
+/// before percent-decoding, mirroring form decoding (`%2B` survives
+/// as `+`, a literal `+` becomes a space).
+fn decode_query_key(key: &str) -> String {
+    percent_decode_str(&key.replace('+', " "))
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// `raw` with every tracking query parameter removed — `utm_*`, the
 /// ad-platform click IDs and the email/analytics campaign families
 /// (see [`TRACKER_PARAMS`]/[`TRACKER_PREFIXES`]). Trackers have no
 /// place in content Yonder stores, serves or fetches, inbound or
-/// outbound. Returns `raw` untouched when no parameter matches or the
-/// value doesn't parse: only a real match rewrites, so no url-crate
-/// normalization leaks into otherwise-verbatim hrefs.
+/// outbound. Matching runs on decoded keys, but the surviving raw
+/// query segments are spliced back verbatim: bare flags stay bare
+/// (`?flag`, not `?flag=`) and percent-encodings are not re-serialized,
+/// which also keeps byte-sensitive survivor values (signed URLs and
+/// the like) intact. Returns `raw` untouched when no parameter matches
+/// or the value doesn't parse: only a real match rewrites, so no
+/// url-crate normalization leaks into otherwise-verbatim hrefs.
 pub(crate) fn strip_trackers(raw: &str) -> Cow<'_, str> {
     let Ok(url) = url::Url::parse(raw.trim()) else {
         return Cow::Borrowed(raw);
     };
-    if !url.query_pairs().any(|(k, _)| is_tracker_key(k.as_ref())) {
+    let Some(query) = url.query() else {
+        return Cow::Borrowed(raw);
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut stripped = false;
+    for segment in query.split('&') {
+        let key = match segment.split_once('=') {
+            Some((key, _)) => key,
+            None => segment,
+        };
+        if is_tracker_key(&decode_query_key(key)) {
+            stripped = true;
+        } else {
+            kept.push(segment);
+        }
+    }
+    if !stripped {
         return Cow::Borrowed(raw);
     }
     let mut clean = url.clone();
-    clean.query_pairs_mut().clear().extend_pairs(
-        url.query_pairs()
-            .filter(|(k, _)| !is_tracker_key(k.as_ref())),
-    );
-    if clean.query() == Some("") {
+    let kept_query = kept.join("&");
+    if kept_query.is_empty() {
         clean.set_query(None);
+    } else {
+        clean.set_query(Some(&kept_query));
     }
     Cow::Owned(clean.to_string())
 }
@@ -190,6 +221,37 @@ mod tests {
         assert_eq!(
             strip_trackers("https://example.com/p?notutm_source=x&utm_x=1"),
             "https://example.com/p?notutm_source=x"
+        );
+        // Matching runs on decoded keys, so an obfuscated key is still
+        // caught.
+        assert_eq!(
+            strip_trackers("https://example.com/p?%75tm_source=x&keep=1"),
+            "https://example.com/p?keep=1"
+        );
+    }
+
+    #[test]
+    fn preserves_survivor_segments_verbatim() {
+        // Bare flags stay bare (`?flag`, not `?flag=`), percent-encodings
+        // are not re-serialized (`%20`, not `+`): only the matched
+        // segments are removed.
+        assert_eq!(
+            strip_trackers("https://example.com/p?flag&x=a%20b&utm_source=test#top"),
+            "https://example.com/p?flag&x=a%20b#top"
+        );
+        // A literal `+` in a survivor value is not re-encoded to `%2B`.
+        assert_eq!(
+            strip_trackers("https://example.com/p?sig=a+b&utm_source=x"),
+            "https://example.com/p?sig=a+b"
+        );
+        // Leading/trailing tracker segments don't leave stray `&`.
+        assert_eq!(
+            strip_trackers("https://example.com/p?fbclid=x&flag"),
+            "https://example.com/p?flag"
+        );
+        assert_eq!(
+            strip_trackers("https://example.com/p?flag&fbclid=x"),
+            "https://example.com/p?flag"
         );
     }
 

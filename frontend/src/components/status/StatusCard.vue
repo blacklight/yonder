@@ -68,11 +68,14 @@ const instance = useInstanceStore();
 const shown = computed(() => props.status.reblog ?? props.status);
 // The federated `RE:` paragraph stays in the HTML for Pleroma-family
 // renderers that don't read the quote field — when our embedded card
-// renders the target it would only duplicate it.
+// renders the target it would only duplicate it. Pleroma appends it
+// after the body; Mastodon 4.4+ leads with it. The tempered inner
+// pattern can't cross `</a>`/`</p>`, so the match never spans past
+// the marker paragraph itself.
 const shownContent = computed(() =>
   shown.value.quote?.quoted_status
     ? shown.value.content.replace(
-        /<p>\s*RE:\s*<a\b[^>]*>[\s\S]*?<\/a>\s*<\/p>\s*$/,
+        /<p>\s*RE:\s*<a\b[^>]*>(?:(?!<\/a>|<\/p>)[\s\S])*<\/a>\s*<\/p>\s*/g,
         "",
       )
     : shown.value.content,

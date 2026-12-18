@@ -39,7 +39,11 @@ const account = computed(() => shown.value?.account ?? null);
 const accountHref = computed(() => safeHttpUrl(account.value?.url));
 // Same rule as StatusCard: the federated `RE:` paragraph duplicates the
 // quote card — strip it whenever the quote will actually render.
-const RE_PARAGRAPH = /<p>\s*RE:\s*<a\b[^>]*>[\s\S]*?<\/a>\s*<\/p>\s*$/;
+// Pleroma appends the paragraph after the body, Mastodon 4.4+ leads
+// with it; the tempered inner pattern can't cross `</a>`/`</p>`, so
+// the match never spans past the marker paragraph itself.
+const RE_PARAGRAPH =
+  /<p>\s*RE:\s*<a\b[^>]*>(?:(?!<\/a>|<\/p>)[\s\S])*<\/a>\s*<\/p>\s*/g;
 const hasQuote = computed(() =>
   Boolean(
     shown.value?.quote ||

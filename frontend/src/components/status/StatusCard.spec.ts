@@ -98,6 +98,29 @@ describe("StatusCard", () => {
     expect(wrapper.find(".status-card__favicon").exists()).toBe(false); // local
   });
 
+  it("a quote strips the federated RE: paragraph without eating the body", () => {
+    // Mastodon 4.4+ leads with the RE: link; a body ending in links
+    // (hashtags) must survive the strip.
+    const quoted = status({
+      id: "9",
+      content: "<p>the original</p>",
+    });
+    const { wrapper } = mountWith(StatusCard, {
+      props: {
+        status: status({
+          content:
+            '<p>RE: <a href="https://x.test/@alice/9"><span>https://x.test/@alice/9</span></a></p><p>real text here</p><p><a href="https://x.test/tags/tag">#<span>tag</span></a></p>',
+          quote_id: "9",
+          quote: { state: "accepted", quoted_status: quoted },
+        }),
+      },
+    });
+    expect(wrapper.text()).toContain("real text here");
+    expect(wrapper.text()).toContain("tag");
+    expect(wrapper.text()).toContain("the original");
+    expect(wrapper.html()).not.toContain("RE:");
+  });
+
   it("renders mentions and hashtags as local same-tab routes", () => {
     // The backend strips class/rel from remote anchors — detection
     // leans on the entity acct/tag name, not markup markers.

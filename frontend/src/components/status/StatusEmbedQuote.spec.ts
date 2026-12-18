@@ -125,9 +125,30 @@ describe("StatusEmbedQuote", () => {
     expect(getStatus).toHaveBeenCalledWith("9");
     expect(wrapper.text()).toContain("middle");
     expect(wrapper.text()).toContain("deepest");
-    // B's RE: link is redundant once C's card renders.
     expect(wrapper.text()).not.toContain("RE");
     expect(wrapper.findAll("[data-testid='embed-quote']")).toHaveLength(2);
+  });
+
+  it("strips a leading Mastodon-style RE: paragraph without eating the body", async () => {
+    // Mastodon 4.4+ leads with the RE: link; a body ending in links
+    // (hashtags) must survive the strip.
+    const inner = status({ id: "8", content: "<p>the original</p>" });
+    const b = status({
+      id: "9",
+      content:
+        '<p>RE: <a href="https://x.test/@alice/8"><span>https://x.test/@alice/8</span></a></p><p>real text here</p><p><a href="https://x.test/tags/tag">#<span>tag</span></a></p>',
+      quote_id: "8",
+      quote: { state: "accepted", quoted_status: inner },
+    });
+    const { wrapper } = mountWith(StatusEmbedQuote, {
+      props: { status: quoting(b) },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("real text here");
+    expect(wrapper.text()).toContain("tag");
+    expect(wrapper.text()).toContain("the original");
+    expect(wrapper.text()).not.toContain("RE");
   });
 
   it("renders a quoted event without its fallback preamble", async () => {

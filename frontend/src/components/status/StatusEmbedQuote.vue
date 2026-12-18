@@ -66,8 +66,12 @@ const permalink = computed(() =>
 const accountHref = computed(() => safeHttpUrl(target.value?.account.url));
 
 // The federated `RE:` paragraph mirrors the quote card — strip it when
-// the next level will render (materialized now or fetchable).
-const RE_PARAGRAPH = /<p>\s*RE:\s*<a\b[^>]*>[\s\S]*?<\/a>\s*<\/p>\s*$/;
+// the next level will render (materialized now or fetchable). Pleroma
+// appends the paragraph after the body, Mastodon 4.4+ leads with it;
+// the tempered inner pattern can't cross `</a>`/`</p>`, so the match
+// never spans past the marker paragraph itself.
+const RE_PARAGRAPH =
+  /<p>\s*RE:\s*<a\b[^>]*>(?:(?!<\/a>|<\/p>)[\s\S])*<\/a>\s*<\/p>\s*/g;
 function nestedQuoteRenders(s: Status): boolean {
   if (s.quote?.quoted_status) return true;
   return (

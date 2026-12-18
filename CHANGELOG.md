@@ -8,6 +8,25 @@
   ([`237e460`](https://git.platypush.tech/blacklight/yonder/commit/237e460c58229e542e9f4bbe75d1b274241aaa8e)).
 - `router`: Restore scroll position when navigating back and forth
   ([`88b6a26`](https://git.platypush.tech/blacklight/yonder/commit/88b6a269f49dbaddab86cc31a7d89fcb1aa1d803)).
+- Add an interaction-ranked trending posts timeline: public posts ranked by
+  distinct engagement signals over a configurable six-hour window, made the
+  anonymous landing timeline and the first tab of Explore
+  ([`769a7a1`](https://git.platypush.tech/blacklight/yonder/commit/769a7a1081c02494624be4163b19cfff586c37ad)).
+- Add a public profile directory (`GET /api/v1/directory` and a `/directory`
+  page) sorted by follower count, with instance-level and per-account opt-in
+  gates
+  ([`8d8a287`](https://git.platypush.tech/blacklight/yonder/commit/8d8a2879917a8cc07858c76c23cfd722d3056cef)).
+- `frontend`: Compact large follower, following, and status counts ("12.3k",
+  "123M") on the profile page, the profile directory, and group member
+  counts
+  ([`278a6cb`](https://git.platypush.tech/blacklight/yonder/commit/278a6cb8b81d41837a7b1a778dfbcbcbb546c3a8)).
+- `directory`: Exclude bot accounts from the profile directory by default,
+  with an "Exclude bots" toggle next to the page-size control
+  ([`bb44dd6`](https://git.platypush.tech/blacklight/yonder/commit/bb44dd6fdef55a193701c220bf814a6ffe5837a8)).
+- `directory`: Exclude configured domains
+  (`instance.directory_excluded_domains`) from the profile directory,
+  editable from the admin general settings
+  ([`b9aed73`](https://git.platypush.tech/blacklight/yonder/commit/b9aed7392c9b6eba643dc6828ab4fb1791aa1faa)).
 
 ### Fixed
 
@@ -29,6 +48,17 @@
   LD-Signature and a FEP-8b32 integrity proof on the same document, the
   Hubzilla style) are no longer rejected
   ([`db27bbc`](https://git.platypush.tech/blacklight/yonder/commit/db27bbcb5e17fbf9666521b8e335790e0433e6f6)).
+- `activitypub`: Use the async document-cache single-flight on request paths,
+  so a burst of concurrent requests for the same cold permalink no longer
+  pins every worker thread and stalls timelines and notifications
+  ([`b556722`](https://git.platypush.tech/blacklight/yonder/commit/b556722f18f77605cac065f468d2373222c2d26e)).
+- `cli`: Report the position and key of configuration load errors instead of
+  a generic "Internal server error"
+  ([`b84b0a1`](https://git.platypush.tech/blacklight/yonder/commit/b84b0a17e7e0356f3fa183d7593192503b0b720e)).
+- `activitypub`: Merge alias-keyed duplicate remote actor rows into their
+  canonical row and repair existing duplicates, removing phantom duplicate
+  directory and search results
+  ([`984c056`](https://git.platypush.tech/blacklight/yonder/commit/984c056a4f9ecb736cc3eb22ff4e9f09832dd0bc)).
 
 ### Changed
 
@@ -41,6 +71,8 @@
 - `activitypub`: Capture the signed body (capped at 64 KiB) when an
   embedded proof fails cryptographically, for offline diagnosis
   ([`3213ed1`](https://git.platypush.tech/blacklight/yonder/commit/3213ed18d81a9292a8281c53767ba4085c08dbfd)).
+- `events`: Improve the mobile edge-to-edge layout of event status cards
+  ([`45daf00`](https://git.platypush.tech/blacklight/yonder/commit/45daf0041cdc7ccb521bf0ecba914f5bccdcb6ec)).
 
 ## 1.1.1
 

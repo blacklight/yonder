@@ -267,11 +267,18 @@ fn author_key(mention: &Webmention) -> String {
 /// a fediverse presence here — the real account is reused instead.
 async fn ensure_webmention_actor(db: &PgPool, mention: &Webmention) -> Result<i64> {
     if let Some(author_url) = mention.author_url.as_deref().filter(|u| !u.is_empty()) {
-        if let Some(id) =
-            sqlx::query_scalar::<_, i64>("SELECT id FROM accounts WHERE actor_id = $1 OR url = $1")
-                .bind(author_url)
-                .fetch_optional(db)
-                .await?
+        // Split the `OR` into two indexed probes — `ix_accounts_url`
+        // is partial (`domain IS NOT NULL`) and unusable through the `OR`.
+        if let Some(id) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM (\
+               SELECT id, url FROM accounts WHERE actor_id = $1 \
+               UNION ALL \
+               SELECT id, url FROM accounts WHERE url = $1 AND domain IS NOT NULL) s \
+             ORDER BY (url = $1) LIMIT 1",
+        )
+        .bind(author_url)
+        .fetch_optional(db)
+        .await?
         {
             return Ok(id);
         }

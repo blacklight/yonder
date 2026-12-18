@@ -235,10 +235,17 @@ pub(crate) async fn lookup_url(
     if let Some(id) = id {
         return Ok(Some(ResolvedHit::Status(id)));
     }
+    // Split the `OR` into two indexed probes — `ix_accounts_url` is
+    // partial (`domain IS NOT NULL`) and unusable through the `OR`.
     let id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM accounts \
-         WHERE (actor_id = $1 OR url = $1) \
-           AND suspended_at IS NULL AND deleted_at IS NULL",
+        "SELECT id FROM (\
+           SELECT id, url FROM accounts \
+            WHERE actor_id = $1 AND suspended_at IS NULL AND deleted_at IS NULL \
+           UNION ALL \
+           SELECT id, url FROM accounts \
+            WHERE url = $1 AND domain IS NOT NULL \
+              AND suspended_at IS NULL AND deleted_at IS NULL) s \
+         ORDER BY (url = $1) LIMIT 1",
     )
     .bind(url)
     .fetch_optional(&state.db)

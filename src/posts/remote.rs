@@ -874,7 +874,11 @@ async fn upsert(
         .flatten()
         .filter(|att| attachment_kind(att) == Some("image"))
         .filter_map(|att| att.get("url").and_then(att_url_str))
-        .filter_map(super::render::normalize_url_for_match)
+        // The sanitizer strips `utm_*` from inline `<img src>`s — the
+        // allowed set must be stripped the same way or a tracked
+        // attachment URL stops matching and the image is dropped.
+        .map(|u| crate::urls::strip_trackers(u).into_owned())
+        .filter_map(|u| super::render::normalize_url_for_match(&u))
         .collect();
     let inline_image_srcs: HashSet<String>;
     // AS2 `summary` is HTML (WriteFreely sends
@@ -931,10 +935,14 @@ async fn upsert(
         }
         wrapped.push_str(&content_html);
         wrapped.push_str("<p>");
+        // The permalink footer is a link in the received post — strip
+        // its trackers like any other link (the stored `url` column
+        // keeps the verbatim value for provenance).
+        let footer = crate::urls::strip_trackers(&url).into_owned();
         wrapped.push_str(&pubby_sdk::render_link_anchor(
-            &url,
+            &footer,
             None,
-            Some(url.as_str()),
+            Some(footer.as_str()),
         ));
         wrapped.push_str("</p>");
         content_html = wrapped;
@@ -1235,7 +1243,7 @@ async fn upsert(
     let banner_url = parsed_event
         .as_ref()
         .and_then(|p| p.banner.as_ref())
-        .map(|b| b.url.clone());
+        .map(|b| crate::urls::strip_trackers(&b.url).into_owned());
     for att in object
         .get("attachment")
         .and_then(|v| v.as_array())
@@ -1249,6 +1257,10 @@ async fn upsert(
         let Some(url) = crate::urls::safe_remote_url(url) else {
             continue;
         };
+        // Media rows and the inline-image dedup compare against the
+        // sanitizer-stripped `<img src>`s — strip here too or a
+        // tracked attachment URL would render twice.
+        let url = crate::urls::strip_trackers(&url).into_owned();
         let media_type = att.get("mediaType").and_then(|v| v.as_str()).unwrap_or("");
         // Events extend `attachment_kind`: a `Document`/`Image` named
         // `Banner` without a mediaType counts as an image.

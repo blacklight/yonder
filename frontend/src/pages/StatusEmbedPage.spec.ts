@@ -139,6 +139,27 @@ describe("StatusEmbedPage", () => {
     expect(wrapper.html()).not.toContain("RE:");
   });
 
+  it("strips a leading Mastodon-style RE: paragraph without eating the body", async () => {
+    // Mastodon 4.4+ leads with the RE: link; a body ending in links
+    // (hashtags) must survive the strip.
+    const inner = status({ id: "9", content: "<p>the original</p>" });
+    vi.mocked(getStatus).mockResolvedValue(
+      status({
+        content:
+          '<p>RE: <a href="https://x.test/@alice/9"><span>https://x.test/@alice/9</span></a></p><p>real text here</p><p><a href="https://x.test/tags/tag">#<span>tag</span></a></p>',
+        quote_id: "9",
+        quote: { state: "accepted", quoted_status: inner },
+      }),
+    );
+    const { wrapper } = mountWith(StatusEmbedPage, { props: { id: "10" } });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("real text here");
+    expect(wrapper.text()).toContain("tag");
+    expect(wrapper.text()).toContain("the original");
+    expect(wrapper.html()).not.toContain("RE:");
+  });
+
   it("renders event metadata instead of the fallback preamble", async () => {
     useAuthStore().setToken("test-token");
     vi.mocked(getStatus).mockResolvedValue(

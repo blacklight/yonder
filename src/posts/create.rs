@@ -2005,6 +2005,9 @@ pub async fn edit_status(
     if !status.local {
         return Err(Error::Forbidden("remote statuses cannot be edited"));
     }
+    // Collection reconciliation keys off the visibility transition
+    // post-commit; the pre-edit row is shadowed by the reload below.
+    let pre_edit_visibility = status.visibility.clone();
     let is_event_status = status.object_type.as_deref() == Some("Event");
     let validated = validate(ctx, auth, params, Some(status_id)).await?;
 
@@ -2438,6 +2441,14 @@ pub async fn edit_status(
     }
     tx.commit().await?;
     crate::search::index::enqueue_index(&ctx.dispatcher, &ctx.config, "status", status_id).await;
+    // Post-commit collection reconciliation: an edit that narrows (or
+    // otherwise changes) the visibility can make the status unfit for
+    // collections it sits in. The job re-derives the facts, so a
+    // redundant enqueue is a cheap no-op.
+    if validated.visibility != pre_edit_visibility {
+        crate::collections::jobs::enqueue_status_hidden(&ctx.dispatcher, &ctx.config, status_id)
+            .await;
+    }
 
     let status = super::load(&ctx.db, status_id)
         .await?
@@ -2669,6 +2680,9 @@ pub async fn tombstone(ctx: &PostContext, status: &StatusRow) -> Result<StatusRo
     // empty source document for the tombstoned row and the SDK
     // notifies every stored target.
     crate::webmentions::outgoing::enqueue(ctx, status).await;
+    // The tombstone scrub is already durable above: a collected status
+    // leaves every collection it can no longer be served from.
+    crate::collections::jobs::enqueue_status_hidden(&ctx.dispatcher, &ctx.config, status.id).await;
     super::load_any(&ctx.db, status.id)
         .await?
         .ok_or_else(|| Error::Internal("status missing after delete".to_string()))

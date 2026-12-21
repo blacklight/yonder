@@ -26,7 +26,8 @@
     "signUp": "Registrarse",
     "restricted": "Tus datos",
     "events": "Eventos",
-    "communities": "Comunidades"
+    "communities": "Comunidades",
+    "collections": "Colecciones"
   },
   "settingsNav": {
     "label": "Secciones de ajustes",
@@ -537,6 +538,9 @@
     },
     "events": {
       "title": "Eventos"
+    },
+    "collections": {
+      "title": "Colecciones"
     }
   },
   "not_found": {
@@ -693,7 +697,8 @@
     "inGroup": "en {group}",
     "missingBoostTarget": "No se pudo cargar esta publicación.",
     "upvote": "Voto positivo",
-    "downvote": "Voto negativo"
+    "downvote": "Voto negativo",
+    "fromCollection": "de"
   },
   "timeline": {
     "empty": "Nada por aquí todavía.",
@@ -1366,7 +1371,8 @@
     "goToProfile": "Ir al perfil",
     "movedUnavailable": "Esta cuenta se ha movido a una cuenta que ya no está disponible",
     "events": "Eventos",
-    "noEvents": "Sin eventos."
+    "noEvents": "Sin eventos.",
+    "collections": "Colecciones"
   },
   "register": {
     "title": "Crear una cuenta",
@@ -1801,5 +1807,58 @@
     "following": "Siguiendo el hilo",
     "subscribe": "Suscribirse a actualizaciones",
     "subscribed": "Suscrito"
+  },
+  "collections": {
+    "saveTitle": "Guardar en…",
+    "titleLabel": "Título de la colección",
+    "descriptionLabel": "Descripción",
+    "visibilityLabel": "Visibilidad",
+    "visibility": {
+      "private": "Privada",
+      "local": "Local",
+      "followers_only": "Solo seguidores",
+      "public": "Pública"
+    },
+    "createAndAdd": "Crear y añadir",
+    "addToNew": "Añadir a una colección nueva",
+    "emptyMine": "Aún no hay colecciones.",
+    "mine": "Mías",
+    "following": "Siguiendo",
+    "tabs": "Pestañas de colecciones",
+    "create": "Nueva colección",
+    "edit": "Editar",
+    "createTitle": "Crear colección",
+    "editTitle": "Editar colección",
+    "deleteTitle": "Eliminar colección",
+    "deleteBody": "¿Eliminar «{title}»? Las publicaciones no se eliminan.",
+    "itemCount": "sin elementos | 1 elemento | {count} elementos",
+    "sourceLocal": "Yonder",
+    "curation": {
+      "closed": "Cerrada",
+      "open": "Abierta",
+      "curated": "Curada"
+    },
+    "subscribed": {
+      "yonder": "Suscripción Yonder",
+      "actor": "Suscripción al autor",
+      "pull": "Descarga"
+    },
+    "lastUpdated": "Última actualización {time}",
+    "neverUpdated": "Nunca actualizada",
+    "checkUpdates": "Buscar actualizaciones",
+    "follow": "Seguir",
+    "unfollow": "Dejar de seguir",
+    "followRemote": "Seguir colección remota",
+    "remoteUrl": "URL de la colección remota",
+    "transport": "Tipo de suscripción",
+    "transportPull": "Descarga (actualización)",
+    "transportActor": "Suscripción al autor",
+    "transportYonder": "Suscripción Yonder",
+    "emptyFollowing": "No sigues ninguna colección.",
+    "emptyItems": "No hay publicaciones visibles en esta colección.",
+    "signIn": "Inicia sesión para gestionar colecciones.",
+    "removeItem": "Quitar de la colección",
+    "sensitive": "Sensible",
+    "wideningNote": "Los elementos existentes no se envían a los seguidores."
   }
 }

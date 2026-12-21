@@ -1508,6 +1508,17 @@ async fn upsert(
         }
     }
     tx.commit().await?;
+    if existing
+        .as_ref()
+        .is_some_and(|before| before.visibility != visibility)
+    {
+        // A remote visibility edit can make a collected item too wide
+        // for its collection. The reconcile job re-derives every fact,
+        // so enqueue it for either direction rather than trying to rank
+        // the transition here.
+        crate::collections::jobs::enqueue_status_hidden(&core.dispatcher, &core.config, status_id)
+            .await;
+    }
     if group_hint.is_none() {
         if let Some(group) = group_context.as_ref().filter(|group| !group.local) {
             if let Err(e) =
@@ -2012,6 +2023,10 @@ async fn tombstone(core: &ApCore, activity: &pubby_sdk::Activity, object_id: &st
     )
     .await;
     crate::timelines::stream::publish_delete(&core.db, &core.bus, &existing).await;
+    // A collected remote status leaves every collection once its
+    // tombstone lands — same post-write hook as the local delete path.
+    crate::collections::jobs::enqueue_status_hidden(&core.dispatcher, &core.config, existing.id)
+        .await;
     Ok(true)
 }
 

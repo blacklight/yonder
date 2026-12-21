@@ -76,6 +76,8 @@ export const stubRoutes: RouteRecordRaw[] = [
   { path: "/messages/:id", name: "conversation", component: stub },
   { path: "/favourites", name: "favourites", component: stub },
   { path: "/bookmarks", name: "bookmarks", component: stub },
+  { path: "/collections", name: "collections", component: stub },
+  { path: "/collections/:id", name: "collection", component: stub },
   { path: "/lists", name: "lists", component: stub },
   { path: "/groups", name: "groups", component: stub },
   { path: "/c/:acct", name: "group-acct", component: stub },

@@ -117,6 +117,25 @@ describe("AppLayout", () => {
     expect(names).not.toContain("Admin");
   });
 
+  it("shows Collections only when the instance advertises them", async () => {
+    const auth = useAuthStore();
+    auth.setToken("t");
+    useInstanceStore().entity = {
+      yonder: { collections_enabled: true },
+    } as never;
+    const w = layout();
+    await flushPromises();
+    expect(labels(w)).toContain("Collections");
+  });
+
+  it("hides Collections when the instance does not advertise them", async () => {
+    const auth = useAuthStore();
+    auth.setToken("t");
+    const w = layout();
+    await flushPromises();
+    expect(labels(w)).not.toContain("Collections");
+  });
+
   it("moderator sees Moderation; admin sees both panels", () => {
     const auth = useAuthStore();
     auth.setToken("t");

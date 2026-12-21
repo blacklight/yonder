@@ -305,6 +305,31 @@ fn account_clauses(b: &mut Builder, account_id: i64, filters: &Filters) {
     }
 }
 
+/// Home's author-audience follow gate. Unlike the visibility gate in
+/// `posts`, this source excludes collection-only edges: those edges are
+/// real followers for privacy purposes, but they exist only to receive
+/// collection federation and must not feed ordinary posts into home.
+fn home_author_follow_gate(alias: &str, viewer: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM follows f \
+                 WHERE f.account_id = {viewer} AND f.target_account_id = {alias}.account_id \
+                   AND NOT f.collection_only) \
+         AND NOT EXISTS (SELECT 1 FROM status_groups sg \
+                         WHERE sg.status_id = {alias}.id \
+                           AND sg.audience_scope = 'community'))"
+    )
+}
+
+/// Collection items are a home audience source only for an accepted
+/// `yonder`/`actor` subscription. Tier B additionally requires the owner
+/// edge to be active, mirroring `accepted_subscribers`; `pull` is only a
+/// cache refresh transport and never feeds home by itself.
+fn home_collection_item_source(alias: &str, viewer: &str) -> String {
+    format!(
+        "({alias}.id = ANY(SELECT ci.status_id FROM collection_items ci               JOIN collections c ON c.id = ci.collection_id               JOIN collection_follows cf ON cf.collection_id = ci.collection_id               WHERE cf.account_id = {viewer} AND ci.state = 'approved'                 AND c.visibility <> 'private'                 AND cf.transport IN ('yonder','actor') AND cf.accepted_at IS NOT NULL                 AND (cf.transport = 'yonder' OR EXISTS(SELECT 1 FROM follows f                     WHERE f.account_id = cf.account_id AND f.target_account_id = c.account_id)))          OR {alias}.id = ANY(SELECT rci.status_id FROM remote_collection_items rci               JOIN remote_collections rc ON rc.id = rci.remote_collection_id               JOIN collection_follows cf ON cf.remote_collection_id = rci.remote_collection_id               WHERE cf.account_id = {viewer} AND rci.status_id IS NOT NULL                 AND rc.visibility_hint <> 'private'                 AND cf.transport IN ('yonder','actor') AND cf.accepted_at IS NOT NULL                 AND (cf.transport = 'yonder' OR EXISTS(SELECT 1 FROM follows f                     WHERE f.account_id = cf.account_id AND f.target_account_id = rc.owner_account_id))))"
+    )
+}
+
 fn home_clauses(b: &mut Builder, thread_path_max: u32) {
     let cap = b.param(Bind::I64(thread_path_max.max(1) as i64));
     // The subscription chain predicate is needed twice: once as an
@@ -347,6 +372,7 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
                             WHERE tf.account_id = $1)) \
          OR (EXISTS(SELECT 1 FROM status_groups sg \
                     JOIN follows gf ON gf.target_account_id = sg.group_id AND gf.account_id = $1 \
+                      AND NOT gf.collection_only \
                     JOIN accounts ga ON ga.id = sg.group_id \
                       AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL \
                     WHERE sg.status_id = s.id AND sg.source IN ('local','announce') \
@@ -355,6 +381,10 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
                                AND sg.followers_addressed \
                                AND sg.audience_scope IN ('community','combined')) \
                            OR (s.visibility = 'local' AND sg.audience_scope = 'community')))) \
+         OR (({}) AND (s.visibility IN ('public','unlisted') \
+                  OR {} \
+                  OR {} \
+                  OR s.id = ANY(SELECT status_id FROM status_mentions WHERE account_id = $1))) \
          OR ((s.in_reply_to_id IS NOT NULL OR s.in_reply_to_uri IS NOT NULL) \
              AND {thread_match} \
              AND (s.visibility IN ('public','unlisted') \
@@ -362,7 +392,10 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
                   OR {} \
                   OR {} \
                   OR s.id = ANY(SELECT status_id FROM status_mentions WHERE account_id = $1))))",
-        crate::posts::author_follow_gate("s", "$1"),
+        home_author_follow_gate("s", "$1"),
+        home_collection_item_source("s", "$1"),
+        crate::posts::followers_only_predicate("s"),
+        crate::posts::local_predicate("s"),
         crate::posts::followers_only_predicate("s"),
         crate::posts::local_predicate("s"),
     ));
@@ -395,7 +428,7 @@ fn home_clauses(b: &mut Builder, thread_path_max: u32) {
          OR s.in_reply_to_account_id = $1 \
          OR s.in_reply_to_account_id = s.account_id \
          OR s.in_reply_to_account_id = ANY(SELECT target_account_id FROM follows \
-                                         WHERE account_id = $1) \
+                                         WHERE account_id = $1 AND NOT collection_only) \
          OR {thread_match})"
     ));
 }
@@ -491,6 +524,21 @@ mod tests {
         assert!(w.sql.contains("in_reply_to_account_id"));
         assert!(w.sql.contains("severity = 'suspend'"));
         assert!(!w.sql.contains("'remove_from_timeline'"));
+    }
+
+    #[test]
+    fn home_excludes_collection_only_follows_but_lists_do_not() {
+        let home = where_for(&TimelineScope::Home, Some(1));
+        assert!(home.sql.contains("AND NOT f.collection_only"));
+
+        let list = where_for(
+            &TimelineScope::List {
+                list_id: 5,
+                replies_policy: RepliesPolicy::Followed,
+            },
+            Some(1),
+        );
+        assert!(!list.sql.contains("collection_only"));
     }
 
     #[test]

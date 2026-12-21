@@ -134,6 +134,10 @@ pub async fn export_kind(
             let bytes = export_filters(db, account_id).await?;
             (Kind::Filters.file_name(), "application/json", bytes)
         }
+        Kind::Collections => {
+            let bytes = super::export::export_collections(db, account_id).await?;
+            (Kind::Collections.file_name(), "application/json", bytes)
+        }
         Kind::Archive => {
             return Err(Error::Validation(
                 "the archive export is asynchronous — POST with kind=archive".into(),

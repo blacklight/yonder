@@ -55,8 +55,22 @@ pub async fn follow(
     if matches!(outcome, FollowOutcome::Following) {
         // A landed follow seeds the follower's home index with the
         // followee's recent statuses. A `Requested` remote follow
-        // backfills later, off the inbound `Accept`.
-        crate::timelines::fanout::enqueue_backfill(&state.dispatcher, follower_id, target_id).await;
+        // backfills later, off the inbound `Accept`. Collection-only
+        // edges deliberately skip both directions of that seeding; a
+        // normal follow that just cleared the flag lands as `false`
+        // here and therefore does backfill.
+        let collection_only: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT collection_only FROM follows \
+             WHERE account_id = $1 AND target_account_id = $2), false)",
+        )
+        .bind(follower_id)
+        .bind(target_id)
+        .fetch_one(&state.db)
+        .await?;
+        if !collection_only {
+            crate::timelines::fanout::enqueue_backfill(&state.dispatcher, follower_id, target_id)
+                .await;
+        }
     }
     Ok(outcome)
 }

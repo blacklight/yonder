@@ -26,7 +26,8 @@
     "signUp": "Sign up",
     "restricted": "Your data",
     "events": "Events",
-    "communities": "Communities"
+    "communities": "Communities",
+    "collections": "Collections"
   },
   "settingsNav": {
     "label": "Settings sections",
@@ -537,6 +538,9 @@
     },
     "events": {
       "title": "Events"
+    },
+    "collections": {
+      "title": "Collections"
     }
   },
   "not_found": {
@@ -663,7 +667,8 @@
     "inGroup": "in {group}",
     "missingBoostTarget": "This post could not be loaded.",
     "upvote": "Upvote",
-    "downvote": "Downvote"
+    "downvote": "Downvote",
+    "fromCollection": "from"
   },
   "timeline": {
     "empty": "Nothing here yet.",
@@ -1336,7 +1341,8 @@
     "goToProfile": "Go to profile",
     "movedUnavailable": "This account has moved to an account that is no longer available",
     "events": "Events",
-    "noEvents": "No events."
+    "noEvents": "No events.",
+    "collections": "Collections"
   },
   "register": {
     "title": "Create an account",
@@ -1801,5 +1807,58 @@
     "following": "Following thread",
     "subscribe": "Subscribe to updates",
     "subscribed": "Subscribed"
+  },
+  "collections": {
+    "saveTitle": "Save to…",
+    "titleLabel": "Collection title",
+    "descriptionLabel": "Description",
+    "visibilityLabel": "Visibility",
+    "visibility": {
+      "private": "Private",
+      "local": "Local",
+      "followers_only": "Followers only",
+      "public": "Public"
+    },
+    "createAndAdd": "Create and add",
+    "addToNew": "Add to new collection",
+    "emptyMine": "No collections yet.",
+    "mine": "Mine",
+    "following": "Following",
+    "tabs": "Collections tabs",
+    "create": "New collection",
+    "edit": "Edit",
+    "createTitle": "Create collection",
+    "editTitle": "Edit collection",
+    "deleteTitle": "Delete collection",
+    "deleteBody": "Delete “{title}”? Its posts are not deleted.",
+    "itemCount": "no items | 1 item | {count} items",
+    "sourceLocal": "Yonder",
+    "curation": {
+      "closed": "Closed",
+      "open": "Open",
+      "curated": "Curated"
+    },
+    "subscribed": {
+      "yonder": "Yonder follow",
+      "actor": "Owner follow",
+      "pull": "Pull"
+    },
+    "lastUpdated": "Last updated {time}",
+    "neverUpdated": "Never updated",
+    "checkUpdates": "Check for updates",
+    "follow": "Follow",
+    "unfollow": "Unfollow",
+    "followRemote": "Follow remote collection",
+    "remoteUrl": "Remote collection URL",
+    "transport": "Follow transport",
+    "transportPull": "Pull (refresh)",
+    "transportActor": "Owner follow",
+    "transportYonder": "Yonder collection follow",
+    "emptyFollowing": "You are not following any collections.",
+    "emptyItems": "No visible posts in this collection.",
+    "signIn": "Sign in to manage collections.",
+    "removeItem": "Remove from collection",
+    "sensitive": "Sensitive",
+    "wideningNote": "Existing items are not pushed to followers."
   }
 }

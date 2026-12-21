@@ -91,6 +91,10 @@ pub struct FollowOpts {
     pub show_reblogs: Option<bool>,
     /// Notify on every new post.
     pub notify: Option<bool>,
+    /// The edge exists only to receive collection federation: it is a
+    /// real AP follow, but the owner's ordinary posts stay out of the
+    /// follower's home timeline and notifications.
+    pub collection_only: bool,
 }
 
 /// Total number of wire `Follow` sends for one outbound remote follow:
@@ -301,13 +305,16 @@ pub async fn follow(
         sqlx::query(
             "UPDATE follows SET \
                  show_reblogs = COALESCE($3, show_reblogs), \
-                 notify = COALESCE($4, notify), updated_at = now() \
+                 notify = COALESCE($4, notify), \
+                 collection_only = CASE WHEN $5 THEN collection_only ELSE false END, \
+                 updated_at = now() \
              WHERE account_id = $1 AND target_account_id = $2",
         )
         .bind(follower_id)
         .bind(target_id)
         .bind(opts.show_reblogs)
         .bind(opts.notify)
+        .bind(opts.collection_only)
         .execute(ctx.db)
         .await?;
         return Ok(FollowOutcome::Following);
@@ -323,14 +330,16 @@ pub async fn follow(
             .await?;
     if local_target && !target.locked && !limited {
         sqlx::query(
-            "INSERT INTO follows (account_id, target_account_id, show_reblogs, notify) \
-             VALUES ($1, $2, COALESCE($3, true), COALESCE($4, false)) \
+            "INSERT INTO follows \
+                 (account_id, target_account_id, show_reblogs, notify, collection_only) \
+             VALUES ($1, $2, COALESCE($3, true), COALESCE($4, false), $5) \
              ON CONFLICT (account_id, target_account_id) DO NOTHING",
         )
         .bind(follower_id)
         .bind(target_id)
         .bind(opts.show_reblogs)
         .bind(opts.notify)
+        .bind(opts.collection_only)
         .execute(ctx.db)
         .await?;
         return Ok(FollowOutcome::Following);
@@ -352,13 +361,17 @@ pub async fn follow(
     // or re-follow); a published Follow with no row is a phantom the
     // remote may accept into nothing.
     sqlx::query(
-        "INSERT INTO follow_requests (account_id, target_account_id, activity) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (account_id, target_account_id) DO UPDATE SET activity = EXCLUDED.activity",
+        "INSERT INTO follow_requests \
+             (account_id, target_account_id, activity, collection_only) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (account_id, target_account_id) DO UPDATE SET \
+             activity = EXCLUDED.activity, \
+             collection_only = EXCLUDED.collection_only",
     )
     .bind(follower_id)
     .bind(target_id)
     .bind(&activity)
+    .bind(opts.collection_only)
     .execute(ctx.db)
     .await?;
     if !local_target {
@@ -397,10 +410,111 @@ pub async fn follow(
     Ok(FollowOutcome::Requested)
 }
 
+/// Whether `follower_id` still has Tier-B (`actor`) collection
+/// subscriptions whose owning account is `target_id`, across local and
+/// cached remote collections.
+pub(crate) async fn has_actor_collection_subscriptions(
+    db: &PgPool,
+    follower_id: i64,
+    target_id: i64,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM collection_follows cf \
+             LEFT JOIN collections c ON c.id = cf.collection_id \
+             LEFT JOIN remote_collections rc ON rc.id = cf.remote_collection_id \
+             WHERE cf.account_id = $1 AND cf.transport = 'actor' \
+               AND COALESCE(c.account_id, rc.owner_account_id) = $2 \
+         )",
+    )
+    .bind(follower_id)
+    .bind(target_id)
+    .fetch_one(db)
+    .await
+    .map_err(Into::into)
+}
+
+/// Delete every Tier-B subscription `follower_id` holds to collections
+/// owned by `target_id`. Normal unfollows sever the collection-derived
+/// subscription intent with the AP edge; the reverse transition (the
+/// collection service removing the last subscription) has already
+/// deleted those rows, making this a no-op there.
+async fn delete_actor_collection_subscriptions(
+    db: &PgPool,
+    follower_id: i64,
+    target_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM collection_follows cf \
+         WHERE cf.account_id = $1 AND cf.transport = 'actor' \
+           AND ( \
+               EXISTS (SELECT 1 FROM collections c \
+                       WHERE c.id = cf.collection_id AND c.account_id = $2) \
+               OR EXISTS (SELECT 1 FROM remote_collections rc \
+                          WHERE rc.id = cf.remote_collection_id \
+                            AND rc.owner_account_id = $2) \
+           )",
+    )
+    .bind(follower_id)
+    .bind(target_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Unfollow `target_id`: drops both `follows` and `follow_requests`
 /// rows and, for a remote target that had either, publishes an
 /// `Undo(Follow)`. Returns whether anything was removed.
+///
+/// Tier-B collection subscriptions derive the edge instead of owning
+/// it: an ordinary unfollow while such subscriptions remain only flips
+/// the row back to `collection_only` (with no wire `Undo`). An edge
+/// that really is removed also deletes the follower's remaining
+/// Tier-B subscriptions to that owner.
 pub async fn unfollow(ctx: Ctx<'_>, follower_id: i64, target_id: i64) -> Result<bool> {
+    let follow_collection_only: Option<bool> = sqlx::query_scalar(
+        "SELECT collection_only FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(follower_id)
+    .bind(target_id)
+    .fetch_optional(ctx.db)
+    .await?;
+    let request_collection_only: Option<bool> = sqlx::query_scalar(
+        "SELECT collection_only FROM follow_requests \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(follower_id)
+    .bind(target_id)
+    .fetch_optional(ctx.db)
+    .await?;
+
+    if (follow_collection_only == Some(false) || request_collection_only == Some(false))
+        && has_actor_collection_subscriptions(ctx.db, follower_id, target_id).await?
+    {
+        if follow_collection_only.is_some() {
+            sqlx::query(
+                "UPDATE follows SET collection_only = true, updated_at = now() \
+                 WHERE account_id = $1 AND target_account_id = $2",
+            )
+            .bind(follower_id)
+            .bind(target_id)
+            .execute(ctx.db)
+            .await?;
+        }
+        if request_collection_only.is_some() {
+            sqlx::query(
+                "UPDATE follow_requests SET collection_only = true \
+                 WHERE account_id = $1 AND target_account_id = $2",
+            )
+            .bind(follower_id)
+            .bind(target_id)
+            .execute(ctx.db)
+            .await?;
+        }
+        return Ok(true);
+    }
+
     let removed_follow =
         sqlx::query("DELETE FROM follows WHERE account_id = $1 AND target_account_id = $2")
             .bind(follower_id)
@@ -432,6 +546,7 @@ pub async fn unfollow(ctx: Ctx<'_>, follower_id: i64, target_id: i64) -> Result<
     if !removed_follow && !removed_request {
         return Ok(false);
     }
+    delete_actor_collection_subscriptions(ctx.db, follower_id, target_id).await?;
 
     let remote =
         sqlx::query_scalar::<_, bool>("SELECT domain IS NOT NULL FROM accounts WHERE id = $1")

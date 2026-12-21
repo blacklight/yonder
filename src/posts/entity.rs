@@ -242,6 +242,10 @@ struct StatusBatch {
     muted: HashSet<i64>,
     /// Event side-table bundles by status id (`object_type = 'Event'`).
     events: HashMap<i64, crate::events::entity::EventBundle>,
+    /// Source-collection annotations of subscription boosts, keyed by
+    /// the boost status id and already filtered to what the viewer may
+    /// see (`yonder.collections`).
+    collections: HashMap<i64, Vec<Value>>,
 }
 
 impl StatusBatch {
@@ -1217,6 +1221,178 @@ impl StatusBatch {
             reactions.entry(sid).or_default().push(entry);
         }
 
+        // Source collections of subscription boosts. Refs only exist
+        // on boost rows; the viewer filter mirrors the collection
+        // access rule. Local and remote collections both go through
+        // `access::can_view` with batched owner/subscriber facts.
+        let mut collections: HashMap<i64, Vec<Value>> = HashMap::new();
+        {
+            let ref_rows = sqlx::query(
+                r#"SELECT scr.status_id, scr.collection_id, scr.remote_collection_id,
+                        c.title AS local_title, c.visibility, c.account_id,
+                        rc.title AS remote_title, rc.uri, rc.visibility_hint,
+                        rc.owner_account_id AS remote_owner_account_id
+                 FROM status_collection_refs scr
+                 LEFT JOIN collections c ON c.id = scr.collection_id
+                 LEFT JOIN remote_collections rc ON rc.id = scr.remote_collection_id
+                 WHERE scr.status_id = ANY($1)
+                 ORDER BY scr.status_id, scr.created_at"#,
+            )
+            .bind(&all_ids)
+            .fetch_all(db)
+            .await?;
+            if !ref_rows.is_empty() {
+                let mut owner_ids: Vec<i64> = ref_rows
+                    .iter()
+                    .filter_map(|r| {
+                        r.get::<Option<i64>, _>("account_id")
+                            .or_else(|| r.get::<Option<i64>, _>("remote_owner_account_id"))
+                    })
+                    .collect();
+                owner_ids.sort_unstable();
+                owner_ids.dedup();
+                let mut collection_ids: Vec<i64> = ref_rows
+                    .iter()
+                    .filter_map(|r| r.get::<Option<i64>, _>("collection_id"))
+                    .collect();
+                collection_ids.sort_unstable();
+                collection_ids.dedup();
+                let viewer_is_local = match viewer {
+                    Some(v) => {
+                        sqlx::query_scalar::<_, bool>(
+                            "SELECT domain IS NULL FROM accounts WHERE id = $1",
+                        )
+                        .bind(v)
+                        .fetch_one(db)
+                        .await?
+                    }
+                    None => false,
+                };
+                let followed_owners: HashSet<i64> = match (viewer, owner_ids.is_empty()) {
+                    (Some(v), false) => sqlx::query_scalar::<_, i64>(
+                        r#"SELECT target_account_id FROM follows
+                         WHERE account_id = $1 AND target_account_id = ANY($2)"#,
+                    )
+                    .bind(v)
+                    .bind(&owner_ids)
+                    .fetch_all(db)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                    _ => HashSet::new(),
+                };
+                let mut blocked_owners: HashSet<i64> = if owner_ids.is_empty() {
+                    HashSet::new()
+                } else {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT id FROM accounts \
+                         WHERE id = ANY($1) \
+                           AND (suspended_at IS NOT NULL OR deleted_at IS NOT NULL)",
+                    )
+                    .bind(&owner_ids)
+                    .fetch_all(db)
+                    .await?
+                    .into_iter()
+                    .collect()
+                };
+                if let (Some(v), false) = (viewer, owner_ids.is_empty()) {
+                    blocked_owners.extend(
+                        sqlx::query_scalar::<_, i64>(
+                            r#"SELECT owner_id FROM (
+                             SELECT target_account_id AS owner_id FROM blocks
+                             WHERE account_id = $1 AND target_account_id = ANY($2)
+                             UNION
+                             SELECT account_id AS owner_id FROM blocks
+                             WHERE target_account_id = $1 AND account_id = ANY($2)
+                             ) blocked"#,
+                        )
+                        .bind(v)
+                        .bind(&owner_ids)
+                        .fetch_all(db)
+                        .await?,
+                    );
+                }
+                let tier_a: HashSet<i64> = match (viewer, collection_ids.is_empty()) {
+                    (Some(v), false) => sqlx::query_scalar::<_, i64>(
+                        r#"SELECT collection_id FROM collection_follows
+                         WHERE account_id = $1 AND transport = 'yonder'
+                           AND accepted_at IS NOT NULL AND collection_id = ANY($2)"#,
+                    )
+                    .bind(v)
+                    .bind(&collection_ids)
+                    .fetch_all(db)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                    _ => HashSet::new(),
+                };
+                let mut remote_collection_ids: Vec<i64> = ref_rows
+                    .iter()
+                    .filter_map(|r| r.get::<Option<i64>, _>("remote_collection_id"))
+                    .collect();
+                remote_collection_ids.sort_unstable();
+                remote_collection_ids.dedup();
+                let remote_tier_a: HashSet<i64> = match (viewer, remote_collection_ids.is_empty()) {
+                    (Some(v), false) => sqlx::query_scalar::<_, i64>(
+                        r#"SELECT remote_collection_id FROM collection_follows
+                         WHERE account_id = $1 AND transport = 'yonder'
+                           AND accepted_at IS NOT NULL AND remote_collection_id = ANY($2)"#,
+                    )
+                    .bind(v)
+                    .bind(&remote_collection_ids)
+                    .fetch_all(db)
+                    .await?
+                    .into_iter()
+                    .collect(),
+                    _ => HashSet::new(),
+                };
+                for row in &ref_rows {
+                    let status_id: i64 = row.get("status_id");
+                    let entry =
+                        if let Some(collection_id) = row.get::<Option<i64>, _>("collection_id") {
+                            let owner: i64 = row.get("account_id");
+                            let visibility: String = row.get("visibility");
+                            let facts = crate::collections::access::Viewer {
+                                is_owner: viewer == Some(owner),
+                                is_local: viewer_is_local,
+                                follows_owner: followed_owners.contains(&owner),
+                                is_tier_a_subscriber: tier_a.contains(&collection_id),
+                                access_revoked: blocked_owners.contains(&owner),
+                            };
+                            if !crate::collections::access::can_view(&visibility, facts) {
+                                continue;
+                            }
+                            json!({
+                                "id": collection_id.to_string(),
+                                "title": row.get::<Option<String>, _>("local_title"),
+                            })
+                        } else {
+                            let owner: i64 = row.get("remote_owner_account_id");
+                            let visibility: String = row.get("visibility_hint");
+                            let remote_id: i64 = row
+                                .get::<Option<i64>, _>("remote_collection_id")
+                                .expect("remote ref row");
+                            let facts = crate::collections::access::Viewer {
+                                is_owner: viewer == Some(owner),
+                                is_local: viewer_is_local,
+                                follows_owner: followed_owners.contains(&owner),
+                                is_tier_a_subscriber: remote_tier_a.contains(&remote_id),
+                                access_revoked: blocked_owners.contains(&owner),
+                            };
+                            if !crate::collections::access::can_view(&visibility, facts) {
+                                continue;
+                            }
+                            json!({
+                                "id": format!("remote:{remote_id}"),
+                                "uri": row.get::<Option<String>, _>("uri"),
+                                "title": row.get::<Option<String>, _>("remote_title"),
+                            })
+                        };
+                    collections.entry(status_id).or_default().push(entry);
+                }
+            }
+        }
+
         Ok(Self {
             accounts,
             moved,
@@ -1237,6 +1413,7 @@ impl StatusBatch {
             votes,
             muted,
             events,
+            collections,
         })
     }
 
@@ -1598,6 +1775,13 @@ impl StatusBatch {
         // because Mastodon's wrapper shape erases `reblog_of_id`.
         if reblog_target_missing {
             entity["yonder"]["reblog_target_missing"] = json!(true);
+        }
+        // Subscription boosts carry their source collections while the
+        // viewer may access them; the key is omitted when empty.
+        if let Some(collections) = self.collections.get(&status.id) {
+            if !collections.is_empty() {
+                entity["yonder"]["collections"] = json!(collections);
+            }
         }
         Ok(entity)
     }

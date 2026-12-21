@@ -206,6 +206,31 @@ pub fn normalize_accent(accent: &str) -> Result<Option<String>> {
     Ok(Some(format!("#{}", hex.to_ascii_lowercase())))
 }
 
+/// `accounts.can_collect` values — the FEP-400e consent policies
+/// v1 supports (`manualApproval` maps to `nobody` at ingest time).
+pub const CAN_COLLECT_POLICIES: &[&str] = &["everyone", "followers", "nobody"];
+
+pub fn validate_can_collect(policy: &str) -> Result<()> {
+    if CAN_COLLECT_POLICIES.contains(&policy) {
+        return Ok(());
+    }
+    Err(Error::Validation(format!(
+        "can_collect must be one of: {}",
+        CAN_COLLECT_POLICIES.join(", ")
+    )))
+}
+
+/// Strictness rank of a `can_collect` policy — a higher rank means
+/// fewer posts may be collected. Used to decide whether a policy
+/// change must reconcile existing collection items.
+pub fn can_collect_rank(policy: &str) -> u8 {
+    match policy {
+        "nobody" => 2,
+        "followers" => 1,
+        _ => 0,
+    }
+}
+
 pub fn validate_visibility(visibility: &str) -> Result<()> {
     if VISIBILITIES.contains(&visibility) {
         return Ok(());
@@ -383,6 +408,9 @@ pub struct UserSettings {
     // accounts
     pub hide_network: bool,
     pub directory_opt_in: bool,
+    /// FEP-400e `canCollect` consent policy (`everyone`/`followers`/
+    /// `nobody`); the column is NOT NULL with an `everyone` default.
+    pub can_collect: String,
     pub default_visibility: String,
     pub default_language: Option<String>,
     pub default_sensitive: bool,
@@ -416,7 +444,7 @@ pub struct UserSettings {
 /// Load the joined settings row for a user.
 pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
     let row = sqlx::query(
-        "SELECT a.hide_network, a.directory_opt_in, a.default_visibility, \
+        "SELECT a.hide_network, a.directory_opt_in, a.can_collect, a.default_visibility, \
                 a.default_language, a.default_sensitive, a.default_content_type, \
                 a.default_post_type, \
                 u.indexable, u.include_public_posts_in_search, \
@@ -436,6 +464,7 @@ pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
     Ok(UserSettings {
         hide_network: row.get("hide_network"),
         directory_opt_in: row.get("directory_opt_in"),
+        can_collect: row.get("can_collect"),
         default_visibility: row.get("default_visibility"),
         default_language: row.get("default_language"),
         default_sensitive: row.get("default_sensitive"),
@@ -503,6 +532,7 @@ impl UserSettings {
             "show_app_display": self.show_app_display,
             "include_public_posts_in_search": self.include_public_posts_in_search,
             "directory_opt_in": self.directory_opt_in,
+            "can_collect": self.can_collect,
             "cw_always_expand": self.cw_always_expand,
             "filter_languages": self.filter_languages,
             "email_notifications": email_notifications_json(self),
@@ -577,6 +607,7 @@ pub struct SettingsPatch {
     pub show_app_display: Patch<bool>,
     pub include_public_posts_in_search: Patch<bool>,
     pub directory_opt_in: Patch<bool>,
+    pub can_collect: Patch<String>,
     pub cw_always_expand: Patch<bool>,
     pub filter_languages: Patch<Vec<String>>,
     pub email_notifications: Option<EmailNotifPatch>,
@@ -690,6 +721,7 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
             | "show_app_display"
             | "include_public_posts_in_search"
             | "directory_opt_in"
+            | "can_collect"
             | "cw_always_expand"
             | "filter_languages"
             | "email_notifications" => {}
@@ -759,6 +791,15 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
         other => other,
     };
 
+    let can_collect = match json_string_patch(body, "can_collect")? {
+        Patch::Set(v) => {
+            let v = v.to_ascii_lowercase();
+            validate_can_collect(&v)?;
+            Patch::Set(v)
+        }
+        other => other,
+    };
+
     Ok(SettingsPatch {
         interface_language,
         default_posting_language,
@@ -769,6 +810,7 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
         theme,
         accent,
         frontend,
+        can_collect,
         block_stranger_notifications: patch_bool(body, "block_stranger_notifications")?,
         scheduled_deletion_days: patch_i32(body, "scheduled_deletion_days")?,
         show_app_display: patch_bool(body, "show_app_display")?,
@@ -786,7 +828,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
     let mut tx = db.begin().await?;
 
     let acct = sqlx::query(
-        "SELECT directory_opt_in, default_visibility, default_language, \
+        "SELECT directory_opt_in, can_collect, default_visibility, default_language, \
                 default_sensitive, default_content_type, default_post_type \
          FROM accounts WHERE id = $1 AND domain IS NULL FOR UPDATE",
     )
@@ -811,6 +853,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
 
     // accounts columns — only UPDATE when the patch touches them.
     let accounts_touched = !patch.directory_opt_in.is_unset()
+        || !patch.can_collect.is_unset()
         || !patch.default_visibility.is_unset()
         || !patch.default_posting_language.is_unset()
         || !patch.default_sensitive.is_unset()
@@ -821,6 +864,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
             "UPDATE accounts SET directory_opt_in = $2, default_visibility = $3, \
                     default_language = $4, default_sensitive = $5, \
                     default_content_type = $6, default_post_type = $7, \
+                    can_collect = $8, \
                     updated_at = now() WHERE id = $1",
         )
         .bind(auth.account_id)
@@ -859,6 +903,12 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
                 .default_post_type
                 .clone()
                 .resolve_nullable(acct.get("default_post_type")),
+        )
+        .bind(
+            patch
+                .can_collect
+                .clone()
+                .resolve(acct.get("can_collect"), "everyone".to_string()),
         )
         .execute(&mut *tx)
         .await?;

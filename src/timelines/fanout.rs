@@ -129,6 +129,7 @@ async fn local_follower_ids(db: &PgPool, author_id: i64, batch_size: i64) -> Res
             "SELECT f.account_id FROM follows f \
              JOIN accounts a ON a.id = f.account_id \
              WHERE f.target_account_id = $1 AND a.domain IS NULL \
+               AND NOT f.collection_only \
                AND f.account_id > $2 \
              ORDER BY f.account_id LIMIT $3",
         )
@@ -169,6 +170,7 @@ async fn local_group_follower_ids(
              JOIN accounts ga ON ga.id = sg.group_id
                AND ga.deleted_at IS NULL AND ga.suspended_at IS NULL
              WHERE sg.status_id = $1 AND a.domain IS NULL
+               AND NOT fl.collection_only
                AND sg.source IN ('local','announce')
                AND (s.visibility IN ('public','unlisted')
                     OR (s.visibility IN ('followers_only','private')
@@ -352,6 +354,17 @@ pub async fn backfill(
     .fetch_one(db)
     .await?
     {
+        return Ok(());
+    }
+    let collection_only: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT collection_only FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2), false)",
+    )
+    .bind(follower_id)
+    .bind(followee_id)
+    .fetch_one(db)
+    .await?;
+    if collection_only {
         return Ok(());
     }
     let show_reblogs: bool = sqlx::query_scalar(

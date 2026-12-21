@@ -142,6 +142,13 @@ const menuSource = computed<MenuEntry[]>(() => [
     visible: auth.isFull,
   },
   {
+    id: "collections",
+    label: t("nav.collections"),
+    to: "/collections",
+    icon: "folder-open",
+    visible: auth.isFull && instance.collectionsEnabled,
+  },
+  {
     id: "lists",
     label: t("nav.lists"),
     to: "/lists",

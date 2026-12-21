@@ -136,6 +136,24 @@ pub async fn start(config: &Config, dispatcher: &Dispatcher) -> Result<JobSchedu
             },
             JobKind::SearchIndexBackfill,
         ),
+        // Collection consent/follow-graph reconciliation and pull
+        // refresh sweeps are inert while the feature gate is off.
+        (
+            if config.collections.enabled {
+                config.collections.followers_sweep_schedule.as_deref()
+            } else {
+                None
+            },
+            JobKind::CollectionFollowersSweep,
+        ),
+        (
+            if config.collections.enabled {
+                config.collections.pull_refresh_schedule.as_deref()
+            } else {
+                None
+            },
+            JobKind::CollectionPullRefresh,
+        ),
     ];
     for (expression, kind) in schedules {
         let Some(expression) = expression else {

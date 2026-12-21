@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   bookmark,
@@ -13,6 +13,8 @@ import {
 } from "@/api/statuses";
 import { FontAwesomeIcon } from "@/icons";
 import { useAuthStore } from "@/stores/auth";
+import { useInstanceStore } from "@/stores/instance";
+import SaveSheet from "./SaveSheet.vue";
 import type { Status } from "@/api/entities";
 
 const props = defineProps<{ status: Status }>();
@@ -23,8 +25,25 @@ const emit = defineEmits<{
 }>();
 const { t } = useI18n();
 const auth = useAuthStore();
+const instance = useInstanceStore();
 const busy = ref(false);
 const actionError = ref<string | null>(null);
+const saveOpen = ref(false);
+
+onMounted(() => {
+  // Every card shares the store's single instance fetch; the flag
+  // decides whether bookmarking is direct or opens the save sheet.
+  void instance.ensure();
+});
+
+function bookmarkClicked() {
+  if (!auth.isLoggedIn || busy.value) return;
+  if (instance.collectionsEnabled) {
+    saveOpen.value = true;
+    return;
+  }
+  void toggle("bookmarked", null, bookmark, unbookmark);
+}
 
 // Optimistic toggle: flip the flag/counter locally, roll back on
 // failure. `st` aliases the timeline store's reactive entity, so
@@ -198,20 +217,21 @@ async function vote(direction: 1 | -1) {
         <FontAwesomeIcon :icon="['far', 'face-smile']" />
       </button>
       <button
+        v-if="auth.isLoggedIn"
         type="button"
         class="status-footer__btn"
         :class="{ 'status-footer__btn--active': status.bookmarked }"
         :aria-pressed="status.bookmarked"
         :aria-label="t('status.bookmark')"
-        :disabled="!auth.isLoggedIn"
         data-testid="bookmark"
-        @click="toggle('bookmarked', null, bookmark, unbookmark)"
+        @click="bookmarkClicked"
       >
         <FontAwesomeIcon
           :icon="status.bookmarked ? 'bookmark' : ['far', 'bookmark']"
         />
       </button>
     </footer>
+    <SaveSheet v-if="saveOpen" :status="status" @close="saveOpen = false" />
     <p
       v-if="actionError"
       class="status-footer__error"

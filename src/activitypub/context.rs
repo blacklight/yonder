@@ -13,6 +13,56 @@
 
 use serde_json::{json, Value};
 
+/// Yonder's extension namespace. Registration at w3id.org is tracked
+/// separately; keeping the literal in one constant makes the move a
+/// one-line change.
+pub const YONDER_NS: &str = "https://w3id.org/yonder/ns#";
+
+/// Collection extension terms. `collections` and `sourceCollections`
+/// are object references; `curation` and `collectionVisibility` are
+/// literal properties of collection documents.
+fn yonder_terms() -> Value {
+    json!({
+        "yonder": YONDER_NS,
+        "curation": { "@id": "yonder:curation" },
+        "collectionVisibility": { "@id": "yonder:collectionVisibility" },
+        "collections": { "@id": "yonder:collections", "@type": "@id" },
+        "sourceCollections": { "@id": "yonder:sourceCollections", "@type": "@id" }
+    })
+}
+
+/// Pixelfed's collection-consent term. The policy is emitted for
+/// interop with Pixelfed, so the compacted term keeps its originating
+/// namespace rather than pretending to be a Yonder invention.
+fn collection_consent_terms() -> Value {
+    json!({
+        "pixelfed": "http://pixelfed.org/ns#",
+        "canCollect": { "@id": "pixelfed:canCollect", "@type": "@id" }
+    })
+}
+
+fn merge_terms(mut ctx: Value, terms: &Value) -> Value {
+    if let Some(dst) = ctx
+        .as_array_mut()
+        .and_then(|arr| arr.iter_mut().rev().find(|v| v.is_object()))
+        .and_then(|v| v.as_object_mut())
+    {
+        if let Some(src) = terms.as_object() {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    ctx
+}
+
+/// Pubby's AP context plus the collection extension terms — the
+/// context for collection documents and their Add/Remove/lifecycle
+/// activities.
+pub fn collection_context() -> Value {
+    merge_terms(pubby_sdk::model::ap_context(), &yonder_terms())
+}
+
 /// The extra inline terms appended to the `@context` object member —
 /// every FEP-8a8e / schema.org term an Event document or RSVP
 /// activity may carry.
@@ -65,20 +115,16 @@ fn event_terms() -> Value {
 /// object member — the `@context` for every Event document, event
 /// collection and RSVP activity.
 pub fn event_context() -> Value {
-    let mut ctx = pubby_sdk::model::ap_context();
-    let terms = event_terms();
-    if let Some(dst) = ctx
-        .as_array_mut()
-        .and_then(|arr| arr.iter_mut().rev().find(|v| v.is_object()))
-        .and_then(|v| v.as_object_mut())
-    {
-        if let Some(src) = terms.as_object() {
-            for (k, v) in src {
-                dst.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    ctx
+    merge_terms(pubby_sdk::model::ap_context(), &event_terms())
+}
+
+/// Actor documents carry both the event advertisement and the
+/// collection policy/advertisement terms.
+pub fn actor_context() -> Value {
+    merge_terms(
+        merge_terms(event_context(), &yonder_terms()),
+        &collection_consent_terms(),
+    )
 }
 
 /// The compact `eventStatus` token for an `events.status` value.
@@ -154,6 +200,53 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert!(!urls.contains(&"https://schema.org"));
+    }
+
+    #[test]
+    fn collection_context_carries_yonder_terms() {
+        let ctx = collection_context();
+        let terms = ctx
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|v| v.as_object())
+            .expect("object member");
+        assert_eq!(terms["yonder"], YONDER_NS);
+        for key in [
+            "curation",
+            "collectionVisibility",
+            "collections",
+            "sourceCollections",
+        ] {
+            assert!(terms.contains_key(key), "missing term {key}");
+        }
+        assert_eq!(terms["collections"]["@type"], "@id");
+        assert_eq!(terms["sourceCollections"]["@type"], "@id");
+        for forbidden in [
+            "featuredCollections",
+            "FeaturedCollection",
+            "FeatureRequest",
+        ] {
+            assert!(
+                !terms.contains_key(forbidden),
+                "unexpected term {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_context_carries_collection_consent_terms() {
+        let ctx = actor_context();
+        let terms = ctx
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|v| v.as_object())
+            .expect("object member");
+        assert_eq!(terms["canCollect"]["@id"], "pixelfed:canCollect");
+        assert_eq!(terms["canCollect"]["@type"], "@id");
+        assert!(terms.contains_key("yonder"));
+        assert!(terms.contains_key("eventStatus"));
     }
 
     #[test]

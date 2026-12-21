@@ -26,7 +26,8 @@
     "signUp": "Registrati",
     "restricted": "I tuoi dati",
     "events": "Eventi",
-    "communities": "Comunità"
+    "communities": "Comunità",
+    "collections": "Raccolte"
   },
   "settingsNav": {
     "label": "Sezioni delle impostazioni",
@@ -537,6 +538,9 @@
     },
     "events": {
       "title": "Eventi"
+    },
+    "collections": {
+      "title": "Raccolte"
     }
   },
   "not_found": {
@@ -693,7 +697,8 @@
     "inGroup": "in {group}",
     "missingBoostTarget": "Impossibile caricare questo post.",
     "upvote": "Voto positivo",
-    "downvote": "Voto negativo"
+    "downvote": "Voto negativo",
+    "fromCollection": "da"
   },
   "timeline": {
     "empty": "Ancora niente qui.",
@@ -1366,7 +1371,8 @@
     "goToProfile": "Vai al profilo",
     "movedUnavailable": "Questo account è stato spostato su un account non più disponibile",
     "events": "Eventi",
-    "noEvents": "Nessun evento."
+    "noEvents": "Nessun evento.",
+    "collections": "Raccolte"
   },
   "register": {
     "title": "Crea un account",
@@ -1801,5 +1807,58 @@
     "following": "Thread seguito",
     "subscribe": "Iscriviti agli aggiornamenti",
     "subscribed": "Iscritto"
+  },
+  "collections": {
+    "saveTitle": "Salva in…",
+    "titleLabel": "Titolo della raccolta",
+    "descriptionLabel": "Descrizione",
+    "visibilityLabel": "Visibilità",
+    "visibility": {
+      "private": "Privata",
+      "local": "Locale",
+      "followers_only": "Solo follower",
+      "public": "Pubblica"
+    },
+    "createAndAdd": "Crea e aggiungi",
+    "addToNew": "Aggiungi a una nuova raccolta",
+    "emptyMine": "Ancora nessuna raccolta.",
+    "mine": "Mie",
+    "following": "Seguite",
+    "tabs": "Schede delle raccolte",
+    "create": "Nuova raccolta",
+    "edit": "Modifica",
+    "createTitle": "Crea raccolta",
+    "editTitle": "Modifica raccolta",
+    "deleteTitle": "Elimina raccolta",
+    "deleteBody": "Eliminare “{title}”? I post non vengono eliminati.",
+    "itemCount": "nessun elemento | 1 elemento | {count} elementi",
+    "sourceLocal": "Yonder",
+    "curation": {
+      "closed": "Chiusa",
+      "open": "Aperta",
+      "curated": "Curata"
+    },
+    "subscribed": {
+      "yonder": "Seguito Yonder",
+      "actor": "Seguito del proprietario",
+      "pull": "Recupero"
+    },
+    "lastUpdated": "Ultimo aggiornamento {time}",
+    "neverUpdated": "Mai aggiornata",
+    "checkUpdates": "Controlla aggiornamenti",
+    "follow": "Segui",
+    "unfollow": "Smetti di seguire",
+    "followRemote": "Segui raccolta remota",
+    "remoteUrl": "URL della raccolta remota",
+    "transport": "Tipo di follow",
+    "transportPull": "Recupero (aggiornamento)",
+    "transportActor": "Seguito del proprietario",
+    "transportYonder": "Follow di raccolta Yonder",
+    "emptyFollowing": "Non segui nessuna raccolta.",
+    "emptyItems": "Nessun post visibile in questa raccolta.",
+    "signIn": "Accedi per gestire le raccolte.",
+    "removeItem": "Rimuovi dalla raccolta",
+    "sensitive": "Sensibile",
+    "wideningNote": "Gli elementi esistenti non vengono inviati ai follower."
   }
 }

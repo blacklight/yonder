@@ -405,6 +405,16 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/ap/users/{username}/collections/moderators",
             get(moderators::serve_moderators),
         )
+        // User-curated collections: the public index advertised on the
+        // actor, then individual collection documents and pages.
+        .route(
+            "/ap/users/{username}/collections",
+            get(crate::collections::serve::serve_collections_index),
+        )
+        .route(
+            "/ap/users/{username}/collections/{id}",
+            get(crate::collections::serve::serve_collection),
+        )
         // FEP-8a8e attendees/organizers collections — custom handlers
         // (attendees_visibility gating isn't expressible in pubby's
         // static collection config).

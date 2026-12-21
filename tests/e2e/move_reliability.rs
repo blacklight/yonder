@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use yonder::{
     activitypub,
+    collections::{model::CollectionRef, store as collection_store},
     config::{Config, RateLimit},
     http::{build_router, AppState},
     jobs::{queue, JobContext, JobEnvelope, JobHandler, JobKind},
@@ -416,6 +417,121 @@ async fn replayed_inbound_move_coalesces() {
     .await
     .unwrap();
     assert!(migrated, "the verified move must migrate the follower");
+}
+
+/// A verified inbound move terminates the collection-only owner edge and
+/// its derived Tier-B subscription rows; it must not copy that edge as a
+/// normal follow of the move target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_move_terminates_tier_b_collection_subscription() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    register(&env, "target").await;
+    register(&env, "fan").await;
+    let target = account_id(&env.state, "target").await;
+    let fan = account_id(&env.state, "fan").await;
+    let target_actor: String = sqlx::query_scalar("SELECT actor_id FROM accounts WHERE id = $1")
+        .bind(target)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let origin_uri = "https://remote.example/users/collectionmover";
+    let origin: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (domain, username, actor_id, url, inbox) \
+         VALUES ('remote.example', 'collectionmover', $1, $1, $2) RETURNING id",
+    )
+    .bind(origin_uri)
+    .bind(format!("{origin_uri}/inbox"))
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    follow(&env.state.db, fan, origin).await;
+    sqlx::query(
+        "UPDATE follows SET collection_only = true \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(fan)
+    .bind(origin)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let collection_uri = "https://remote.example/collections/moved-picks".to_string();
+    collection_store::remote_collection_upsert(
+        &env.state.db,
+        &collection_store::RemoteCollectionUpsert {
+            uri: collection_uri.clone(),
+            owner_account_id: origin,
+            doc_type: "OrderedCollection".into(),
+            title: Some("moved picks".into()),
+            summary: None,
+            sensitive: false,
+            visibility_hint: "public".into(),
+            total_items: Some(0),
+            etag: None,
+            remote_updated: None,
+            remote_hash: None,
+        },
+    )
+    .await
+    .unwrap();
+    let collection_ref = CollectionRef::Remote(collection_uri);
+    collection_store::upsert_follow(&env.state.db, fan, &collection_ref, "actor", true)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_aliases (account_id, uri) VALUES ($1, $2)")
+        .bind(target)
+        .bind(origin_uri)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let ctx = job_ctx(&env.state);
+    moves::MigrateFollowersJob::new(env.state.ap.clone().unwrap())
+        .run(
+            &ctx,
+            &json!({
+                "direction": "remote",
+                "origin_actor": origin_uri,
+                "target_actor": target_actor,
+                "activity_id": "https://remote.example/activities/move/collection-1",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let origin_edge: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(fan)
+    .bind(origin)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !origin_edge,
+        "the inert collection-only edge must be removed"
+    );
+    let copied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(fan)
+    .bind(target)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !copied,
+        "the edge must not widen into an ordinary target follow"
+    );
+    assert!(
+        collection_store::follow_for(&env.state.db, fan, &collection_ref)
+            .await
+            .unwrap()
+            .is_none(),
+        "the dead Tier-B subscription must be terminated with its edge"
+    );
 }
 
 /// `GET /api/v1/yonder/move` reports state/cooldown so settings can
@@ -989,4 +1105,72 @@ async fn destination_follow_of_source_is_skipped() {
     .await
     .unwrap();
     assert!(!self_follow);
+}
+
+/// Collection-only edges are not ordinary follows: a verified move must
+/// neither copy them onto the target nor leave them silently inert on the origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_terminates_collection_only_edges_without_copying() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    register(&env, "moveorigin").await;
+    register(&env, "movetarget").await;
+    register(&env, "movefan").await;
+    let origin = account_id(&env.state, "moveorigin").await;
+    let target = account_id(&env.state, "movetarget").await;
+    let fan = account_id(&env.state, "movefan").await;
+    follow(&env.state.db, fan, origin).await;
+    sqlx::query(
+        "UPDATE follows SET collection_only = true \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(fan)
+    .bind(origin)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    moves::add_alias(&env.state, target, "moveorigin")
+        .await
+        .unwrap();
+    moves::move_to(&env.state, origin, "movetarget", "correct-horse")
+        .await
+        .unwrap();
+    let ctx = job_ctx(&env.state);
+    moves::MigrateFollowersJob::new(env.state.ap.clone().unwrap())
+        .run(
+            &ctx,
+            &json!({ "direction": "local", "origin_id": origin, "target_id": target }),
+        )
+        .await
+        .unwrap();
+
+    let origin_edge: Option<bool> = sqlx::query_scalar(
+        "SELECT collection_only FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2",
+    )
+    .bind(fan)
+    .bind(origin)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        origin_edge, None,
+        "the collection-only edge is explicitly terminated after the move"
+    );
+    let copied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(fan)
+    .bind(target)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        !copied,
+        "a collection-only edge must not become a normal follow"
+    );
 }

@@ -935,7 +935,7 @@ a.collection-card__title:hover {
 .collections-page__detail-head {
   margin-bottom: var(--space-4);
 }
-.timeline {
+.collections-page .timeline {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
 }

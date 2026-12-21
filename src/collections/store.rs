@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::{
+    collections::access,
     http::paginate::Page,
     posts::{self, StatusRow},
     Error, Result,
@@ -324,6 +325,7 @@ pub async fn list_visible_to(
          WHERE account_id = $1 \
            AND ($3::bigint IS NULL OR id < $3) \
            AND ($4::bigint IS NULL OR id > $4) \
+           AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = $1 AND {}) \
            AND ( \
                visibility = 'public' \
                OR ($2::bigint IS NOT NULL AND account_id = $2) \
@@ -341,7 +343,8 @@ pub async fn list_visible_to(
            AND NOT EXISTS (SELECT 1 FROM blocks b \
                WHERE (b.account_id = $2 AND b.target_account_id = collections.account_id) \
                   OR (b.account_id = collections.account_id AND b.target_account_id = $2)) \
-         ORDER BY id DESC LIMIT $5"
+         ORDER BY id DESC LIMIT $5",
+        crate::social::visibility::VISIBLE
     ))
     .bind(owner_id)
     .bind(viewer)
@@ -472,6 +475,185 @@ pub async fn approved_items_count(db: &PgPool, collection_id: i64) -> Result<i64
     .fetch_one(db)
     .await
     .map_err(Into::into)
+}
+
+/// Approved items the viewer can actually see. The collection entity
+/// reports this count so hidden items leak neither their content nor
+/// their number: a viewer who cannot see some items must not learn
+/// they exist from a "N posts" label that never matches the list.
+pub async fn visible_items_count(
+    db: &PgPool,
+    collection_id: i64,
+    viewer: Option<i64>,
+) -> Result<i64> {
+    // Anonymous viewers can only ever see public/unlisted items, so the
+    // count is a plain SQL aggregate — the common profile-card case.
+    let Some(viewer) = viewer else {
+        return sqlx::query_scalar(
+            "SELECT count(*) FROM collection_items ci \
+             JOIN statuses s ON s.id = ci.status_id AND NOT s.tombstone \
+             WHERE ci.collection_id = $1 AND ci.state = 'approved' \
+               AND s.visibility IN ('public', 'unlisted')",
+        )
+        .bind(collection_id)
+        .fetch_one(db)
+        .await
+        .map_err(Into::into);
+    };
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT ci.status_id FROM collection_items ci \
+         JOIN statuses s ON s.id = ci.status_id AND NOT s.tombstone \
+         WHERE ci.collection_id = $1 AND ci.state = 'approved'",
+    )
+    .bind(collection_id)
+    .fetch_all(db)
+    .await?;
+    // `visible_ids` is the batched form of `can_see`: a constant number
+    // of queries per chunk rather than several per item.
+    let mut count = 0i64;
+    for batch in ids.chunks(COUNT_BATCH) {
+        let statuses: Vec<_> = crate::posts::load_many(db, batch)
+            .await?
+            .into_values()
+            .collect();
+        count += crate::posts::visible_ids(db, &statuses, Some(viewer))
+            .await?
+            .len() as i64;
+    }
+    Ok(count)
+}
+
+/// Statuses per `visible_ids` call in [`visible_items_count`].
+const COUNT_BATCH: usize = 500;
+
+/// The owner's cached index fetch: when it ran and whether it succeeded.
+pub async fn index_fetch(
+    db: &PgPool,
+    owner_account_id: i64,
+) -> Result<Option<(DateTime<Utc>, bool)>> {
+    sqlx::query_as(
+        "SELECT fetched_at, ok FROM collection_index_fetches WHERE owner_account_id = $1",
+    )
+    .bind(owner_account_id)
+    .fetch_optional(db)
+    .await
+    .map_err(Into::into)
+}
+
+/// Record the outcome of an index fetch for `owner_account_id`.
+pub async fn record_index_fetch(db: &PgPool, owner_account_id: i64, ok: bool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO collection_index_fetches (owner_account_id, fetched_at, ok) \
+         VALUES ($1, now(), $2) \
+         ON CONFLICT (owner_account_id) DO UPDATE \
+         SET fetched_at = now(), ok = EXCLUDED.ok",
+    )
+    .bind(owner_account_id)
+    .bind(ok)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The viewer-dependent facts `access::can_view` decides on: ownership,
+/// localness, the owner-follow edge, the Tier-A subscription edge, and
+/// revocation through suspension or blocks. Shared by the collections
+/// API and search so both apply one visibility rule.
+pub async fn viewer_facts(
+    db: &PgPool,
+    collection: &CollectionRow,
+    viewer: Option<i64>,
+) -> Result<access::Viewer> {
+    // A suspended or deleted owner closes the collection for everyone,
+    // the owner included: suspension is an instance moderation action.
+    let revoked = access::Viewer {
+        access_revoked: true,
+        ..access::Viewer::default()
+    };
+    if !crate::social::visibility::visible(db, collection.account_id).await? {
+        return Ok(revoked);
+    }
+    let Some(viewer) = viewer else {
+        return Ok(access::Viewer::default());
+    };
+    if !crate::social::visibility::visible(db, viewer).await?
+        || (viewer != collection.account_id
+            && crate::social::visibility::pair_blocked(db, viewer, collection.account_id).await?)
+    {
+        return Ok(revoked);
+    }
+    let is_local: bool = sqlx::query_scalar("SELECT domain IS NULL FROM accounts WHERE id = $1")
+        .bind(viewer)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false);
+    let follows_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(viewer)
+    .bind(collection.account_id)
+    .fetch_one(db)
+    .await?;
+    let is_tier_a_subscriber: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM collection_follows \
+         WHERE account_id = $1 AND collection_id = $2 AND transport = 'yonder' \
+           AND accepted_at IS NOT NULL)",
+    )
+    .bind(viewer)
+    .bind(collection.id)
+    .fetch_one(db)
+    .await?;
+    Ok(access::Viewer {
+        is_owner: viewer == collection.account_id,
+        is_local,
+        follows_owner,
+        is_tier_a_subscriber,
+        access_revoked: false,
+    })
+}
+
+/// Cached remote collections owned by `owner_account_id`, oldest cache
+/// id first. Visibility is the caller's filter.
+pub async fn list_remote_by_owner(
+    db: &PgPool,
+    owner_account_id: i64,
+) -> Result<Vec<RemoteCollectionRow>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {REMOTE_COLS} FROM remote_collections \
+         WHERE owner_account_id = $1 ORDER BY id"
+    ))
+    .bind(owner_account_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(remote_row).collect())
+}
+
+/// Search candidates: local collections of a live owner whose title or
+/// description matches the ILIKE pattern, newest first, strictly older
+/// than `before_id` when given. Viewer visibility is the caller's
+/// filter, so the caller pages through candidates until it has enough
+/// visible rows.
+pub async fn search_local_collections(
+    db: &PgPool,
+    pattern: &str,
+    before_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<CollectionRow>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLLECTION_COLS} FROM collections \
+         WHERE (title ILIKE $1 OR description ILIKE $1) \
+           AND ($2::bigint IS NULL OR id < $2) \
+           AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = collections.account_id AND {}) \
+         ORDER BY id DESC LIMIT $3",
+        crate::social::visibility::VISIBLE
+    ))
+    .bind(pattern)
+    .bind(before_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(collection_row).collect())
 }
 
 /// Collections owned by `owner_id` containing `status_id`.

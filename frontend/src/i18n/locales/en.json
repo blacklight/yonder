@@ -1194,6 +1194,7 @@
     "users": "Users",
     "posts": "Posts",
     "hashtags": "Hashtags",
+    "collections": "Collections",
     "signInRequired": "Sign in to search this instance.",
     "remoteHint": "Sign in to look up remote accounts and posts.",
     "resultTypes": "Search result types",

@@ -256,13 +256,36 @@ receivers always dereference posts from their origin. Lifecycle
 `Create`/`Update` activities additionally embed up to 200 item URIs as
 inline `orderedItems`; that bounded copy is the replication artifact
 for rate-limited add bursts, while ordinary HTTP dereferencing remains
-paged. Extension terms
+paged.
+
+Collection ids are snowflakes for collections created after migration
+`0077`. Collections that existed before it keep their sequential ids,
+which stay enumerable. They are not re-keyed automatically: the id is
+part of the document URI that remote servers have already cached and
+referenced, so re-keying breaks those references. Re-keying an existing
+collection needs an explicit decision and a redirect plan.
+
+Extension terms
 live in the `https://w3id.org/yonder/ns#` namespace (prefix `yonder`):
 `curation`, `collectionVisibility`, `collections` and
 `sourceCollections`. The actor document advertises
 `collections` — an `OrderedCollection` index of the owner's `public`
 collection ids — and its collection consent policy (see `canCollect`
-below).
+below). A Yonder instance consumes that advertisement for discovery:
+rendering a remote profile fetches the index (signed), caches each
+listed document through the same ingest path as pull subscribe, and
+serves the visible cached rows on the profile's Collections tab. The
+index is refetched at most once per hour; an incomplete refresh (a
+fetch failure, or more than five stale documents in one view) is
+retried after five minutes, and a profile view refreshes at most five
+documents, so anonymous profile views cannot drive unbounded outbound
+requests. Origins the instance suspends or does not federate with
+(including allowlist misses) are never contacted, and suspended owners
+are hidden. An unreachable or non-Yonder origin yields an empty tab
+rather than an error. Collections are also searchable:
+`type=collections` (and untyped text search) matches local
+`title`/`description` under the same visibility rule as the
+collections API, and a suspended owner's collections are excluded.
 
 Serving rules: `public` collections are anonymous-readable (or
 signed-fetch when `federation.authorized_fetch` is on);

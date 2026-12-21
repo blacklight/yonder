@@ -56,9 +56,14 @@ const props = defineProps<{
    * "Pinned" marker line — Mastodon only annotates pins there, not on
    * timelines where the same flag is also true. */
   pinnedContext?: boolean;
+  /** Set on the statuses of a collection the viewer owns: the menu
+   * offers removing the status from that collection. */
+  removableFromCollection?: boolean;
 }>();
 const emit = defineEmits<{
   removed: [id: string];
+  /** Remove this status from the collection being viewed. */
+  removeFromCollection: [status: Status];
   /** Own-status pin/unpin succeeded — the profile re-reads its pinned
    * list; everywhere else it's ignored. */
   pinned: [status: Status];
@@ -438,6 +443,13 @@ const menuItems = computed<MenuItem[]>(() => {
   if (embeddable.value) {
     items.push({ id: "embed", label: t("status.embed"), icon: "code" });
   }
+  if (props.removableFromCollection) {
+    items.push({
+      id: "remove-from-collection",
+      label: t("collections.removeItem"),
+      icon: "xmark",
+    });
+  }
   if (auth.isLoggedIn) {
     const isOwn = auth.account?.id === account.value.id;
     items.push(
@@ -580,6 +592,9 @@ async function runAction(item: MenuItem) {
       }
       case "embed":
         embedOpen.value = true;
+        break;
+      case "remove-from-collection":
+        emit("removeFromCollection", props.status);
         break;
       case "mention":
         compose.openMention(s.account.acct);

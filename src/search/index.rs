@@ -16,6 +16,7 @@ use std::sync::Arc;
 use serde_json::json;
 use sqlx::PgPool;
 
+use crate::collections::model::CollectionRow;
 use crate::config::{Config, SearchConfig};
 use crate::jobs::Dispatcher;
 use crate::posts::StatusRow;
@@ -66,6 +67,19 @@ pub trait SearchIndex: Send + Sync {
     async fn index_status(&self, db: &PgPool, status_id: i64) -> Result<()>;
     /// (Re)index one account from its current row.
     async fn index_account(&self, db: &PgPool, account_id: i64) -> Result<()>;
+    /// Collection page for text queries. Collections are not
+    /// Elasticsearch-indexed — the corpus is small and the visibility
+    /// rule is per-viewer — so every backend uses the visibility-gated
+    /// SQL query.
+    async fn search_collections(
+        &self,
+        db: &PgPool,
+        viewer: Option<i64>,
+        params: &SearchParams,
+        kind: &QueryKind,
+    ) -> Result<Vec<CollectionRow>> {
+        super::collections::search(db, viewer, params, kind).await
+    }
     /// (Re)index a batch of statuses — default loops
     /// [`Self::index_status`]; ES overrides with `_bulk`.
     async fn index_statuses(&self, db: &PgPool, ids: &[i64]) -> Result<()> {

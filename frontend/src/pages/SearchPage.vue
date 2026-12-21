@@ -28,7 +28,9 @@ function routeQuery(): string {
 }
 
 const q = ref(routeQuery());
-const tab = ref<"accounts" | "statuses" | "hashtags">("accounts");
+const tab = ref<"accounts" | "statuses" | "hashtags" | "collections">(
+  "accounts",
+);
 const unauthorized = ref(false);
 const suggestions =
   useTemplateRef<InstanceType<typeof SearchSuggestions>>("suggestions");
@@ -39,6 +41,7 @@ const tabs = computed(
       { key: "accounts", label: t("search.users") },
       { key: "statuses", label: t("search.posts") },
       { key: "hashtags", label: t("search.hashtags") },
+      { key: "collections", label: t("search.collections") },
     ] as const,
 );
 const isFqnOrUrl = computed(
@@ -54,6 +57,7 @@ const activeEmpty = computed(() => {
   if (!r || store.loading) return false;
   if (tab.value === "accounts") return r.accounts.length === 0;
   if (tab.value === "statuses") return r.statuses.length === 0;
+  if (tab.value === "collections") return r.collections.length === 0;
   return r.hashtags.length === 0;
 });
 
@@ -93,6 +97,7 @@ async function performSearch() {
     if (r?.accounts.length) tab.value = "accounts";
     else if (r?.statuses.length) tab.value = "statuses";
     else if (r?.hashtags.length) tab.value = "hashtags";
+    else if (r?.collections.length) tab.value = "collections";
     else tab.value = "accounts";
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) unauthorized.value = true;
@@ -119,6 +124,9 @@ function goTag(name: string) {
 }
 function goStatus(id: string) {
   router.push(`/statuses/${id}`);
+}
+function goCollection(id: string) {
+  router.push(`/collections/${encodeURIComponent(id)}`);
 }
 
 // Status results stay live: edits replace the row, deletes drop it.
@@ -233,6 +241,25 @@ watch(
           @keydown.enter="goTag(h.name)"
         >
           <span class="search__tag">#{{ h.name }}</span>
+        </li>
+      </ul>
+      <ul v-if="tab === 'collections'" class="search__results">
+        <li
+          v-for="c in store.results.collections"
+          :key="c.id"
+          class="search__result"
+          role="button"
+          tabindex="0"
+          @click="goCollection(c.id)"
+          @keydown.enter="goCollection(c.id)"
+        >
+          <span class="search__names">
+            <span class="search__display">{{ c.title }}</span>
+            <span class="search__acct">@{{ c.account.acct }}</span>
+            <span v-if="c.description" class="search__channel">{{
+              c.description
+            }}</span>
+          </span>
         </li>
       </ul>
       <p v-if="activeEmpty" class="search__state">{{ t("lists.empty") }}</p>

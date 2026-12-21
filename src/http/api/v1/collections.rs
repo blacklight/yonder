@@ -70,56 +70,6 @@ fn visibility_rank(visibility: &str) -> u8 {
     }
 }
 
-/// Load the facts [`access::can_view`] needs for `viewer` (`None` is
-/// anonymous) on `collection`.
-async fn viewer_facts(
-    db: &PgPool,
-    collection: &CollectionRow,
-    viewer: Option<i64>,
-) -> Result<access::Viewer> {
-    let Some(viewer) = viewer else {
-        return Ok(access::Viewer::default());
-    };
-    if !crate::social::visibility::visible(db, viewer).await?
-        || (viewer != collection.account_id
-            && crate::social::visibility::pair_blocked(db, viewer, collection.account_id).await?)
-    {
-        return Ok(access::Viewer {
-            access_revoked: true,
-            ..access::Viewer::default()
-        });
-    }
-    let is_local: bool = sqlx::query_scalar("SELECT domain IS NULL FROM accounts WHERE id = $1")
-        .bind(viewer)
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false);
-    let follows_owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM follows \
-         WHERE account_id = $1 AND target_account_id = $2)",
-    )
-    .bind(viewer)
-    .bind(collection.account_id)
-    .fetch_one(db)
-    .await?;
-    let is_tier_a_subscriber: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM collection_follows \
-         WHERE account_id = $1 AND collection_id = $2 AND transport = 'yonder' \
-           AND accepted_at IS NOT NULL)",
-    )
-    .bind(viewer)
-    .bind(collection.id)
-    .fetch_one(db)
-    .await?;
-    Ok(access::Viewer {
-        is_owner: viewer == collection.account_id,
-        is_local,
-        follows_owner,
-        is_tier_a_subscriber,
-        access_revoked: false,
-    })
-}
-
 /// Enqueue a `CollectionReconcile` payload; the state transition it
 /// represents already committed, so a transient enqueue failure is
 /// audit noise, not a client error.
@@ -167,7 +117,7 @@ async fn local_entity(
     collection: &CollectionRow,
     viewer: Option<i64>,
 ) -> Result<Value> {
-    let items_count = store::approved_items_count(&state.db, collection.id).await?;
+    let items_count = store::visible_items_count(&state.db, collection.id, viewer).await?;
     let account = owner_entity(state, collection.account_id).await?;
     let uri = if state.ap.is_some() {
         let username: Option<String> =
@@ -252,7 +202,7 @@ async fn load_viewable(state: &AppState, id: i64, viewer: Option<i64>) -> Result
     let collection = store::get(&state.db, id)
         .await?
         .ok_or_else(|| Error::NotFound("collection".into()))?;
-    let facts = viewer_facts(&state.db, &collection, viewer).await?;
+    let facts = store::viewer_facts(&state.db, &collection, viewer).await?;
     if !access::can_view(&collection.visibility, facts) {
         return Err(Error::NotFound("collection".into()));
     }
@@ -267,6 +217,13 @@ async fn remote_viewer_facts(
     remote: &RemoteCollectionRow,
     viewer: Option<i64>,
 ) -> Result<access::Viewer> {
+    let revoked = access::Viewer {
+        access_revoked: true,
+        ..access::Viewer::default()
+    };
+    if !crate::social::visibility::visible(db, remote.owner_account_id).await? {
+        return Ok(revoked);
+    }
     let Some(viewer) = viewer else {
         return Ok(access::Viewer::default());
     };
@@ -274,10 +231,7 @@ async fn remote_viewer_facts(
         || (viewer != remote.owner_account_id
             && crate::social::visibility::pair_blocked(db, viewer, remote.owner_account_id).await?)
     {
-        return Ok(access::Viewer {
-            access_revoked: true,
-            ..access::Viewer::default()
-        });
+        return Ok(revoked);
     }
     let is_local: bool = sqlx::query_scalar("SELECT domain IS NULL FROM accounts WHERE id = $1")
         .bind(viewer)
@@ -390,7 +344,8 @@ pub async fn list(
                     match store::get(&state.db, collection_id).await? {
                         Some(collection) => {
                             let facts =
-                                viewer_facts(&state.db, &collection, Some(auth.account_id)).await?;
+                                store::viewer_facts(&state.db, &collection, Some(auth.account_id))
+                                    .await?;
                             access::can_view(&collection.visibility, facts)
                         }
                         None => false,
@@ -1263,21 +1218,51 @@ pub async fn account_collections(
         require_scope(&state.config(), auth, "read:collections")?;
     }
     let viewer = auth.0.as_ref().map(|a| a.account_id);
-    let owner_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1 AND deleted_at IS NULL)",
+    let (owner_domain, actor_id): (Option<String>, String) = sqlx::query_as(
+        "SELECT domain, actor_id FROM accounts WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    if !owner_exists {
-        return Err(Error::NotFound("account".into()));
-    }
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| Error::NotFound("account".into()))?;
     let page = paginate::parse(&params);
-    let rows = store::list_visible_to(&state.db, viewer, id, &page).await?;
-    let cursors: Vec<i64> = rows.iter().map(|c| c.id).collect();
-    let mut entities = Vec::with_capacity(rows.len());
-    for row in rows {
-        entities.push(local_entity(&state, &row, viewer).await?);
+    let mut entities = Vec::new();
+    let cursors: Vec<i64>;
+    if owner_domain.is_none() {
+        let rows = store::list_visible_to(&state.db, viewer, id, &page).await?;
+        cursors = rows.iter().map(|c| c.id).collect();
+        for row in rows {
+            entities.push(local_entity(&state, &row, viewer).await?);
+        }
+    } else {
+        // A remote owner's collections are discovered through the
+        // actor's advertised index and served from the cache; the
+        // discovery is best-effort, so an unreachable origin yields an
+        // empty tab rather than an error.
+        let ap = state
+            .ap
+            .as_ref()
+            .ok_or_else(|| Error::Validation("federation is disabled".into()))?;
+        // Visibility is applied before paging: hidden cached rows must
+        // not spend the page limit or yield cursors of their own.
+        let mut visible = Vec::new();
+        for row in ingest::discover_account_collections(ap, id, &actor_id).await? {
+            let facts = remote_viewer_facts(&state.db, &row, viewer).await?;
+            if access::can_view(&row.visibility_hint, facts) {
+                visible.push(row);
+            }
+        }
+        let mut rows: Vec<RemoteCollectionRow> = visible
+            .into_iter()
+            .filter(|row| page.max_id.is_none_or(|max| row.id < max))
+            .filter(|row| page.since_id.is_none_or(|since| row.id > since))
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.id));
+        rows.truncate(usize::try_from(page.limit).unwrap_or(20));
+        cursors = rows.iter().map(|row| row.id).collect();
+        for row in &rows {
+            entities.push(remote_entity(&state, row, viewer).await?);
+        }
     }
     let headers = paginate::headers(&state.config(), &uri, &params, &cursors, page.limit);
     Ok((headers, Json(json!(entities))))

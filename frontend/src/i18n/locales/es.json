@@ -1224,6 +1224,7 @@
     "users": "Usuarios",
     "posts": "Publicaciones",
     "hashtags": "Etiquetas",
+    "collections": "Colecciones",
     "signInRequired": "Inicia sesión para buscar en esta instancia.",
     "remoteHint": "Inicia sesión para buscar cuentas y publicaciones remotas.",
     "resultTypes": "Tipos de resultados de búsqueda",

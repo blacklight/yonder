@@ -450,6 +450,26 @@ describe("StatusCard", () => {
     ).toBe(true);
   });
 
+  it("offers removing from the collection only when the view allows it", async () => {
+    const label = "Remove from collection";
+    const { wrapper } = mountWith(StatusCard, { props: { status: status() } });
+    await wrapper.get(".menu__trigger").trigger("click");
+    expect(menuItems().some((i) => i.text().includes(label))).toBe(false);
+    wrapper.unmount();
+
+    const removable = mountWith(StatusCard, {
+      props: { status: status(), removableFromCollection: true },
+    });
+    await removable.wrapper.get(".menu__trigger").trigger("click");
+    await menuItems()
+      .find((i) => i.text().includes(label))!
+      .trigger("click");
+    await flushPromises();
+    const emitted = removable.wrapper.emitted("removeFromCollection");
+    expect(emitted).toHaveLength(1);
+    expect((emitted![0][0] as Status).id).toBe("1");
+  });
+
   it("public posts offer an Embed item that opens the snippet modal", async () => {
     const { wrapper } = mountWith(StatusCard, { props: { status: status() } });
     await wrapper.get(".menu__trigger").trigger("click");

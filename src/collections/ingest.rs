@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 
 use crate::{
     activitypub::{lookup, ApContext},
@@ -490,6 +491,127 @@ pub async fn fetch_remote_collection(
     let row = store::replace_remote_document(db, &upsert, &items).await?;
     settle_pending_boosts(boosts, ap, uri, row.id).await?;
     Ok(row)
+}
+
+/// Profile-discovery caps: at most this many collections are read from
+/// one actor index, and a cached document younger than the TTL is not
+/// refetched on a profile view.
+const MAX_DISCOVERED: usize = 50;
+/// Document fetches one profile view may spend on a stale index; the
+/// rest continue on later views, so the request latency stays bounded.
+const MAX_REFRESHES_PER_REQUEST: usize = 5;
+const DISCOVERY_TTL_HOURS: i64 = 1;
+/// How long an incomplete index refresh is remembered before the next
+/// attempt. A complete refresh is reused for the full discovery TTL.
+const INDEX_RETRY_MINUTES: i64 = 5;
+
+/// Discover an owner's collections through the actor's advertised
+/// index (`{actor}/collections`, public collections only), caching
+/// each document. A complete refresh is reused for the discovery TTL;
+/// an incomplete one is retried sooner, and a view refreshes at most
+/// [`MAX_REFRESHES_PER_REQUEST`] documents, so anonymous profile traffic
+/// cannot drive unbounded outbound requests. Origins the instance blocks
+/// or does not federate with are never contacted. Fetch failures are
+/// best-effort: the owner's cache is returned, so the tab never breaks on
+/// a non-Yonder or unreachable origin.
+pub async fn discover_account_collections(
+    ap: &ApContext,
+    owner_account_id: i64,
+    actor_id: &str,
+) -> Result<Vec<RemoteCollectionRow>> {
+    let db = &ap.core.db;
+    if !crate::social::visibility::visible(db, owner_account_id).await?
+        || crate::activitypub::moderation::is_blocked(db, &ap.core.config, &uri_host(actor_id))
+            .await?
+    {
+        return Ok(Vec::new());
+    }
+    if index_due(db, owner_account_id).await? {
+        let complete = match index_uris(ap, actor_id).await {
+            Some(uris) => refresh_documents(ap, owner_account_id, &uris).await?,
+            None => false,
+        };
+        store::record_index_fetch(db, owner_account_id, complete).await?;
+    }
+    // The cache includes subscribed followers_only collections the index
+    // does not list; the caller filters visibility.
+    store::list_remote_by_owner(db, owner_account_id).await
+}
+
+/// Whether the owner's index is due for a refetch: a complete refresh
+/// once per discovery TTL, and an incomplete one (fetch failure or
+/// documents left for later views) retried after the shorter negative TTL.
+async fn index_due(db: &PgPool, owner_account_id: i64) -> Result<bool> {
+    let Some((fetched, ok)) = store::index_fetch(db, owner_account_id).await? else {
+        return Ok(true);
+    };
+    let ttl = if ok {
+        chrono::Duration::hours(DISCOVERY_TTL_HOURS)
+    } else {
+        chrono::Duration::minutes(INDEX_RETRY_MINUTES)
+    };
+    Ok(Utc::now() - fetched >= ttl)
+}
+
+/// The same-origin document URIs an actor advertises in its
+/// `{actor}/collections` index, capped at [`MAX_DISCOVERED`]. `None`
+/// when the origin serves no Yonder index or cannot be reached.
+async fn index_uris(ap: &ApContext, actor_id: &str) -> Option<Vec<String>> {
+    let index_url = format!("{}/collections", actor_id.trim_end_matches('/'));
+    let doc = fetch_doc(ap, &index_url).await.ok()?;
+    let is_index = doc
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|ty| ty.eq_ignore_ascii_case("OrderedCollection"));
+    if !is_index {
+        return None;
+    }
+    let mut uris: Vec<String> = Vec::new();
+    for entry in item_entries(&doc) {
+        if uris.len() >= MAX_DISCOVERED {
+            break;
+        }
+        // The index is the owner's advertisement: only same-origin
+        // documents can belong to this actor's instance, and
+        // `fetch_remote_collection` re-checks the document's attribution.
+        if crate::search::resolve::same_origin(actor_id, &entry.uri) && !uris.contains(&entry.uri) {
+            uris.push(entry.uri);
+        }
+    }
+    Some(uris)
+}
+
+/// Cache the listed documents whose cached copy is missing or stale, at
+/// most [`MAX_REFRESHES_PER_REQUEST`] fetches per call, so one anonymous
+/// profile view stays bounded. Returns whether every listed document is
+/// cached and fresh; `false` leaves the rest to a later view. A document
+/// that fails to fetch is skipped and the cache keeps serving it.
+async fn refresh_documents(ap: &ApContext, owner_account_id: i64, uris: &[String]) -> Result<bool> {
+    let ttl = chrono::Duration::hours(DISCOVERY_TTL_HOURS);
+    let mut complete = true;
+    let mut fetches = 0;
+    for uri in uris {
+        let fresh = store::get_by_uri(&ap.core.db, uri)
+            .await?
+            .is_some_and(|row| {
+                row.owner_account_id == owner_account_id
+                    && row
+                        .fetched_at
+                        .is_some_and(|fetched| Utc::now() - fetched < ttl)
+            });
+        if fresh {
+            continue;
+        }
+        if fetches == MAX_REFRESHES_PER_REQUEST {
+            return Ok(false);
+        }
+        fetches += 1;
+        if let Err(e) = fetch_remote_collection(ap, None, uri).await {
+            tracing::debug!(uri, error = %e, "collection discovery fetch failed");
+            complete = false;
+        }
+    }
+    Ok(complete)
 }
 
 /// Verified inbound collection activity (`Add`/`Remove`/`Update`).

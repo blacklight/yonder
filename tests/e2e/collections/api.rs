@@ -1985,3 +1985,596 @@ async fn owner_add_boosts_local_collection_subscriber() {
     .unwrap();
     assert_eq!(refs, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn items_count_hides_items_the_viewer_cannot_see() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let author = register(&env.app, "countauthor", "countauthor@example.com").await;
+    let owner = register(&env.app, "countowner", "countowner@example.com").await;
+    let viewer = register(&env.app, "countviewer", "countviewer@example.com").await;
+    let status_id = post(&env.app, &author, "counted", "public").await;
+    let (_, body) = create_collection(&env.app, &owner, "Counted", "public").await;
+    let id = body["id"].as_str().unwrap().to_string();
+    let (code, body) = add_item(&env.app, &owner, &id, &status_id).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["items_count"], json!(1));
+
+    // The viewer blocks the author: the item is hidden from them, and
+    // the count must not reveal that it exists.
+    let viewer_id = account_id(&env.state.db, "countviewer").await;
+    let author_id = account_id(&env.state.db, "countauthor").await;
+    sqlx::query(
+        "INSERT INTO blocks (account_id, target_account_id) \
+         VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(viewer_id)
+    .bind(author_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(body["items_count"], json!(0), "{body}");
+
+    // Anonymous viewers still see the public item.
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(body["items_count"], json!(1), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_profile_collections_are_discovered_through_the_actor_index() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![
+            (
+                "/users/owner/collections",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/users/owner/collections"),
+                    "type": "OrderedCollection",
+                    "totalItems": 1,
+                    "orderedItems": [format!("{base}/collections/picks")],
+                }),
+            ),
+            (
+                "/collections/picks",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/collections/picks"),
+                    "type": "OrderedCollection",
+                    "attributedTo": format!("{base}/users/owner"),
+                    "name": "Picks",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "totalItems": 0,
+                    "orderedItems": [],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/accounts/{owner_id}/collections"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let cards = body.as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["title"], json!("Picks"));
+    assert!(cards[0]["id"].as_str().unwrap().starts_with("remote:"));
+    assert_eq!(
+        cards[0]["uri"],
+        json!(format!("{base}/collections/picks")),
+        "{}",
+        serde_json::to_string(&cards[0]).unwrap_or_default()
+    );
+    let cached = store::get_by_uri(&env.state.db, &format!("{base}/collections/picks"))
+        .await
+        .unwrap();
+    assert!(cached.is_some(), "the discovered document is cached");
+
+    // A non-Yonder origin (no collections index) yields an empty tab,
+    // not an error.
+    let other_owner: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts \
+             (domain, username, actor_id, url, inbox, actor_data) \
+         VALUES ('unreachable.example', 'nonyonder', \
+                 'https://unreachable.example/users/nonyonder', \
+                 'https://unreachable.example/users/nonyonder', \
+                 'https://unreachable.example/users/nonyonder/inbox', '{}') \
+         RETURNING id",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/accounts/{other_owner}/collections"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0);
+}
+
+/// The last recorded index fetch for `owner`: its timestamp as text
+/// (so a refetch is visible as a changed value) and its outcome.
+async fn index_fetch_row(db: &PgPool, owner: i64) -> Option<(String, bool)> {
+    sqlx::query_as(
+        "SELECT fetched_at::text, ok FROM collection_index_fetches WHERE owner_account_id = $1",
+    )
+    .bind(owner)
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_index_fetches_are_cached_with_a_negative_ttl() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![
+            (
+                "/users/owner/collections",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/users/owner/collections"),
+                    "type": "OrderedCollection",
+                    "totalItems": 1,
+                    "orderedItems": [format!("{base}/collections/picks")],
+                }),
+            ),
+            (
+                "/collections/picks",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/collections/picks"),
+                    "type": "OrderedCollection",
+                    "attributedTo": format!("{base}/users/owner"),
+                    "name": "Picks",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "totalItems": 0,
+                    "orderedItems": [],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let path = format!("/api/v1/yonder/accounts/{owner_id}/collections");
+
+    // A successful index is reused for the discovery TTL: a second
+    // profile view does not refetch it.
+    let (code, _, body) = request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    let first = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert!(first.1, "the index fetch succeeded");
+    let (_, _, body) = request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(
+        index_fetch_row(&env.state.db, owner_id).await,
+        Some(first.clone())
+    );
+
+    // Past the TTL the index is refetched.
+    sqlx::query(
+        "UPDATE collection_index_fetches SET fetched_at = now() - interval '2 hours' \
+         WHERE owner_account_id = $1",
+    )
+    .bind(owner_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (_, _, body) = request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    let refreshed = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert_ne!(refreshed.0, first.0, "the stale index was refetched");
+
+    // A failing origin is remembered: repeated views within the
+    // negative TTL do not contact it again.
+    let other_owner: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts \
+             (domain, username, actor_id, url, inbox, actor_data) \
+         VALUES ('unreachable.example', 'negcache', \
+                 'https://unreachable.example/users/negcache', \
+                 'https://unreachable.example/users/negcache', \
+                 'https://unreachable.example/users/negcache/inbox', '{}') \
+         RETURNING id",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let other_path = format!("/api/v1/yonder/accounts/{other_owner}/collections");
+    let (code, _, body) = request(&env.app, "GET", &other_path, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let failed = index_fetch_row(&env.state.db, other_owner).await.unwrap();
+    assert!(!failed.1, "the index fetch failed");
+    let (_, _, body) = request(&env.app, "GET", &other_path, None, None).await;
+    assert_eq!(body.as_array().unwrap().len(), 0);
+    assert_eq!(
+        index_fetch_row(&env.state.db, other_owner).await,
+        Some(failed.clone())
+    );
+
+    // The negative TTL is short: a failure is retried once it expires.
+    sqlx::query(
+        "UPDATE collection_index_fetches SET fetched_at = now() - interval '10 minutes' \
+         WHERE owner_account_id = $1",
+    )
+    .bind(other_owner)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    request(&env.app, "GET", &other_path, None, None).await;
+    let retried = index_fetch_row(&env.state.db, other_owner).await.unwrap();
+    assert_ne!(retried.0, failed.0, "the failed index was retried");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_profile_discovery_skips_blocked_origins() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![(
+            "/users/owner/collections",
+            json!({
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": format!("{base}/users/owner/collections"),
+                "type": "OrderedCollection",
+                "totalItems": 1,
+                "orderedItems": [format!("{base}/collections/picks")],
+            }),
+        )]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let host = url::Url::parse(&base)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    sqlx::query("INSERT INTO domain_blocks (domain, severity) VALUES ($1, 'suspend')")
+        .bind(&host)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/accounts/{owner_id}/collections"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 0);
+    assert!(
+        index_fetch_row(&env.state.db, owner_id).await.is_none(),
+        "a suspended origin is never contacted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn items_count_matches_the_listing_for_mixed_viewers() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let owner = register(&env.app, "mixowner", "mixowner@example.com").await;
+    let author_a = register(&env.app, "mixauthora", "mixauthora@example.com").await;
+    let author_b = register(&env.app, "mixauthorb", "mixauthorb@example.com").await;
+    let viewer = register(&env.app, "mixviewer", "mixviewer@example.com").await;
+    let a1 = post(&env.app, &author_a, "a one", "public").await;
+    let a2 = post(&env.app, &author_a, "a two", "public").await;
+    let b1 = post(&env.app, &author_b, "b one", "public").await;
+    let (_, body) = create_collection(&env.app, &owner, "Mixed", "public").await;
+    let id = body["id"].as_str().unwrap().to_string();
+    for status in [&a1, &a2, &b1] {
+        let (code, body) = add_item(&env.app, &owner, &id, status).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+
+    // The viewer blocks author A: two of the three items are hidden, and
+    // both the count and the listing must agree on the single visible one.
+    let viewer_id = account_id(&env.state.db, "mixviewer").await;
+    let author_a_id = account_id(&env.state.db, "mixauthora").await;
+    sqlx::query("INSERT INTO blocks (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(viewer_id)
+        .bind(author_a_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(body["items_count"], json!(1), "{body}");
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}/statuses"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+
+    // Anonymous viewers see all three, and the count says so.
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(body["items_count"], json!(3), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_ids_are_snowflakes() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let owner = register(&env.app, "snowowner", "snowowner@example.com").await;
+    let (_, body) = create_collection(&env.app, &owner, "Snow", "public").await;
+    let id: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    // Sequential identity values would be tiny; snowflakes carry the
+    // epoch-millisecond timestamp in their high bits.
+    assert!(id > 1 << 40, "collection id {id} is not a snowflake");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_profile_pages_skip_hidden_cached_collections() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let base = serve_docs(|base| {
+        vec![
+            (
+                "/users/owner/collections",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/users/owner/collections"),
+                    "type": "OrderedCollection",
+                    "totalItems": 1,
+                    "orderedItems": [format!("{base}/collections/picks")],
+                }),
+            ),
+            (
+                "/collections/picks",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/collections/picks"),
+                    "type": "OrderedCollection",
+                    "attributedTo": format!("{base}/users/owner"),
+                    "name": "Picks",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "totalItems": 0,
+                    "orderedItems": [],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let path = format!("/api/v1/yonder/accounts/{owner_id}/collections");
+    let (code, _, body) = request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1);
+
+    // Two newer cached followers_only collections the anonymous viewer
+    // cannot see. They sort ahead of the public one, so a page of one
+    // used to be spent on them and came back empty.
+    for slug in ["hidden-1", "hidden-2"] {
+        store::remote_collection_upsert(
+            &env.state.db,
+            &RemoteCollectionUpsert {
+                uri: format!("{base}/collections/{slug}"),
+                owner_account_id: owner_id,
+                doc_type: "OrderedCollection".into(),
+                title: Some(slug.into()),
+                summary: None,
+                sensitive: false,
+                visibility_hint: "followers_only".into(),
+                total_items: Some(0),
+                etag: None,
+                remote_updated: None,
+                remote_hash: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let (code, _, body) = request(&env.app, "GET", &format!("{path}?limit=1"), None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let cards = body.as_array().unwrap();
+    assert_eq!(
+        cards.len(),
+        1,
+        "the visible collection must not be paged away: {body}"
+    );
+    assert_eq!(cards[0]["title"], json!("Picks"));
+}
+
+/// Document routes for `count` collections listed by one index.
+fn many_collection_docs(base: &str, count: usize) -> Vec<(&'static str, Value)> {
+    let mut docs = vec![(
+        "/users/owner/collections",
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{base}/users/owner/collections"),
+            "type": "OrderedCollection",
+            "totalItems": count,
+            "orderedItems": (0..count)
+                .map(|i| format!("{base}/collections/many{i}"))
+                .collect::<Vec<_>>(),
+        }),
+    )];
+    for i in 0..count {
+        let doc = json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": format!("{base}/collections/many{i}"),
+            "type": "OrderedCollection",
+            "attributedTo": format!("{base}/users/owner"),
+            "name": format!("Many {i}"),
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "totalItems": 0,
+            "orderedItems": [],
+        });
+        // `serve_docs` takes static paths; leak the small route names.
+        docs.push((
+            Box::leak(format!("/collections/many{i}").into_boxed_str()),
+            doc,
+        ));
+    }
+    docs
+}
+
+async fn cached_remote_count(db: &PgPool, owner: i64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM remote_collections WHERE owner_account_id = $1")
+        .bind(owner)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_profile_refreshes_are_bounded_per_request() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let base = serve_docs(|base| many_collection_docs(base, 7)).await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let path = format!("/api/v1/yonder/accounts/{owner_id}/collections");
+
+    // One anonymous view does not fetch the whole index synchronously.
+    let (code, _, body) = request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let first = cached_remote_count(&env.state.db, owner_id).await;
+    assert!(first <= 5, "one request refreshed {first} documents");
+    let (_, ok): (String, bool) = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert!(
+        !ok,
+        "an incomplete refresh is retried sooner than the index TTL"
+    );
+
+    // The next view past the retry window continues where it stopped.
+    sqlx::query(
+        "UPDATE collection_index_fetches SET fetched_at = now() - interval '10 minutes' \
+         WHERE owner_account_id = $1",
+    )
+    .bind(owner_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    request(&env.app, "GET", &path, None, None).await;
+    assert_eq!(cached_remote_count(&env.state.db, owner_id).await, 7);
+    let (_, ok) = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert!(ok, "a complete refresh is reused for the index TTL");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_remote_documents_are_retried_before_the_index_ttl() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    // The index lists `gone`, which the origin does not serve.
+    let base = serve_docs(|base| {
+        vec![
+            (
+                "/users/owner/collections",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/users/owner/collections"),
+                    "type": "OrderedCollection",
+                    "totalItems": 2,
+                    "orderedItems": [
+                        format!("{base}/collections/picks"),
+                        format!("{base}/collections/gone"),
+                    ],
+                }),
+            ),
+            (
+                "/collections/picks",
+                json!({
+                    "@context": "https://www.w3.org/ns/activitystreams",
+                    "id": format!("{base}/collections/picks"),
+                    "type": "OrderedCollection",
+                    "attributedTo": format!("{base}/users/owner"),
+                    "name": "Picks",
+                    "to": ["https://www.w3.org/ns/activitystreams#Public"],
+                    "totalItems": 0,
+                    "orderedItems": [],
+                }),
+            ),
+        ]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let path = format!("/api/v1/yonder/accounts/{owner_id}/collections");
+    request(&env.app, "GET", &path, None, None).await;
+    let (first_fetch, ok) = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert!(
+        !ok,
+        "a listed document failed, so the index is not complete"
+    );
+
+    // Only the negative TTL has passed, not the hour-long index TTL: the
+    // index and its documents are retried.
+    sqlx::query(
+        "UPDATE collection_index_fetches SET fetched_at = now() - interval '10 minutes' \
+         WHERE owner_account_id = $1",
+    )
+    .bind(owner_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    request(&env.app, "GET", &path, None, None).await;
+    let (retried, _) = index_fetch_row(&env.state.db, owner_id).await.unwrap();
+    assert_ne!(retried, first_fetch, "the failed document was retried");
+}

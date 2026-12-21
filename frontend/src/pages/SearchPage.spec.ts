@@ -10,7 +10,7 @@ import SearchPage from "./SearchPage.vue";
 const api = vi.hoisted(() => ({ search: vi.fn() }));
 vi.mock("@/api/search", () => api);
 
-const empty = { accounts: [], statuses: [], hashtags: [] };
+const empty = { accounts: [], statuses: [], hashtags: [], collections: [] };
 
 function seedSuggestions(owner: string) {
   const store = useSearchStore();
@@ -152,5 +152,38 @@ describe("SearchPage", () => {
     expect(api.search).toHaveBeenCalledWith(
       expect.objectContaining({ q: "cats", limit: 40 }),
     );
+  });
+
+  it("collection hits land on the collections tab and link to the page", async () => {
+    api.search.mockResolvedValue({
+      ...empty,
+      collections: [
+        {
+          id: "7",
+          title: "Aurora",
+          description: null,
+          visibility: "public",
+          sensitive: false,
+          account: {
+            id: "3",
+            acct: "fabio",
+            username: "fabio",
+            display_name: "Fabio",
+            avatar: "",
+            emojis: [],
+          },
+        },
+      ],
+    });
+    const { wrapper, router } = await mountAt("/search?q=aurora");
+    await flushPromises();
+
+    const cards = wrapper.findAll(".search__result");
+    expect(cards).toHaveLength(1);
+    expect(cards[0].text()).toContain("Aurora");
+    await cards[0].trigger("click");
+    await flushPromises();
+    expect(router.currentRoute.value.path).toBe("/collections/7");
+    wrapper.unmount();
   });
 });

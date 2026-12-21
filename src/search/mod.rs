@@ -10,6 +10,7 @@
 //! account/tag matching runs in prefix mode there.
 
 pub mod accounts;
+pub mod collections;
 pub mod elasticsearch;
 pub mod hashtags;
 pub mod index;
@@ -63,6 +64,7 @@ pub struct RawResults {
     pub account_ids: Vec<i64>,
     pub statuses: Vec<StatusRow>,
     pub tags: Vec<TagHit>,
+    pub collections: Vec<crate::collections::model::CollectionRow>,
 }
 
 /// Gate a search request. Authenticated callers need `read:search`
@@ -257,6 +259,11 @@ pub async fn search(
                     )
                     .await?;
             }
+            if wants(SearchType::Collections) {
+                out.collections = index
+                    .search_collections(&state.db, viewer, params, &kind)
+                    .await?;
+            }
         }
     }
     Ok(out)
@@ -286,6 +293,38 @@ pub async fn render(
             account_mapper::account_entity(&state.db, &state.config(), &base_url, &account).await?,
         );
     }
+
+    // Collection cards carry their owner's account entity, rendered in
+    // one batch the same way the collections API renders its cards.
+    // Owner ids are deduplicated first: several results can share one
+    // owner, and the batch load returns one row per distinct id.
+    let mut owner_ids: Vec<i64> = results.collections.iter().map(|c| c.account_id).collect();
+    owner_ids.sort_unstable();
+    owner_ids.dedup();
+    let owner_accounts = account_mapper::load_many(&state.db, &owner_ids).await?;
+    let owner_entities =
+        account_mapper::account_entities(&state.db, &state.config(), &base_url, &owner_accounts)
+            .await?;
+    let owners: std::collections::HashMap<i64, &Value> = owner_accounts
+        .iter()
+        .map(|a| a.id)
+        .zip(owner_entities.iter())
+        .collect();
+    let collections: Vec<Value> = results
+        .collections
+        .iter()
+        .filter_map(|collection| {
+            let account = owners.get(&collection.account_id)?;
+            Some(json!({
+                "id": collection.id.to_string(),
+                "title": collection.title,
+                "description": collection.description,
+                "visibility": collection.visibility,
+                "sensitive": collection.sensitive,
+                "account": account,
+            }))
+        })
+        .collect();
 
     let mut statuses = posts::entity::status_entities(&ctx, &results.statuses, viewer).await?;
     crate::filters::apply::attach_filtered(
@@ -322,5 +361,6 @@ pub async fn render(
         "accounts": accounts,
         "statuses": statuses,
         "hashtags": hashtags,
+        "collections": collections,
     }))
 }

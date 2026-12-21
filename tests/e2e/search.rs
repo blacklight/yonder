@@ -2516,3 +2516,252 @@ async fn url_lookup_skips_fetch_when_domain_circuit_is_open() {
         "an open circuit still allowed a remote URL fetch"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_search_respects_visibility() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.collections.enabled = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "curator").await;
+    let stranger = register(&env.app, "onlooker").await;
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/collections",
+        Some(&owner),
+        Some(json!({"title": "Aurora chases", "visibility": "public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let public_id = body["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/collections",
+        Some(&owner),
+        Some(json!({"title": "Aurora secrets", "visibility": "private"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Anonymous callers see only the public collection.
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=aurora&type=collections",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], json!(public_id));
+    assert_eq!(hits[0]["title"], json!("Aurora chases"));
+    assert_eq!(hits[0]["account"]["acct"], json!("curator"));
+
+    // The owner sees both; a stranger only the public one.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=aurora&type=collections",
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(body["collections"].as_array().unwrap().len(), 2);
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=aurora&type=collections",
+        Some(&stranger),
+        None,
+    )
+    .await;
+    assert_eq!(body["collections"].as_array().unwrap().len(), 1);
+
+    // Untyped text search populates the collections bucket too.
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=aurora",
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(body["collections"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_search_and_reads_hide_suspended_owners() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.collections.enabled = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "suspendme").await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/collections",
+        Some(&owner),
+        Some(json!({"title": "Lantern index", "visibility": "public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=lantern&type=collections",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(body["collections"].as_array().unwrap().len(), 1, "{body}");
+
+    let owner_id: i64 = sqlx::query_scalar(
+        "UPDATE accounts SET suspended_at = now() \
+         WHERE username = 'suspendme' AND domain IS NULL RETURNING id",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    for token in [None, Some(owner.as_str())] {
+        let (_, body) = request(
+            &env.app,
+            "GET",
+            "/api/v2/search?q=lantern&type=collections",
+            token,
+            None,
+        )
+        .await;
+        assert!(body["collections"].as_array().unwrap().is_empty(), "{body}");
+    }
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/collections/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/accounts/{owner_id}/collections"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.as_array().unwrap().is_empty(), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_search_matches_wildcards_literally() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.collections.enabled = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "wildcards").await;
+    for title in [
+        "Rust_ports guide",
+        "RustXports guide",
+        "100% legit",
+        "100 legit",
+    ] {
+        let (status, body) = request(
+            &env.app,
+            "POST",
+            "/api/v1/yonder/collections",
+            Some(&owner),
+            Some(json!({"title": title, "visibility": "public"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=rust_ports&type=collections",
+        None,
+        None,
+    )
+    .await;
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["title"], json!("Rust_ports guide"));
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=100%25&type=collections",
+        None,
+        None,
+    )
+    .await;
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["title"], json!("100% legit"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collection_search_pages_past_hidden_candidates() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.collections.enabled = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let owner = register(&env.app, "sieveowner").await;
+    let stranger = register(&env.app, "sievestranger").await;
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/collections",
+        Some(&owner),
+        Some(json!({"title": "Sieve public", "visibility": "public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Newer private matches fill more than one candidate page: the one
+    // visible match is older than all of them.
+    let owner_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE username = 'sieveowner' AND domain IS NULL",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO collections (account_id, title, visibility) \
+         SELECT $1, 'Sieve private ' || g, 'private' FROM generate_series(1, 250) g",
+    )
+    .bind(owner_id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (_, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=sieve&type=collections",
+        Some(&stranger),
+        None,
+    )
+    .await;
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["title"], json!("Sieve public"));
+}

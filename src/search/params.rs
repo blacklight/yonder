@@ -24,6 +24,7 @@ pub enum SearchType {
     Accounts,
     Statuses,
     Hashtags,
+    Collections,
 }
 
 /// Parsed `/api/v{1,2}/search` parameters.
@@ -92,6 +93,7 @@ pub fn parse(params: &HashMap<String, String>) -> Result<SearchParams> {
         Some("accounts") => Some(SearchType::Accounts),
         Some("statuses") => Some(SearchType::Statuses),
         Some("hashtags") => Some(SearchType::Hashtags),
+        Some("collections") => Some(SearchType::Collections),
         Some("groups") => {
             groups_only = true;
             Some(SearchType::Accounts)

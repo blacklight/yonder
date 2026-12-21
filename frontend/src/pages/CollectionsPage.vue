@@ -535,31 +535,14 @@ watch(detail, (collection) => {
           {{ actionError }}
         </p>
         <div class="timeline" :aria-busy="statusesLoading || undefined">
-          <div
+          <StatusCard
             v-for="status in statuses"
             :key="status.id"
-            class="collections-page__status"
-          >
-            <div
-              v-if="detail && isOwner(detail)"
-              class="collections-page__item-actions"
-            >
-              <Button
-                size="sm"
-                variant="secondary"
-                :loading="actionBusy"
-                @click="removeItem(status)"
-              >
-                {{ t("collections.removeItem") }}
-              </Button>
-            </div>
-            <StatusCard
-              :status="status"
-              @removed="
-                (id) => (statuses = statuses.filter((s) => s.id !== id))
-              "
-            />
-          </div>
+            :status="status"
+            :removable-from-collection="!!detail && isOwner(detail)"
+            @removed="(id) => (statuses = statuses.filter((s) => s.id !== id))"
+            @remove-from-collection="removeItem"
+          />
           <template v-if="statusesLoading">
             <StatusCardSkeleton v-for="n in 2" :key="`skel-${n}`" />
           </template>
@@ -955,13 +938,5 @@ a.collection-card__title:hover {
 .timeline {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-}
-.collections-page__status {
-  position: relative;
-}
-.collections-page__item-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: var(--space-1);
 }
 </style>

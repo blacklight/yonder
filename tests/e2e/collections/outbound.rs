@@ -17,6 +17,7 @@ use yonder::{
     activitypub::{self, actors},
     collections::{
         federation::{self, UpdateDebounceJob},
+        ingest::InboundJob,
         model::{CollectionRef, Lifecycle},
         store,
     },
@@ -659,8 +660,12 @@ async fn eleventh_add_is_debounced_and_the_update_is_sent_once() {
     let owner = collection.account_id;
     let ap = env.state.ap.as_ref().unwrap();
 
+    let mut status_ids = Vec::new();
+    let mut status_uris = Vec::new();
     for _ in 0..12 {
         let status = insert_status(&env.state.db, owner, "public", true).await;
+        status_ids.push(status.id);
+        status_uris.push(status.uri.clone().unwrap());
         store::add_item(&env.state.db, collection.id, status.id, owner)
             .await
             .unwrap();
@@ -692,6 +697,7 @@ async fn eleventh_add_is_debounced_and_the_update_is_sent_once() {
         .collect();
     assert_eq!(envelopes.len(), 1);
     assert_eq!(envelopes[0].payload["collection_id"], collection.id);
+    assert!(envelopes[0].payload["revision"].as_str().is_some());
 
     UpdateDebounceJob::new(Some((*ap).clone()))
         .run(&job_ctx(&env.state), &envelopes[0].payload)
@@ -703,11 +709,84 @@ async fn eleventh_add_is_debounced_and_the_update_is_sent_once() {
         vec![shared.clone(), "https://two.example/inbox".to_string()]
     );
     assert_eq!(updates[0].1["object"]["totalItems"], 12);
+    assert_eq!(
+        updates[0].1["object"]["orderedItems"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12,
+        "the debounced document is the replication artifact for folded adds"
+    );
     assert_eq!(updates.len(), 2);
     let first_update_id = updates[0].1["id"].as_str().unwrap().to_string();
     assert!(updates
         .iter()
         .all(|(_, activity)| activity["id"] == first_update_id));
+
+    // Feed the exact sender-generated document through the receiver-side
+    // ingestion job. The remote-collection row represents the receiver's
+    // cache from the earlier lifecycle activity; the folded items must
+    // materialize from the pushed document rather than a pull refresh.
+    let folded_update = updates[0].1.clone();
+    let receiver = insert_local_account(&env.state.db, "receiver").await;
+    let collection_uri = folded_update["object"]["id"].as_str().unwrap().to_string();
+    store::remote_collection_upsert(
+        &env.state.db,
+        &store::RemoteCollectionUpsert {
+            uri: collection_uri.clone(),
+            owner_account_id: owner,
+            doc_type: "OrderedCollection".into(),
+            title: Some(collection.title.clone()),
+            summary: collection.description.clone(),
+            sensitive: collection.sensitive,
+            visibility_hint: "public".into(),
+            total_items: Some(12),
+            etag: None,
+            remote_updated: None,
+            remote_hash: None,
+        },
+    )
+    .await
+    .unwrap();
+    store::upsert_follow(
+        &env.state.db,
+        receiver,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+    InboundJob::new(Some((*ap).clone()))
+        .run(&job_ctx(&env.state), &json!({"activity": folded_update}))
+        .await
+        .unwrap();
+    let remote_row = store::get_by_uri(&env.state.db, &collection_uri)
+        .await
+        .unwrap()
+        .expect("receiver cache row");
+    let replicated_items = store::remote_items(&env.state.db, remote_row.id)
+        .await
+        .unwrap();
+    assert_eq!(replicated_items.len(), 12);
+    let replicated_uris: Vec<&str> = replicated_items
+        .iter()
+        .map(|item| item.remote_status_uri.as_str())
+        .collect();
+    let expected_uris: Vec<&str> = status_uris.iter().rev().map(String::as_str).collect();
+    assert_eq!(
+        replicated_uris, expected_uris,
+        "inline replication preserves the pushed document order"
+    );
+    let folded_boosts: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT reblog_of_id) FROM statuses          WHERE account_id = $1 AND reblog_of_id = ANY($2) AND NOT tombstone",
+    )
+    .bind(receiver)
+    .bind(&status_ids)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(folded_boosts, 12);
 
     // Claiming a later, distinct debounce window must not collapse into
     // the first activity id. `updated_at` is advanced exactly once when
@@ -753,6 +832,82 @@ async fn eleventh_add_is_debounced_and_the_update_is_sent_once() {
         .collect();
     assert_eq!(update_ids.len(), 2);
     assert!(update_ids.contains(&first_update_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debounced_update_revision_survives_a_content_edit_race() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let (_owner, collection, _shared) = recipient_fixture(&env).await;
+    let owner = collection.account_id;
+    let ap = env.state.ap.as_ref().unwrap();
+
+    for _ in 0..11 {
+        let status = insert_status(&env.state.db, owner, "public", true).await;
+        store::add_item(&env.state.db, collection.id, status.id, owner)
+            .await
+            .unwrap();
+        federation::publish_add(ap, &collection, &status)
+            .await
+            .unwrap();
+    }
+
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let delayed: Vec<String> = conn
+        .zrange(env.state.redis.key("jobs:delayed"), 0, -1)
+        .await
+        .unwrap();
+    drop(conn);
+    let envelopes: Vec<JobEnvelope> = delayed
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .filter(|envelope: &JobEnvelope| envelope.kind == JobKind::CollectionUpdateDebounce)
+        .collect();
+    assert_eq!(envelopes.len(), 1);
+    let revision = envelopes[0].payload["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A synchronous title update can land after the debounce window was
+    // claimed but before its delayed job runs. It must not steal the
+    // window's activity id through the mutated `updated_at` row value.
+    sqlx::query("UPDATE collections SET title = 'edited', updated_at = now() WHERE id = $1")
+        .bind(collection.id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let edited = store::get(&env.state.db, collection.id)
+        .await
+        .unwrap()
+        .unwrap();
+    federation::publish_collection(ap, &edited, Lifecycle::Update)
+        .await
+        .unwrap();
+    let content_update_id = delivery_rows(&env.state.db, "Update").await[0].1["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    UpdateDebounceJob::new(Some((*ap).clone()))
+        .run(&job_ctx(&env.state), &envelopes[0].payload)
+        .await
+        .unwrap();
+    let updates = delivery_rows(&env.state.db, "Update").await;
+    assert_eq!(updates.len(), 4);
+    let ids: std::collections::HashSet<String> = updates
+        .iter()
+        .map(|(_, activity)| activity["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "the debounced Update must not be deduped away"
+    );
+    assert!(ids.contains(&content_update_id));
+    assert!(ids.iter().any(|id| id.ends_with(&revision)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -391,6 +391,7 @@ async fn exactly_one_target_checks_and_subscription_helpers() {
             status_id: Some(status),
             remote_status_uri: "https://remote.example/statuses/1".into(),
             position: 0,
+            boost_pending: false,
         }],
     )
     .await

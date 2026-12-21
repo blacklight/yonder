@@ -19,7 +19,10 @@ use sqlx::{PgPool, Row};
 
 use crate::{
     activitypub::{self, context, edge, posts as ap_posts},
-    collections::{model::CollectionRow, store},
+    collections::{
+        model::{CollectionRow, REPLICATION_ITEM_CAP},
+        store,
+    },
     http::AppState,
     posts, Error, Result,
 };
@@ -202,7 +205,18 @@ pub(crate) async fn remote_document(
         .await?
         .ok_or_else(|| Error::NotFound("account".into()))?;
     let items = visible_status_uris(db, collection.id, None, true).await?;
-    Ok(collection_document(base_url, &owner, collection, &items))
+    let mut document = collection_document(base_url, &owner, collection, &items);
+    // Lifecycle activities are the replication artifact for add bursts:
+    // a receiver cannot necessarily re-fetch a followers-only document
+    // with its instance actor, so the pushed document carries the same
+    // bounded membership slice pull ingest would materialize. HTTP
+    // serving still uses `first`/`last` pages without this inline copy.
+    document["orderedItems"] = json!(items
+        .iter()
+        .take(REPLICATION_ITEM_CAP)
+        .cloned()
+        .collect::<Vec<_>>());
+    Ok(document)
 }
 
 #[derive(Debug, Clone)]

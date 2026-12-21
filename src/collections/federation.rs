@@ -137,6 +137,18 @@ pub async fn publish_collection(
     collection: &CollectionRow,
     kind: Lifecycle,
 ) -> Result<()> {
+    publish_collection_with_revision(ap, collection, kind, None).await
+}
+
+/// Publish a lifecycle activity with an immutable caller-supplied
+/// revision token. Debounce jobs use this so a concurrent content edit
+/// cannot collide with the activity id their window already claimed.
+async fn publish_collection_with_revision(
+    ap: &ApContext,
+    collection: &CollectionRow,
+    kind: Lifecycle,
+    revision: Option<&str>,
+) -> Result<()> {
     if !ap.core.config.collections.enabled {
         return Ok(());
     }
@@ -172,16 +184,20 @@ pub async fn publish_collection(
         Lifecycle::Delete => "Delete",
     };
     let mut activity = activity_shell(&actor_id, kind_str, &collection.visibility);
-    // Lifecycle jobs are retryable, so their activity id is derived
-    // from the collection revision instead of a fresh UUID: a redelivered
-    // job republishes the same activity and the delivery ledger suppresses
-    // a second wire copy, while the next real update gets a new id.
+    // Lifecycle jobs are retryable, so their activity id derives from a
+    // stable revision token instead of a fresh UUID: a redelivered job
+    // republishes the same activity and the delivery ledger suppresses a
+    // second wire copy, while the next real update gets a new id.
+    let revision = revision
+        .filter(|revision| !revision.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| collection.updated_at.timestamp_micros().to_string());
     activity["id"] = json!(format!(
         "{}/activities/collection-{}-{}-{}",
         actor_id.trim_end_matches('/'),
         collection.id,
         kind_str.to_ascii_lowercase(),
-        collection.updated_at.timestamp_micros()
+        revision
     ));
     activity["object"] = document;
 
@@ -297,9 +313,10 @@ async fn enqueue_debounce(ap: &ApContext, collection_id: i64) -> Result<()> {
     if claimed.is_none() {
         return Ok(());
     }
-    // Activity ids derive from `updated_at`. Item adds do not otherwise
-    // touch that revision, so claiming a new debounce window advances it
-    // exactly once; retries of this same window keep the id stable.
+    // Item adds do not otherwise touch `updated_at`. Advancing it once
+    // per claimed window keeps ordinary content-edit ids distinct, while
+    // the UUID in the job payload is the immutable identity of this
+    // debounced window across retries and concurrent edits.
     if let Err(error) = sqlx::query("UPDATE collections SET updated_at = now() WHERE id = $1")
         .bind(collection_id)
         .execute(&ap.core.db)
@@ -311,7 +328,10 @@ async fn enqueue_debounce(ap: &ApContext, collection_id: i64) -> Result<()> {
         }
         return Err(error.into());
     }
-    let payload = json!({"collection_id": collection_id});
+    let payload = json!({
+        "collection_id": collection_id,
+        "revision": uuid::Uuid::new_v4().to_string(),
+    });
     if let Err(error) = ap
         .core
         .dispatcher
@@ -460,9 +480,15 @@ impl JobHandler for UpdateDebounceJob {
         if !ctx.config.collections.enabled {
             return Ok(());
         }
+        let revision = payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .filter(|revision| !revision.is_empty());
         let collection = store::get(&ctx.db, collection_id).await?;
         let outcome = match &collection {
-            Some(collection) => publish_collection(ap, collection, Lifecycle::Update).await,
+            Some(collection) => {
+                publish_collection_with_revision(ap, collection, Lifecycle::Update, revision).await
+            }
             None => Ok(()),
         };
         if outcome.is_ok() {

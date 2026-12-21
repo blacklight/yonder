@@ -22,7 +22,8 @@ const FOLLOW_COLS: &str = "id, account_id, collection_id, remote_collection_id, 
      accepted_at, created_at";
 const REMOTE_COLS: &str = "id, uri, owner_account_id, doc_type, title, summary, sensitive, \
      visibility_hint, total_items, fetched_at, etag, remote_updated, remote_hash";
-const REMOTE_ITEM_COLS: &str = "remote_collection_id, status_id, remote_status_uri, position";
+const REMOTE_ITEM_COLS: &str =
+    "remote_collection_id, status_id, remote_status_uri, position, boost_pending";
 
 fn collection_row(r: &sqlx::postgres::PgRow) -> CollectionRow {
     CollectionRow {
@@ -85,6 +86,7 @@ fn remote_item_row(r: &sqlx::postgres::PgRow) -> RemoteCollectionItemRow {
         status_id: r.get("status_id"),
         remote_status_uri: r.get("remote_status_uri"),
         position: r.get("position"),
+        boost_pending: r.get("boost_pending"),
     }
 }
 
@@ -933,6 +935,15 @@ pub async fn replace_remote_document(
 ) -> Result<RemoteCollectionRow> {
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
     let row = remote_collection_upsert_on(&mut *tx, value).await?;
+    // A pending boost outlives the snapshot that created it until the
+    // boost lands or the item leaves the collection.
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT remote_status_uri FROM remote_collection_items \
+         WHERE remote_collection_id = $1 AND boost_pending",
+    )
+    .bind(row.id)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM remote_collection_items WHERE remote_collection_id = $1")
         .bind(row.id)
         .execute(&mut *tx)
@@ -940,18 +951,81 @@ pub async fn replace_remote_document(
     for item in items {
         sqlx::query(
             "INSERT INTO remote_collection_items \
-                 (remote_collection_id, status_id, remote_status_uri, position) \
-             VALUES ($1,$2,$3,$4)",
+                 (remote_collection_id, status_id, remote_status_uri, position, boost_pending) \
+             VALUES ($1,$2,$3,$4,$5)",
         )
         .bind(row.id)
         .bind(item.status_id)
         .bind(&item.remote_status_uri)
         .bind(item.position)
+        .bind(item.boost_pending || pending.contains(&item.remote_status_uri))
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
     Ok(row)
+}
+
+/// Link cached items whose status has materialized since they were
+/// stored. Unresolved rows keep `status_id` NULL until a fetch lands.
+pub async fn heal_item_links(db: &PgPool, remote_collection_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE remote_collection_items rci SET status_id = s.id \
+         FROM statuses s \
+         WHERE rci.remote_collection_id = $1 AND rci.status_id IS NULL \
+           AND (s.uri = rci.remote_status_uri OR s.url = rci.remote_status_uri)",
+    )
+    .bind(remote_collection_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Whether any local account follows the remote collection in any
+/// transport (`yonder`, `actor` or `pull`, accepted or still pending):
+/// local interest is what justifies fetching a pushed item.
+pub async fn remote_collection_followed(db: &PgPool, remote_collection_id: i64) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM collection_follows WHERE remote_collection_id = $1)",
+    )
+    .bind(remote_collection_id)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Items still owed a boost, in document order.
+pub async fn boost_pending_items(
+    db: &PgPool,
+    remote_collection_id: i64,
+) -> Result<Vec<RemoteCollectionItemRow>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {REMOTE_ITEM_COLS} FROM remote_collection_items \
+         WHERE remote_collection_id = $1 AND boost_pending ORDER BY position"
+    ))
+    .bind(remote_collection_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(remote_item_row).collect())
+}
+
+/// Settle one boost-pending item once its boosts have been delivered.
+/// `None` clears every pending item, used when the collection has no
+/// accepted subscribers left to boost for.
+pub async fn clear_boost_pending(
+    db: &PgPool,
+    remote_collection_id: i64,
+    status_id: Option<i64>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE remote_collection_items SET boost_pending = FALSE \
+         WHERE remote_collection_id = $1 AND boost_pending \
+           AND ($2::BIGINT IS NULL OR status_id = $2)",
+    )
+    .bind(remote_collection_id)
+    .bind(status_id)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Append one pushed remote item at the next position. The parent row

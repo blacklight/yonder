@@ -3,6 +3,10 @@
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+/// Maximum number of collection items replicated in one pull or pushed
+/// lifecycle document. Receivers apply the same cap to inbound membership.
+pub(crate) const REPLICATION_ITEM_CAP: usize = 200;
+
 /// A local `collections` row.
 #[derive(Debug, Clone)]
 pub struct CollectionRow {
@@ -104,6 +108,9 @@ pub struct RemoteCollectionItemRow {
     pub status_id: Option<i64>,
     pub remote_status_uri: String,
     pub position: i32,
+    /// The item joined a subscribed collection by a pushed document and
+    /// still owes its subscribers a boost, once its status materializes.
+    pub boost_pending: bool,
 }
 
 /// A collection target, local by id or remote by canonical URI.

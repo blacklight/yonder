@@ -73,7 +73,8 @@ pub async fn emit_for_status(
         return Ok(());
     }
     let subscribed = sqlx::query_scalar::<_, i64>(
-        "SELECT account_id FROM follows WHERE target_account_id = $1 AND notify \
+        "SELECT account_id FROM follows \
+         WHERE target_account_id = $1 AND notify AND NOT collection_only \
          UNION \
          SELECT s.account_id FROM subscriptions s \
          WHERE s.target_account_id = $1 \

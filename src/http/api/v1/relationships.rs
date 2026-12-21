@@ -158,6 +158,7 @@ pub async fn follow(
     let opts = social::FollowOpts {
         show_reblogs: bool_param(&params, "reblogs"),
         notify: bool_param(&params, "notify"),
+        collection_only: false,
     };
     follows::visible_target(&state.db, id).await?;
     follows::follow(&state, auth.account_id, id, opts).await?;

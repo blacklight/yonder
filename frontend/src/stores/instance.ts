@@ -36,6 +36,11 @@ export const useInstanceStore = defineStore("instance", () => {
     () =>
       entity.value !== null && entity.value.yonder?.groups_enabled !== false,
   );
+  // `collections.enabled` — unlike the older feature flags, absence means
+  // off: only servers implementing the collections API advertise this key.
+  const collectionsEnabled = computed(
+    () => entity.value?.yonder?.collections_enabled === true,
+  );
   // Profile-directory gates are advertised only by servers that implement
   // the directory; absent values therefore mean off rather than on.
   const profileDirectoryGlobalEnabled = computed(
@@ -68,6 +73,7 @@ export const useInstanceStore = defineStore("instance", () => {
     eventsGeocoding,
     eventsMapProvider,
     groupsEnabled,
+    collectionsEnabled,
     profileDirectoryGlobalEnabled,
     profileDirectoryLocalEnabled,
     profileDirectoryEnabled,

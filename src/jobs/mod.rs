@@ -292,6 +292,21 @@ pub enum JobKind {
     /// for events starting inside `events.reminder_lead_minutes`
     /// (payload `{}` or `{"cursor": …}` for multi-page drains).
     EventReminderSweep,
+    /// Send the debounced `Update` for a collection whose item adds
+    /// crossed the per-minute push rate limit (`{"collection_id": …}`).
+    CollectionUpdateDebounce,
+    /// Reconcile collection membership and federation after visibility,
+    /// status or author-consent transitions. Payload `kind` is one of
+    /// `collection_narrowed`, `collection_widened`, `status_hidden` or
+    /// `can_collect`.
+    CollectionReconcile,
+    /// Daily sweep rechecking `canCollect=followers` membership after
+    /// follow-graph changes (`{}`).
+    CollectionFollowersSweep,
+    /// Hourly fan-out refreshing `pull` remote collection follows (`{}`).
+    CollectionPullRefresh,
+    /// Verify and process one inbound collection `Add`/`Remove`/`Update`.
+    CollectionInbound,
 }
 
 impl JobKind {
@@ -340,6 +355,11 @@ impl JobKind {
         JobKind::EventsBackfill,
         JobKind::EventRemoteRefresh,
         JobKind::EventReminderSweep,
+        JobKind::CollectionUpdateDebounce,
+        JobKind::CollectionReconcile,
+        JobKind::CollectionFollowersSweep,
+        JobKind::CollectionPullRefresh,
+        JobKind::CollectionInbound,
     ];
 
     /// Stable wire name (`snake_case`).
@@ -388,6 +408,11 @@ impl JobKind {
             JobKind::EventsBackfill => "events_backfill",
             JobKind::EventRemoteRefresh => "event_remote_refresh",
             JobKind::EventReminderSweep => "event_reminder_sweep",
+            JobKind::CollectionUpdateDebounce => "collection_update_debounce",
+            JobKind::CollectionReconcile => "collection_reconcile",
+            JobKind::CollectionFollowersSweep => "collection_followers_sweep",
+            JobKind::CollectionPullRefresh => "collection_pull_refresh",
+            JobKind::CollectionInbound => "collection_inbound",
         }
     }
 
@@ -405,7 +430,10 @@ impl JobKind {
             | JobKind::FederationIncoming
             | JobKind::FederationDeliverySweep
             | JobKind::OutboundFollowRetry
-            | JobKind::PublishMove => Queue::Federation,
+            | JobKind::PublishMove
+            | JobKind::CollectionUpdateDebounce
+            | JobKind::CollectionReconcile
+            | JobKind::CollectionInbound => Queue::Federation,
             JobKind::ScheduledStatusPublish | JobKind::QuoteAuthorization => Queue::Publish,
             JobKind::RemoteStatusFetch => Queue::RemoteStatus,
             JobKind::RemoteMediaFetch
@@ -437,6 +465,8 @@ impl JobKind {
             | JobKind::CleanupOrphanMedia
             | JobKind::AuditLogCleanup
             | JobKind::ImportSweep
+            | JobKind::CollectionFollowersSweep
+            | JobKind::CollectionPullRefresh
             | JobKind::DeleteMediaObject => Queue::Cleanup,
             JobKind::TimelineFanOut => Queue::Timeline,
             JobKind::NotificationFanout => Queue::Notifications,

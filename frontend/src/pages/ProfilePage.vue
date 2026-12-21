@@ -21,6 +21,7 @@ import {
 } from "@/api/accounts";
 import { blockDomain, unblockDomain } from "@/api/domains";
 import { cursorOf, listEvents } from "@/api/events";
+import { accountCollections } from "@/api/collections";
 import { fileReport } from "@/api/reports";
 import { adminAccountAction, setRole } from "@/api/admin";
 import { reverseAdminAction } from "@/api/adminUsers";
@@ -38,6 +39,7 @@ import type {
   Relationship,
   Status,
 } from "@/api/entities";
+import type { Collection } from "@/api/entities";
 import { sanitizeHtml, safeHttpUrl } from "@/utils/sanitize";
 import { formatAbsoluteDate, formatMonthYear } from "@/utils/relativeDate";
 import { useAuthStore } from "@/stores/auth";
@@ -87,17 +89,28 @@ const statusesLoading = ref(false);
 // this page pins/unpins. Renders on the posts tab only.
 const pinnedStatuses = ref<Status[]>([]);
 const nextCursor = ref<string | undefined>();
-const tab = ref<"posts" | "media" | "events">("posts");
+type ProfileTab = "posts" | "media" | "events" | "collections";
+const tab = ref<ProfileTab>("posts");
+// Visible collections of the displayed profile — the tab exists only
+// when the feature is enabled and the API returned at least one card.
+const profileCollections = ref<Collection[]>([]);
+const collectionsLoading = ref(false);
+const collectionsError = ref<string | null>(null);
+let collectionsGen = 0;
 const tabs = computed(() => {
-  const items = [
+  const items: { key: ProfileTab; label: string }[] = [
     { key: "posts", label: t("profile.posts") },
     { key: "media", label: t("profile.media") },
-  ] as const;
+  ];
   // §16: the Events tab lists this account's upcoming events — only
   // when the instance exposes the events feature.
-  return instance.eventsEnabled
-    ? ([...items, { key: "events", label: t("profile.events") }] as const)
-    : items;
+  if (instance.eventsEnabled) {
+    items.push({ key: "events", label: t("profile.events") });
+  }
+  if (instance.collectionsEnabled && profileCollections.value.length) {
+    items.push({ key: "collections", label: t("profile.collections") });
+  }
+  return items;
 });
 const showReplies = ref(false);
 const showBoosts = ref(true);
@@ -468,6 +481,32 @@ async function loadEvents(more = false) {
   }
 }
 
+/** Collections visible to this viewer on the displayed profile. A 404 or
+ * older-server failure simply means "no tab", matching the feature gate. */
+async function loadCollections() {
+  const a = account.value;
+  if (!a) return;
+  const gen = collectionsGen;
+  await instance.ensure();
+  if (gen !== collectionsGen) return;
+  if (!instance.collectionsEnabled) {
+    profileCollections.value = [];
+    return;
+  }
+  collectionsLoading.value = true;
+  collectionsError.value = null;
+  try {
+    const items = await accountCollections(a.id);
+    if (gen === collectionsGen) profileCollections.value = items;
+  } catch (e) {
+    if (gen !== collectionsGen) return;
+    profileCollections.value = [];
+    collectionsError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (gen === collectionsGen) collectionsLoading.value = false;
+  }
+}
+
 /** `?pinned=true` — local pins and remote featured items alike.
  * Best-effort: a failed read just leaves the section empty rather
  * than blanking the whole profile. */
@@ -539,11 +578,16 @@ async function resolve(): Promise<void> {
     // this, navigating between profiles while on the Events tab keeps
     // showing the previous account's events.
     eventsGen++;
+    collectionsGen++;
     eventItems.value = [];
     eventsCursor.value = undefined;
     eventsLoading.value = false;
     eventsError.value = null;
+    profileCollections.value = [];
+    collectionsLoading.value = false;
+    collectionsError.value = null;
     limitedReveal.value = false;
+    void loadCollections();
     if (!limitedHidden.value) await Promise.all([loadStatuses(), loadPinned()]);
     if (tab.value === "events") void loadEvents();
   } catch (e) {
@@ -864,14 +908,21 @@ watch(tab, () => {
     void loadEvents();
     return;
   }
+  if (tab.value === "collections") return;
   statuses.value = [];
   nextCursor.value = undefined;
   void loadStatuses();
 });
+// Unlike Events, the Collections tab is data-dependent: when a profile
+// switch yields no visible collections, fall back rather than stranding
+// the user on a tab that is no longer rendered.
+watch(profileCollections, (items) => {
+  if (!items.length && tab.value === "collections") tab.value = "posts";
+});
 // The replies/boosts toggles only shape the posts list — they must not
 // refetch the Events tab.
 watch([showReplies, showBoosts], () => {
-  if (tab.value === "events") return;
+  if (tab.value === "events" || tab.value === "collections") return;
   statuses.value = [];
   nextCursor.value = undefined;
   void loadStatuses();
@@ -1207,6 +1258,52 @@ watch([showReplies, showBoosts], () => {
                 {{ t("common.loadMore") }}
               </Button>
             </div>
+          </template>
+          <template v-else-if="tab === 'collections'">
+            <p v-if="collectionsLoading" class="timeline__state" role="status">
+              {{ t("common.loading") }}
+            </p>
+            <p
+              v-else-if="collectionsError"
+              class="profile__lists-error"
+              role="alert"
+            >
+              {{ collectionsError }}
+            </p>
+            <ul v-else class="profile__collections">
+              <li
+                v-for="collection in profileCollections"
+                :key="collection.id"
+                class="profile__collection"
+                data-testid="profile-collection-card"
+              >
+                <router-link
+                  v-if="collection.source === 'local'"
+                  :to="`/collections/${encodeURIComponent(collection.id)}`"
+                  class="profile__collection-title"
+                >
+                  {{ collection.title }}
+                </router-link>
+                <span v-else class="profile__collection-title">
+                  {{ collection.title }}
+                </span>
+                <span class="profile__collection-meta">
+                  {{ t(`collections.visibility.${collection.visibility}`) }} ·
+                  {{ t("collections.itemCount", collection.items_count) }} ·
+                  {{
+                    collection.source === "local"
+                      ? t("collections.sourceLocal")
+                      : collection.source
+                  }}
+                </span>
+                <p
+                  v-if="collection.description"
+                  class="profile__collection-description"
+                >
+                  {{ collection.description }}
+                </p>
+              </li>
+            </ul>
           </template>
           <template v-else>
             <template v-if="tab === 'posts'">
@@ -1729,5 +1826,36 @@ watch([showReplies, showBoosts], () => {
   margin: var(--space-2) 0 0;
   color: var(--danger);
   font-size: var(--text-sm);
+}
+.profile__collections {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+.profile__collection {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+}
+.profile__collection-title {
+  display: block;
+  color: var(--text);
+  font-weight: 700;
+  text-decoration: none;
+}
+a.profile__collection-title:hover {
+  text-decoration: underline;
+}
+.profile__collection-meta {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+}
+.profile__collection-description {
+  margin: var(--space-2) 0 0;
 }
 </style>

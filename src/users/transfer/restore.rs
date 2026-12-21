@@ -30,6 +30,7 @@ pub(crate) const ARCHIVE_KINDS: &[&str] = &[
     "outbox.json",
     "likes.json",
     "bookmarks.json",
+    "collections.json",
 ];
 
 fn kind_for_member(name: &str) -> Option<Kind> {
@@ -68,7 +69,7 @@ pub(crate) enum ItemOutcome {
 /// Extract `orderedItems`/`items` from an OrderedCollection, or a bare
 /// array (old Yonder archives). Malformed supported members are an
 /// error, never a silent zero.
-fn collection_items(bytes: &[u8], member: &str) -> Result<Vec<Value>> {
+pub(crate) fn collection_items(bytes: &[u8], member: &str) -> Result<Vec<Value>> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| Error::Validation(format!("archive member {member} is malformed: {e}")))?;
     match &v {
@@ -250,6 +251,31 @@ pub(crate) async fn import_archive(run: ImportRun<'_>) -> Result<()> {
             }
             offset = idx as i64;
             if idx < items.len() {
+                break;
+            }
+        } else if member == "collections.json" {
+            let entries = match collection_items(content, member) {
+                Ok(i) => i,
+                Err(e) => {
+                    return fail_import(ctx, import_id, lease, file_key, &e.to_string()).await;
+                }
+            };
+            let mut idx = offset as usize;
+            while idx < entries.len()
+                && tally.seen() < BATCH_ROWS
+                && std::time::Instant::now() < deadline
+            {
+                match apply_collection_doc(ctx, account_id, import_id, &entries[idx]).await {
+                    Ok(o) => record(&mut tally, o),
+                    Err(e) => {
+                        tally.failed += 1;
+                        tracing::debug!(import_id, member, row = idx, error = %e, "collection import failed");
+                    }
+                }
+                idx += 1;
+            }
+            offset = idx as i64;
+            if idx < entries.len() {
                 break;
             }
         } else if member == "custom_filters.json" || member == "filters.json" {
@@ -503,6 +529,124 @@ pub(crate) async fn apply_collection_item(
         request_status_fetch(ctx, uri).await;
     }
     Ok(if n > 0 {
+        ItemOutcome::Applied
+    } else {
+        ItemOutcome::Present
+    })
+}
+
+/// One `collections.json` entry: recreate the collection as `private`
+/// (a restore carries no federation consent) and link the items whose
+/// status resolves locally — the same own-copy-then-canonical-URI
+/// lookup the bookmarks restore uses, but without stubbing unknown
+/// objects: nothing in a collection restore federates. Dedupe is by
+/// the collection's descriptive tuple, so a re-run or a retried batch
+/// is usually a no-op without merging same-title collections that differ
+/// in description or sensitivity.
+pub(crate) async fn apply_collection_doc(
+    ctx: &JobContext,
+    account_id: i64,
+    import_id: i64,
+    entry: &Value,
+) -> Result<ItemOutcome> {
+    let title = entry
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(500)
+        .collect::<String>();
+    if title.is_empty() {
+        return Err(Error::Validation("collection entry lacks a title".into()));
+    }
+    let description = entry.get("description").and_then(Value::as_str);
+    let sensitive = entry
+        .get("sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let uris: Vec<String> = entry
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| uri_items(items))
+        .unwrap_or_default();
+
+    let mut tx = ctx.db.begin().await?;
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM collections \
+         WHERE account_id = $1 AND title = $2 AND visibility = 'private' \
+           AND description IS NOT DISTINCT FROM $3 AND sensitive = $4",
+    )
+    .bind(account_id)
+    .bind(&title)
+    .bind(description)
+    .bind(sensitive)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (collection_id, created) = match existing {
+        Some(id) => (id, false),
+        None => (
+            sqlx::query_scalar(
+                "INSERT INTO collections \
+                     (account_id, title, description, visibility, curation, sensitive) \
+                 VALUES ($1, $2, $3, 'private', 'closed', $4) RETURNING id",
+            )
+            .bind(account_id)
+            .bind(&title)
+            .bind(description)
+            .bind(sensitive)
+            .fetch_one(&mut *tx)
+            .await?,
+            true,
+        ),
+    };
+    let mut added = 0i64;
+    for uri in &uris {
+        if remote_reference(uri).is_none() {
+            continue;
+        }
+        // The importer's own copy wins over the canonical remote row,
+        // exactly like the bookmark lookup; unlike bookmarks an
+        // unresolved URI is skipped rather than stubbed — a restore
+        // must not mint remote rows or fetches for collection items.
+        let status_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM statuses WHERE (account_id = $1 AND original_id = $2) OR uri = $2 \
+             ORDER BY (account_id = $1 AND original_id = $2) DESC LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(uri)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(status_id) = status_id else {
+            continue;
+        };
+        let n = sqlx::query(
+            "INSERT INTO collection_items (collection_id, status_id, added_by_account_id) \
+             VALUES ($1, $2, $3) ON CONFLICT (collection_id, status_id) DO NOTHING",
+        )
+        .bind(collection_id)
+        .bind(status_id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        added += n as i64;
+    }
+    record_item(
+        &mut tx,
+        import_id,
+        account_id,
+        "collection",
+        &format!("collection:{title}"),
+        None,
+        "done",
+        None,
+        None,
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(if created || added > 0 {
         ItemOutcome::Applied
     } else {
         ItemOutcome::Present

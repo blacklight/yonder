@@ -25,6 +25,13 @@ async function requireEventsEnabled() {
   return instance.eventsEnabled ? true : { name: "home" };
 }
 
+/** Collection pages exist only when the server advertises the feature. */
+async function requireCollectionsEnabled() {
+  const instance = useInstanceStore();
+  await instance.ensure();
+  return instance.collectionsEnabled ? true : { name: "home" };
+}
+
 /** The profile directory exists only while at least one scope is enabled. */
 async function requireDirectoryEnabled() {
   const instance = useInstanceStore();
@@ -269,6 +276,20 @@ export const router = createRouter({
       component: () => import("@/pages/StatusListPage.vue"),
       props: { feed: "bookmarks" },
       meta: { requiresAuth: true },
+    },
+    {
+      path: "/collections",
+      name: "collections",
+      component: () => import("@/pages/CollectionsPage.vue"),
+      beforeEnter: requireCollectionsEnabled,
+      meta: { requiresAuth: true },
+    },
+    {
+      path: "/collections/:id",
+      name: "collection",
+      component: () => import("@/pages/CollectionsPage.vue"),
+      beforeEnter: requireCollectionsEnabled,
+      meta: { dynamicTitle: true },
     },
     {
       path: "/lists",

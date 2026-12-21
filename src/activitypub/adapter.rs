@@ -111,7 +111,13 @@ pub async fn serve(state: Arc<AppState>, req: Request) -> Response {
     }
     let resp = dispatch(&state, &dreq).await;
     let resp = if is_actor_path {
-        inject_actor_extensions(&dreq.path, resp, Some(&state.db)).await
+        inject_actor_extensions(
+            &dreq.path,
+            resp,
+            Some(&state.db),
+            state.config().collections.enabled,
+        )
+        .await
     } else {
         resp
     };
@@ -213,6 +219,7 @@ async fn inject_actor_extensions(
     path: &str,
     resp: Response,
     db: Option<&sqlx::PgPool>,
+    collections_enabled: bool,
 ) -> Response {
     if !is_actor_doc_path(path) {
         return resp;
@@ -251,7 +258,7 @@ async fn inject_actor_extensions(
         // Pubby's AP context doesn't carry the FEP-8a8e terms — swap
         // in the event context so `upcomingEvents` resolves for
         // JSON-LD consumers. AS2 terms stay untouched.
-        doc["@context"] = super::context::event_context();
+        doc["@context"] = super::context::actor_context();
         injected = true;
 
         // Lemmy/PieFed vote settings on Group actors. Yonder upvotes
@@ -280,6 +287,63 @@ async fn inject_actor_extensions(
                     doc["commentUpvotes"] = serde_json::json!("all");
                     doc["postDownvotes"] = serde_json::json!(down);
                     doc["commentDownvotes"] = serde_json::json!(down);
+                }
+            }
+        }
+
+        // FEP-400e/Pixelfed collection consent and the public collection
+        // index. Only Person actors collect posts; Group actor extensions
+        // stay limited to the group vote policy above. `canCollect` is a
+        // merge, not a replacement, so quote interaction policy keys keep
+        // their existing meaning.
+        if collections_enabled && doc.get("type").and_then(|v| v.as_str()) == Some("Person") {
+            doc["collections"] = serde_json::json!(format!("{actor_id}/collections"));
+            if let Some(db) = db {
+                let policy: Option<String> = match sqlx::query_scalar(
+                    "SELECT can_collect FROM accounts WHERE actor_id = $1 AND domain IS NULL",
+                )
+                .bind(&actor_id)
+                .fetch_optional(db)
+                .await
+                {
+                    Ok(policy) => policy,
+                    Err(e) => {
+                        tracing::warn!(error = %e, actor_id, "canCollect policy lookup failed");
+                        None
+                    }
+                };
+                if let Some(policy) = policy {
+                    let approval = match policy.as_str() {
+                        "followers" => format!("{actor_id}/followers"),
+                        "nobody" => actor_id.clone(),
+                        _ => pubby_sdk::AS_PUBLIC.to_string(),
+                    };
+                    if !doc
+                        .get("interactionPolicy")
+                        .is_some_and(serde_json::Value::is_object)
+                    {
+                        doc["interactionPolicy"] = serde_json::json!({});
+                    }
+                    if let Some(interaction) = doc
+                        .get_mut("interactionPolicy")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        if !interaction
+                            .get("canCollect")
+                            .is_some_and(serde_json::Value::is_object)
+                        {
+                            interaction.insert("canCollect".to_string(), serde_json::json!({}));
+                        }
+                        if let Some(can_collect) = interaction
+                            .get_mut("canCollect")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            can_collect.insert(
+                                "automaticApproval".to_string(),
+                                serde_json::json!([approval]),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -359,7 +423,7 @@ mod tests {
         let doc = r#"{"id":"https://x.test/ap/users/alice","type":"Person"}"#;
         // Pubby's ETag describes the un-extended body.
         let resp = actor_response(doc, Some("\"deadbeef\""));
-        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None, false).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let etag = resp
             .headers()
@@ -398,7 +462,8 @@ mod tests {
         let doc = r#"{"id":"https://x.test/ap/users/alice"}"#;
         let resp = actor_response(doc, None);
         let resp =
-            inject_actor_extensions("/ap/users/alice/collections/featured", resp, None).await;
+            inject_actor_extensions("/ap/users/alice/collections/featured", resp, None, false)
+                .await;
         let bytes = body_bytes(resp).await;
         assert_eq!(bytes, doc.as_bytes());
 
@@ -408,7 +473,7 @@ mod tests {
             Body::from("<html/>"),
         )
             .into_response();
-        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None, false).await;
         let bytes = body_bytes(resp).await;
         assert_eq!(bytes, b"<html/>");
     }
@@ -416,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn non_ok_status_passes_through() {
         let resp = StatusCode::NOT_FOUND.into_response();
-        let resp = inject_actor_extensions("/ap/users/alice", resp, None).await;
+        let resp = inject_actor_extensions("/ap/users/alice", resp, None, false).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

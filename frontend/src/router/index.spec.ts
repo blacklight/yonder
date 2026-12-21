@@ -160,6 +160,39 @@ describe("events gate", () => {
   });
 });
 
+describe("collections gate", () => {
+  beforeEach(() => {
+    useAuthStore().setToken(null);
+    mockedGetInstance.mockReset();
+  });
+
+  it("sends signed-in users home when collections are disabled", async () => {
+    signInAs("user");
+    mockedGetInstance.mockResolvedValue({
+      yonder: { collections_enabled: false },
+    } as never);
+    await router.push("/collections");
+    expect(router.currentRoute.value.name).toBe("home");
+  });
+
+  it("sends visitors home when collections are unadvertised", async () => {
+    mockedGetInstance.mockResolvedValue({ yonder: {} } as never);
+    await router.push("/collections/11");
+    expect(router.currentRoute.value.name).toBe("home");
+  });
+
+  it("admits both collection routes when enabled", async () => {
+    signInAs("user");
+    mockedGetInstance.mockResolvedValue({
+      yonder: { collections_enabled: true },
+    } as never);
+    await router.push("/collections");
+    expect(router.currentRoute.value.name).toBe("collections");
+    await router.push("/collections/11");
+    expect(router.currentRoute.value.name).toBe("collection");
+  });
+});
+
 describe("profile-directory gate", () => {
   beforeEach(() => {
     useAuthStore().setToken(null);

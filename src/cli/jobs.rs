@@ -307,6 +307,34 @@ pub enum JobCommand {
     /// refresh now.
     #[command(name = "instance_stats_refresh")]
     InstanceStatsRefresh(JobArgs),
+    /// Send the debounced `Update` for a collection whose item adds
+    /// crossed the push rate limit.
+    ///
+    /// Payload: `{"collection_id": <id>}`.
+    #[command(name = "collection_update_debounce")]
+    CollectionUpdateDebounce(JobArgs),
+    /// Reconcile collection membership/federation after visibility,
+    /// status or author-consent transitions.
+    ///
+    /// Payload: `{"kind": "collection_narrowed"|"collection_widened"|
+    /// "status_hidden"|"can_collect", …}`.
+    #[command(name = "collection_reconcile")]
+    CollectionReconcile(JobArgs),
+    /// Sweep `canCollect=followers` collection membership.
+    ///
+    /// Payload: `{}` — normally cron-driven.
+    #[command(name = "collection_followers_sweep")]
+    CollectionFollowersSweep(JobArgs),
+    /// Refresh stale `pull` remote collection subscriptions.
+    ///
+    /// Payload: `{}` — normally cron-driven.
+    #[command(name = "collection_pull_refresh")]
+    CollectionPullRefresh(JobArgs),
+    /// Verify and process one inbound collection activity.
+    ///
+    /// Internal kind — the inbox enqueues the verified activity value.
+    #[command(name = "collection_inbound")]
+    CollectionInbound(JobArgs),
     /// Any argv clap didn't match to a job subcommand — resolves to
     /// the same not-found/validation errors a bare `kind` string used
     /// to produce.
@@ -361,6 +389,11 @@ impl JobCommand {
             Self::EventRemoteRefresh(a) => (JobKind::EventRemoteRefresh, a),
             Self::EventReminderSweep(a) => (JobKind::EventReminderSweep, a),
             Self::InstanceStatsRefresh(a) => (JobKind::InstanceStatsRefresh, a),
+            Self::CollectionUpdateDebounce(a) => (JobKind::CollectionUpdateDebounce, a),
+            Self::CollectionReconcile(a) => (JobKind::CollectionReconcile, a),
+            Self::CollectionFollowersSweep(a) => (JobKind::CollectionFollowersSweep, a),
+            Self::CollectionPullRefresh(a) => (JobKind::CollectionPullRefresh, a),
+            Self::CollectionInbound(a) => (JobKind::CollectionInbound, a),
             Self::Other(argv) => return Err(unknown_kind(&argv)),
         };
         Ok((kind, args))

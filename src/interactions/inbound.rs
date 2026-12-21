@@ -630,25 +630,42 @@ async fn settle_outbound_follow(
         return Ok(());
     };
     let mut tx = core.db.begin().await?;
-    let target_id: Option<i64> = sqlx::query_scalar(
+    let target: Option<(i64, bool)> = sqlx::query_as(
         "DELETE FROM follow_requests \
          WHERE account_id = $1 \
            AND target_account_id = ( \
                SELECT id FROM accounts WHERE actor_id = $2 AND domain IS NOT NULL \
            ) \
-         RETURNING target_account_id",
+         RETURNING target_account_id, collection_only",
     )
     .bind(local_id)
     .bind(remote_actor)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(target_id) = target_id else {
+    let Some((target_id, collection_only)) = target else {
         return Ok(());
     };
     if accepted {
         sqlx::query(
-            "INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2) \
+            "INSERT INTO follows (account_id, target_account_id, collection_only) \
+             VALUES ($1, $2, $3) \
              ON CONFLICT (account_id, target_account_id) DO NOTHING",
+        )
+        .bind(local_id)
+        .bind(target_id)
+        .bind(collection_only)
+        .execute(&mut *tx)
+        .await?;
+    } else if collection_only {
+        // Every actor-transport subscription owned through this pending
+        // edge depended on it. Without the edge the rows can never
+        // activate, so keeping them would only misreport a dead
+        // subscription as current.
+        sqlx::query(
+            "DELETE FROM collection_follows cf USING remote_collections rc \
+             WHERE cf.remote_collection_id = rc.id \
+               AND cf.account_id = $1 AND rc.owner_account_id = $2 \
+               AND cf.transport = 'actor'",
         )
         .bind(local_id)
         .bind(target_id)

@@ -127,6 +127,13 @@ async fn block_inner(core: &Arc<ApCore>, activity: &Activity, raw: &Value) -> Re
     .bind(blocker_id)
     .execute(&core.db)
     .await?;
+    crate::collections::follows::sever_pair_subscriptions(
+        &core.db,
+        Some(core.as_ref()),
+        local_id,
+        blocker_id,
+    )
+    .await?;
     Ok(())
 }
 

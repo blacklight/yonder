@@ -24,7 +24,29 @@ pub async fn reblog(
     status_id: i64,
     visibility: Option<&str>,
 ) -> Result<StatusRow> {
-    let target = load_visible(ctx, status_id, Some(auth.account_id)).await?;
+    reblog_inner(ctx, auth.account_id, status_id, visibility).await
+}
+
+/// Boost `status_id` as `account_id` with the default audience — the
+/// subscription-driven boost path of inbound collection `Add`s. Same
+/// rules as a manual reblog: the target must be visible to the
+/// subscriber and `public`/`unlisted` (`Error::Validation` otherwise,
+/// which callers treat as an expected skip).
+pub async fn reblog_for_subscription(
+    ctx: &PostContext,
+    account_id: i64,
+    status_id: i64,
+) -> Result<StatusRow> {
+    reblog_inner(ctx, account_id, status_id, None).await
+}
+
+async fn reblog_inner(
+    ctx: &PostContext,
+    account_id: i64,
+    status_id: i64,
+    visibility: Option<&str>,
+) -> Result<StatusRow> {
+    let target = load_visible(ctx, status_id, Some(account_id)).await?;
     // Reblog-of-reblog normalizes to the original post.
     let target = match target.reblog_of_id {
         Some(orig) => posts::load(&ctx.db, orig)
@@ -52,7 +74,7 @@ pub async fn reblog(
         "SELECT id FROM statuses \
          WHERE account_id = $1 AND reblog_of_id = $2 AND NOT tombstone",
     )
-    .bind(auth.account_id)
+    .bind(account_id)
     .bind(target.id)
     .fetch_optional(&ctx.db)
     .await?
@@ -62,7 +84,7 @@ pub async fn reblog(
             .ok_or_else(|| Error::Internal("boost missing after replay".into()));
     }
 
-    let (username, actor_id) = account_parts(ctx, auth.account_id).await?;
+    let (username, actor_id) = account_parts(ctx, account_id).await?;
     let announce_uri = new_activity_id(&actor_id);
     let mut tx = ctx.db.begin().await?;
     let boost_id: Option<i64> = sqlx::query_scalar(
@@ -72,7 +94,7 @@ pub async fn reblog(
          ON CONFLICT (account_id, reblog_of_id) WHERE reblog_of_id IS NOT NULL AND NOT tombstone \
          DO NOTHING RETURNING id",
     )
-    .bind(auth.account_id)
+    .bind(account_id)
     .bind(boost_visibility)
     .bind(target.id)
     .bind(&announce_uri)
@@ -107,7 +129,7 @@ pub async fn reblog(
                 "SELECT id FROM statuses \
              WHERE account_id = $1 AND reblog_of_id = $2 AND NOT tombstone",
             )
-            .bind(auth.account_id)
+            .bind(account_id)
             .bind(target.id)
             .fetch_one(&ctx.db)
             .await?
@@ -137,7 +159,7 @@ pub async fn reblog(
             &ctx.db,
             &ctx.dispatcher,
             "reblog",
-            auth.account_id,
+            account_id,
             Some(target.id),
             target.account_id,
         )

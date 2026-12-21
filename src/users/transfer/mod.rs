@@ -58,6 +58,9 @@ pub enum Kind {
     Lists,
     /// `filters.json` — a `yonder` JSON shape (Mastodon has no format).
     Filters,
+    /// `collections.json` — a `yonder` JSON shape (Mastodon has no
+    /// collections at all).
+    Collections,
     /// The full zip archive.
     Archive,
 }
@@ -74,6 +77,7 @@ impl Kind {
             Kind::Bookmarks => "bookmarks",
             Kind::Lists => "lists",
             Kind::Filters => "filters",
+            Kind::Collections => "collections",
             Kind::Archive => "archive",
         }
     }
@@ -89,6 +93,7 @@ impl Kind {
             "bookmarks" => Kind::Bookmarks,
             "lists" => Kind::Lists,
             "filters" => Kind::Filters,
+            "collections" => Kind::Collections,
             "archive" => Kind::Archive,
             other => {
                 return Err(Error::Validation(format!(
@@ -109,6 +114,7 @@ impl Kind {
             Kind::Bookmarks => "bookmarks.csv",
             Kind::Lists => "lists.csv",
             Kind::Filters => "custom_filters.json",
+            Kind::Collections => "collections.json",
             Kind::Archive => "archive.zip",
         }
     }
@@ -127,6 +133,7 @@ impl Kind {
             Kind::Bookmarks => "read:bookmarks",
             Kind::Lists => "read:lists",
             Kind::Filters => "read:filters",
+            Kind::Collections => "read:collections",
             Kind::DomainBlocks => "read:accounts",
             // The archive contains every category — it carries its own
             // `read:backups` scope (the aggregate-scope shape is a
@@ -144,6 +151,7 @@ impl Kind {
             Kind::Bookmarks => "write:bookmarks",
             Kind::Lists => "write:lists",
             Kind::Filters => "write:filters",
+            Kind::Collections => "write:collections",
             Kind::DomainBlocks | Kind::Archive | Kind::Followers => "write:accounts",
         }
     }

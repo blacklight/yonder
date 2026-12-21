@@ -121,6 +121,41 @@ impl JobHandler for ExportJob {
     }
 }
 
+/// The `collections.json` document: one entry per owned collection
+/// with the URIs of its approved items. Visibility is exported for
+/// fidelity, but a restore always recreates collections as `private`
+/// — the archive carries no federation consent.
+pub(crate) async fn export_collections(db: &sqlx::PgPool, account_id: i64) -> Result<Vec<u8>> {
+    let rows = sqlx::query(
+        "SELECT id, title, description, visibility, sensitive FROM collections \
+         WHERE account_id = $1 ORDER BY id",
+    )
+    .bind(account_id)
+    .fetch_all(db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let collection_id: i64 = row.get("id");
+        let items = sqlx::query_scalar::<_, String>(
+            "SELECT s.uri FROM collection_items ci JOIN statuses s ON s.id = ci.status_id \
+             WHERE ci.collection_id = $1 AND ci.state = 'approved' AND s.uri IS NOT NULL \
+             ORDER BY ci.added_at, ci.status_id",
+        )
+        .bind(collection_id)
+        .fetch_all(db)
+        .await?;
+        out.push(json!({
+            "title": row.get::<String, _>("title"),
+            "description": row.get::<Option<String>, _>("description"),
+            "visibility": row.get::<String, _>("visibility"),
+            "sensitive": row.get::<bool, _>("sensitive"),
+            "items": items,
+        }));
+    }
+    serde_json::to_vec_pretty(&Value::Array(out))
+        .map_err(|e| Error::Internal(format!("collections export: {e}")))
+}
+
 /// Render the exporting account's actor document (pubby handler when
 /// available, a minimal document otherwise).
 pub(crate) fn actor_document(ap: Option<&ApContext>, account: &(String, String)) -> Value {
@@ -437,6 +472,10 @@ pub(crate) async fn build_archive(
     members.push((
         Kind::Filters.file_name().to_string(),
         export_filters(db, account_id).await?,
+    ));
+    members.push((
+        Kind::Collections.file_name().to_string(),
+        export_collections(db, account_id).await?,
     ));
 
     // Avatar/header bytes under their Mastodon names.

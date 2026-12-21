@@ -57,6 +57,7 @@ pub struct Config {
     pub rate_limit: RateLimitConfig,
     pub polls: PollsConfig,
     pub events: EventsConfig,
+    pub collections: CollectionsConfig,
     pub groups: GroupsConfig,
     pub content: ContentConfig,
     /// LaTeX formula rendering (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`).
@@ -1214,6 +1215,36 @@ impl GroupCreationPolicy {
             Self::Open => "open",
             Self::Admin => "admin",
             Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// User-curated collections (`[collections]`). `enabled = false` keeps
+/// every collection surface and schedule off; `pixelfed_push` is a
+/// reserved phase-2 gate for accepting pushes to cached Pixelfed
+/// `PostCollection` documents.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectionsConfig {
+    /// Master feature gate.
+    pub enabled: bool,
+    /// Reserved phase-2 inbound-push gate (Pixelfed `PostCollection`).
+    pub pixelfed_push: bool,
+    /// Cron schedule for the consent/follower reconciliation sweep —
+    /// empty disables it.
+    pub followers_sweep_schedule: Option<String>,
+    /// Cron schedule for refreshing `pull` remote collection follows —
+    /// empty disables it.
+    pub pull_refresh_schedule: Option<String>,
+}
+
+impl Default for CollectionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pixelfed_push: false,
+            followers_sweep_schedule: Some("0 4 * * *".to_string()),
+            pull_refresh_schedule: Some("0 * * * *".to_string()),
         }
     }
 }

@@ -85,17 +85,22 @@ pub async fn authorize(state: &AppState, target_id: i64, requester_id: i64) -> R
         // Local requester on a locked local target — promote in SQL.
         // The follows trigger owns the counters.
         let mut tx = state.db.begin().await?;
-        sqlx::query("DELETE FROM follow_requests WHERE account_id = $1 AND target_account_id = $2")
-            .bind(requester_id)
-            .bind(target_id)
-            .execute(&mut *tx)
-            .await?;
+        let collection_only: Option<bool> = sqlx::query_scalar(
+            "DELETE FROM follow_requests WHERE account_id = $1 AND target_account_id = $2 \
+             RETURNING collection_only",
+        )
+        .bind(requester_id)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let inserted = sqlx::query(
-            "INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2) \
+            "INSERT INTO follows (account_id, target_account_id, collection_only) \
+             VALUES ($1, $2, $3) \
              ON CONFLICT (account_id, target_account_id) DO NOTHING",
         )
         .bind(requester_id)
         .bind(target_id)
+        .bind(collection_only.unwrap_or(false))
         .execute(&mut *tx)
         .await?
         .rows_affected()

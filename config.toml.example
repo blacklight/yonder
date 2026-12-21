@@ -428,6 +428,18 @@ nominatim_url = "https://nominatim.openstreetmap.org"
 user_agent = ""
 google_api_key = ""
 
+[collections]
+# User-curated federated collections of posts. `enabled = false` keeps
+# the API, ActivityPub documents/jobs and frontend surfaces off.
+enabled = false
+# Reserved phase-2 gate for accepting pushed Pixelfed PostCollection
+# activity. Pull ingest of public Pixelfed collections works without it.
+pixelfed_push = false
+# Cron for the consent/follower reconciliation sweep; empty disables.
+followers_sweep_schedule = "0 4 * * *"
+# Cron for refreshing pull subscriptions to remote collections; empty disables.
+pull_refresh_schedule = "0 * * * *"
+
 [content]
 max_post_length = 5000
 max_bio_length = 5000

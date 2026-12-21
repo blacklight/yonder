@@ -441,6 +441,21 @@ pub async fn load_by_uri(db: &PgPool, uri: &str) -> Result<Option<StatusRow>> {
     Ok(row.as_ref().map(row_to_status))
 }
 
+/// Load a status by either its canonical AP `uri` or its human/web
+/// `url`. Collection documents and some Pixelfed activities use the
+/// latter form; the canonical URI wins when both forms coexist.
+pub async fn load_by_uri_or_url(db: &PgPool, reference: &str) -> Result<Option<StatusRow>> {
+    let row = sqlx::query(&format!(
+        "SELECT {STATUS_COLS} FROM statuses \
+         WHERE uri = $1 OR url = $1 \
+         ORDER BY (uri = $1) DESC LIMIT 1"
+    ))
+    .bind(reference)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.as_ref().map(row_to_status))
+}
+
 /// The AP URI this status quotes — `quote_of_id` resolves through the
 /// target row; `quote_uri` covers remote targets not materialized yet.
 pub async fn quote_target_uri(db: &PgPool, status: &StatusRow) -> Result<Option<String>> {

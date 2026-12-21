@@ -25,6 +25,7 @@ use std::sync::Arc;
 use pubby_sdk::handlers::inbox::{OnActivityReceived, OnInteractionReceived};
 use pubby_sdk::{Activity, ActivityDisposition, ActivityPubStorage, Interaction, InteractionType};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::jobs::{Dispatcher, JobContext, JobHandler, JobKind};
 use crate::Result;
@@ -224,6 +225,18 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
                     tracing::warn!(error = %e, "actor Update side-effect failed");
                 }
             }
+            // Collection lifecycle objects are consumed here and
+            // processed asynchronously — the hook only verifies and
+            // enqueues. A failure passes through like every other
+            // side-effect error: pubby's dispatch ignores the
+            // non-Note object either way.
+            match sync_block(handle_collection_lifecycle(&core, activity, raw)) {
+                Ok(true) => return Ok(ActivityDisposition::Handled),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "collection lifecycle routing failed");
+                }
+            }
             return Ok(ActivityDisposition::PassThrough);
         }
         // Event RSVPs (FEP-8a8e): Join/Leave/TentativeAccept/Ignore
@@ -254,6 +267,21 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
             activity.activity_type.as_str(),
             "Like" | "Dislike" | "Announce" | "EmojiReact" | "Undo" | "Accept" | "Reject"
         ) {
+            if matches!(
+                activity.activity_type.as_str(),
+                "Undo" | "Accept" | "Reject"
+            ) {
+                match sync_block(handle_collection_follow_response_or_undo(
+                    &core, activity, raw,
+                )) {
+                    Ok(true) => return Ok(ActivityDisposition::Handled),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "collection follow response handling failed");
+                        return Ok(ActivityDisposition::Handled);
+                    }
+                }
+            }
             if matches!(activity.activity_type.as_str(), "Accept" | "Reject") {
                 let kind = if activity.activity_type == "Accept" {
                     crate::events::rsvp::RemoteResponseKind::Accept
@@ -271,6 +299,11 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
                     }
                 }
             }
+            // `interactions::inbound` owns shared-inbox settlement in
+            // one transaction: the pending row is deleted with its
+            // `collection_only` flag and the landed follow is inserted
+            // with that same flag, so a redelivered Accept has no repair
+            // window to close here.
             return crate::interactions::inbound::handle(&core, activity, raw);
         }
         // Friendica/Hubzilla event invitations — materialize the
@@ -291,6 +324,18 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
         // stores the follower/request — the hook just schedules the
         // notification settle); `Block` severs the local follow.
         if activity.activity_type == "Follow" {
+            match sync_block(handle_collection_follow(&core, activity, raw)) {
+                Ok(true) => return Ok(ActivityDisposition::Handled),
+                Ok(false) => {}
+                Err(e) => {
+                    // Unlike a negative authorization answer, a storage
+                    // or delivery failure here is transient work the
+                    // inbox job may retry. Dropping it as Handled would
+                    // strand an otherwise acceptable Tier-A subscription.
+                    tracing::warn!(error = %e, "collection Follow handling failed");
+                    return Err(pubby_sdk::ActivityPubError::General(e.to_string()));
+                }
+            }
             return crate::social::inbound::handle_follow(&core, activity, raw)
                 .map_err(|e| pubby_sdk::ActivityPubError::General(e.to_string()));
         }
@@ -301,7 +346,7 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
         let outcome = match activity.activity_type.as_str() {
             "Move" => sync_block(handle_move(&core, activity, raw)),
             "Flag" => sync_block(handle_flag(&core, activity, raw)),
-            "Add" | "Remove" => sync_block(store_unhandled(&core.storage, activity, raw)),
+            "Add" | "Remove" => sync_block(handle_add_remove(&core, activity, raw)),
             _ => return Ok(ActivityDisposition::PassThrough),
         };
         match outcome {
@@ -504,6 +549,481 @@ pub async fn handle_flag(core: &Arc<ApCore>, activity: &Activity, raw: &Value) -
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tier-A collection subscriptions
+// ---------------------------------------------------------------------------
+
+fn value_uri(v: Option<&Value>) -> Option<String> {
+    v.and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("id").and_then(|id| id.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// `(username, collection id)` when `uri` is this instance's canonical
+/// collection-document shape. Query strings and fragments are ignored;
+/// unknown ids still count as local collection URLs so the inbound arm
+/// can answer with a `Reject` rather than falling into actor-follow
+/// dispatch.
+fn local_collection_ref(core: &ApCore, uri: &str) -> Option<(String, i64)> {
+    let base = core.base_url.trim_end_matches('/');
+    let rest = uri.strip_prefix(base)?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let rest = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    match parts.as_slice() {
+        ["ap", "users", username, "collections", id] => {
+            id.parse::<i64>().ok().map(|id| (username.to_string(), id))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct LocalCollectionTarget {
+    id: i64,
+    account_id: i64,
+    owner_actor_id: String,
+    visibility: String,
+}
+
+async fn local_collection_target(
+    core: &ApCore,
+    username: &str,
+    collection_id: i64,
+) -> Result<Option<LocalCollectionTarget>> {
+    let row = sqlx::query_as::<_, (i64, i64, String, String)>(
+        "SELECT c.id, c.account_id, a.actor_id, c.visibility \
+         FROM collections c JOIN accounts a ON a.id = c.account_id \
+         WHERE c.id = $1 AND lower(a.username) = lower($2) AND a.domain IS NULL \
+           AND a.deleted_at IS NULL AND a.suspended_at IS NULL",
+    )
+    .bind(collection_id)
+    .bind(username)
+    .fetch_optional(&core.db)
+    .await?;
+    Ok(row.map(
+        |(id, account_id, owner_actor_id, visibility)| LocalCollectionTarget {
+            id,
+            account_id,
+            owner_actor_id,
+            visibility,
+        },
+    ))
+}
+
+fn collection_response_activity(
+    kind: &str,
+    owner_actor_id: &str,
+    incoming: &Activity,
+    raw: &Value,
+) -> Value {
+    let basis = if incoming.id.is_empty() {
+        raw.to_string()
+    } else {
+        incoming.id.clone()
+    };
+    let digest = Sha256::digest(format!("{kind}:{basis}").as_bytes());
+    let suffix = hex::encode(digest);
+    json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": format!("{}#collection-{}s/{}", owner_actor_id.trim_end_matches('/'), kind.to_ascii_lowercase(), &suffix[..32]),
+        "type": kind,
+        "actor": owner_actor_id,
+        "object": raw,
+        "to": [incoming.actor],
+        "published": pubby_sdk::model::dt_to_iso(&chrono::Utc::now()),
+    })
+}
+
+async fn deliver_collection_response(
+    core: &ApCore,
+    kind: &str,
+    owner_actor_id: &str,
+    signer_account_id: i64,
+    incoming: &Activity,
+    raw: &Value,
+) -> Result<()> {
+    let Some(inbox) = crate::groups::federation::actor_inbox(core, signer_account_id).await? else {
+        return Ok(());
+    };
+    let activity = collection_response_activity(kind, owner_actor_id, incoming, raw);
+    crate::groups::federation::store_and_deliver(core, &activity, &[inbox]).await
+}
+
+/// Inbound `Follow` whose object is a local collection document. The
+/// signer is materialized as a stub (no network), visibility decides
+/// accept/reject, and the response is delivered to the signer's known
+/// inbox. Returns `false` for ordinary actor Follows.
+async fn handle_collection_follow(
+    core: &Arc<ApCore>,
+    activity: &Activity,
+    raw: &Value,
+) -> Result<bool> {
+    if !core.config.collections.enabled {
+        return Ok(false);
+    }
+    let Some(collection_uri) = value_uri(raw.get("object")) else {
+        return Ok(false);
+    };
+    let Some((username, collection_id)) = local_collection_ref(core, &collection_uri) else {
+        return Ok(false);
+    };
+
+    let actor = value_uri(raw.get("actor")).unwrap_or_else(|| activity.actor.clone());
+    let signer = crate::posts::remote::ensure_account(core, &actor).await?;
+    let collection = local_collection_target(core, &username, collection_id).await?;
+    let Some(collection) = collection else {
+        // A missing collection still gets a negative answer when the
+        // owner account itself exists; without a local owner there is
+        // no authoritative actor to sign as, so the activity is simply
+        // consumed.
+        let owner_actor_id = sqlx::query_scalar::<_, String>(
+            "SELECT actor_id FROM accounts \
+             WHERE lower(username) = lower($1) AND domain IS NULL",
+        )
+        .bind(&username)
+        .fetch_optional(&core.db)
+        .await?;
+        if let Some(owner_actor_id) = owner_actor_id {
+            deliver_collection_response(core, "Reject", &owner_actor_id, signer, activity, raw)
+                .await?;
+        }
+        return Ok(true);
+    };
+    // Tier A is an independent collection audience: a follower-only
+    // collection may be followed without following the owner actor.
+    // A block in either direction still closes that audience.
+    let blocked =
+        crate::social::visibility::pair_blocked(&core.db, signer, collection.account_id).await?;
+    let signer_live = crate::social::visibility::visible(&core.db, signer).await?;
+    let allowed = matches!(collection.visibility.as_str(), "public" | "followers_only")
+        && !blocked
+        && signer_live;
+    if allowed {
+        crate::collections::store::upsert_follow(
+            &core.db,
+            signer,
+            &crate::collections::model::CollectionRef::Local(collection.id),
+            "yonder",
+            true,
+        )
+        .await?;
+        deliver_collection_response(
+            core,
+            "Accept",
+            &collection.owner_actor_id,
+            signer,
+            activity,
+            raw,
+        )
+        .await?;
+    } else {
+        deliver_collection_response(
+            core,
+            "Reject",
+            &collection.owner_actor_id,
+            signer,
+            activity,
+            raw,
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
+/// The embedded or locally referenced `Follow` object of an
+/// `Accept`/`Reject`. Remote objects are never fetched here.
+async fn referenced_follow_object(core: &ApCore, raw: &Value) -> Result<Option<Value>> {
+    let object = raw.get("object").cloned().unwrap_or(Value::Null);
+    let is_follow = object
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| t.eq_ignore_ascii_case("Follow"));
+    if is_follow {
+        return Ok(Some(object));
+    }
+    let Some(uri) = value_uri(Some(&object)) else {
+        return Ok(None);
+    };
+    let doc: Option<Value> = sqlx::query_scalar(
+        "SELECT object FROM activities \
+         WHERE activity_id = $1 AND type = 'Follow'",
+    )
+    .bind(&uri)
+    .fetch_optional(&core.db)
+    .await?;
+    Ok(doc.filter(|doc| {
+        doc.get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("Follow"))
+    }))
+}
+
+/// Collection-shaped `Undo(Follow)`, `Accept(Follow)` and
+/// `Reject(Follow)` traffic. `Undo` of a local collection removes the
+/// signer's inbound Tier-A row; `Accept`/`Reject` of a remote
+/// collection settles our outbound pending row. Returns `false` when
+/// the activity is ordinary actor-follow traffic.
+async fn handle_collection_follow_response_or_undo(
+    core: &Arc<ApCore>,
+    activity: &Activity,
+    raw: &Value,
+) -> Result<bool> {
+    if !core.config.collections.enabled {
+        return Ok(false);
+    }
+    // Like lifecycle traffic, Follow-response actors may use the valid
+    // object-with-id form. Compare and materialize the normalized raw
+    // value rather than pubby's string-only projection.
+    let actor = value_uri(raw.get("actor")).unwrap_or_else(|| activity.actor.clone());
+    match activity.activity_type.as_str() {
+        "Undo" => {
+            let Some(inner) = referenced_follow_object(core, raw).await? else {
+                return Ok(false);
+            };
+            if value_uri(inner.get("actor")).as_deref() != Some(actor.as_str()) {
+                tracing::warn!(actor = %actor, "spoofed collection Undo(Follow) dropped");
+                return Ok(true);
+            }
+            let Some(collection_uri) = value_uri(inner.get("object")) else {
+                return Ok(false);
+            };
+            let Some((_username, collection_id)) = local_collection_ref(core, &collection_uri)
+            else {
+                return Ok(false);
+            };
+            let signer = crate::posts::remote::ensure_account(core, &actor).await?;
+            sqlx::query(
+                "DELETE FROM collection_follows \
+                 WHERE account_id = $1 AND collection_id = $2 AND transport = 'yonder'",
+            )
+            .bind(signer)
+            .bind(collection_id)
+            .execute(&core.db)
+            .await?;
+            Ok(true)
+        }
+        "Accept" | "Reject" => {
+            let Some(follow) = referenced_follow_object(core, raw).await? else {
+                return Ok(false);
+            };
+            let Some(collection_uri) = value_uri(follow.get("object")) else {
+                return Ok(false);
+            };
+            // Local collection URIs are inbound subscriptions and are
+            // settled by the branch above / ordinary owner logic. This
+            // arm only settles cached remote collections.
+            if local_collection_ref(core, &collection_uri).is_some() {
+                return Ok(false);
+            }
+            let owner: Option<(i64, String)> = sqlx::query_as(
+                "SELECT rc.owner_account_id, a.actor_id \
+                 FROM remote_collections rc JOIN accounts a ON a.id = rc.owner_account_id \
+                 WHERE rc.uri = $1",
+            )
+            .bind(&collection_uri)
+            .fetch_optional(&core.db)
+            .await?;
+            let Some((_owner_id, owner_actor_id)) = owner else {
+                return Ok(false);
+            };
+            if owner_actor_id != actor {
+                tracing::warn!(actor = %actor, collection = %collection_uri, "spoofed collection Follow response dropped");
+                return Ok(true);
+            }
+            let Some(subscriber_actor) = value_uri(follow.get("actor")) else {
+                return Ok(true);
+            };
+            let Some(subscriber_id) = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM accounts WHERE actor_id = $1 AND domain IS NULL",
+            )
+            .bind(&subscriber_actor)
+            .fetch_optional(&core.db)
+            .await?
+            else {
+                return Ok(true);
+            };
+            let target = crate::collections::model::CollectionRef::Remote(collection_uri);
+            let existing =
+                crate::collections::store::follow_for(&core.db, subscriber_id, &target).await?;
+            if existing.is_some_and(|row| row.transport == "yonder") {
+                if activity.activity_type == "Accept" {
+                    crate::collections::store::accept_follow(&core.db, subscriber_id, &target)
+                        .await?;
+                } else {
+                    crate::collections::store::remove_follow(&core.db, subscriber_id, &target)
+                        .await?;
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The collection document type when the object's `type` (a string or
+/// an array) contains one this feature consumes.
+fn object_collection_type(object: &Value) -> Option<&'static str> {
+    let as_type = |t: &str| {
+        if t.eq_ignore_ascii_case("OrderedCollection") {
+            Some("OrderedCollection")
+        } else if t.eq_ignore_ascii_case("PostCollection") {
+            Some("PostCollection")
+        } else {
+            None
+        }
+    };
+    match object.get("type") {
+        Some(Value::String(t)) => as_type(t),
+        Some(Value::Array(types)) => types.iter().filter_map(Value::as_str).find_map(as_type),
+        _ => None,
+    }
+}
+
+/// Whether an inbound `Add`/`Remove` belongs to the collection
+/// pipeline: the target is a known remote collection owned by the
+/// signer (unless it is a `PostCollection` while `pixelfed_push` is
+/// off — push ingest is phase 2), or a local collection URL on a
+/// `Remove` (the author-withdrawal path). Everything else stays with
+/// `store_unhandled`. Database checks only — the fetch-heavy work runs
+/// in the `CollectionInbound` job.
+async fn collection_add_remove_applies(
+    core: &ApCore,
+    activity: &Activity,
+    raw: &Value,
+) -> Result<bool> {
+    let Some(target) = value_uri(raw.get("target")) else {
+        return Ok(false);
+    };
+    let actor = value_uri(raw.get("actor")).unwrap_or_else(|| activity.actor.clone());
+    let remote: Option<(String, String)> = sqlx::query_as(
+        "SELECT rc.doc_type, a.actor_id \
+         FROM remote_collections rc JOIN accounts a ON a.id = rc.owner_account_id \
+         WHERE rc.uri = $1",
+    )
+    .bind(&target)
+    .fetch_optional(&core.db)
+    .await?;
+    if let Some((doc_type, owner_actor)) = remote {
+        if owner_actor != actor {
+            return Ok(false);
+        }
+        if doc_type == "PostCollection" && !core.config.collections.pixelfed_push {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    Ok(activity.activity_type == "Remove" && local_collection_ref(core, &target).is_some())
+}
+
+/// `Add`/`Remove` routing: collection-targeted activities enqueue
+/// `CollectionInbound` and are consumed; everything else keeps the
+/// generic unhandled-interaction recording.
+async fn handle_add_remove(core: &Arc<ApCore>, activity: &Activity, raw: &Value) -> Result<()> {
+    if core.config.collections.enabled && collection_add_remove_applies(core, activity, raw).await?
+    {
+        core.dispatcher
+            .enqueue(JobKind::CollectionInbound, json!({ "activity": raw }))
+            .await?;
+        return Ok(());
+    }
+    store_unhandled(&core.storage, activity, raw).await
+}
+
+/// `Create`/`Update`/`Delete` of collection objects. The object must
+/// carry a collection type and be attributed to the signer; a `Create`
+/// is only worth caching when a local account follows the signer,
+/// while `Update`/`Delete` apply only to collections already cached.
+/// Database checks only — processing runs in the job.
+async fn handle_collection_lifecycle(
+    core: &Arc<ApCore>,
+    activity: &Activity,
+    raw: &Value,
+) -> Result<bool> {
+    if !core.config.collections.enabled {
+        return Ok(false);
+    }
+    let object = raw.get("object").cloned().unwrap_or(Value::Null);
+    // `pubby_sdk::Activity` normalizes only the string form of the
+    // actor; the equally valid `{ "id": ... }` form is read from the
+    // raw activity here and inside the asynchronous job handler.
+    let actor = value_uri(raw.get("actor")).unwrap_or_else(|| activity.actor.clone());
+    let uri = value_uri(Some(&object));
+    let cached: Option<(String, String)> = match &uri {
+        Some(uri) => {
+            sqlx::query_as(
+                "SELECT rc.doc_type, a.actor_id \
+                 FROM remote_collections rc JOIN accounts a ON a.id = rc.owner_account_id \
+                 WHERE rc.uri = $1",
+            )
+            .bind(uri)
+            .fetch_optional(&core.db)
+            .await?
+        }
+        None => None,
+    };
+    let object_type = object_collection_type(&object);
+    let doc_type = object_type.or(cached.as_ref().map(|(doc_type, _)| doc_type.as_str()));
+    let Some(doc_type) = doc_type else {
+        return Ok(false);
+    };
+    if doc_type == "PostCollection" && !core.config.collections.pixelfed_push {
+        return Ok(false);
+    }
+
+    let applies = match activity.activity_type.as_str() {
+        "Create" | "Update" => {
+            // Mutating documents must be full collection objects
+            // attributed to their signer. Create is worth caching when
+            // a local account follows the signer; Update applies only
+            // to an already cached collection.
+            if object_type.is_none()
+                || value_uri(object.get("attributedTo")).as_deref() != Some(actor.as_str())
+            {
+                return Ok(false);
+            }
+            if activity.activity_type == "Create" {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM follows f \
+                     JOIN accounts la ON la.id = f.account_id AND la.domain IS NULL \
+                     JOIN accounts author ON author.id = f.target_account_id \
+                     WHERE author.actor_id = $1)",
+                )
+                .bind(&actor)
+                .fetch_one(&core.db)
+                .await?
+            } else {
+                cached.is_some()
+            }
+        }
+        "Delete" => {
+            // Tombstone Deletes commonly carry only the object URI and
+            // no type/attributedTo. The cached owner is therefore the
+            // authority here; unknown or foreign-owned objects pass through.
+            cached
+                .as_ref()
+                .is_some_and(|(_, owner_actor)| owner_actor == &actor)
+        }
+        _ => false,
+    };
+    if !applies {
+        return Ok(false);
+    }
+    core.dispatcher
+        .enqueue(JobKind::CollectionInbound, json!({ "activity": raw }))
+        .await?;
+    Ok(true)
 }
 
 /// `Add`/`Remove`/`Block` — recorded as a generic interaction with the

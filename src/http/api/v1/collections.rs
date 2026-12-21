@@ -1082,10 +1082,13 @@ pub async fn remote_follow(
     // cannot dereference those documents, so only `pull` (or a first-time
     // public document) requires the network fetch.
     let cached = store::get_by_uri(&state.db, &uri).await?;
+    // A fetch settles boost-pending items, so a subscribe-time pull
+    // does not leave a pending boost waiting for the next refresh.
+    let post_ctx = PostContext::new(&state);
     let remote = match (transport, cached) {
-        ("pull", _) => ingest::fetch_remote_collection(ap, &uri).await?,
+        ("pull", _) => ingest::fetch_remote_collection(ap, Some(&post_ctx), &uri).await?,
         (_, Some(cached)) => cached,
-        (_, None) => ingest::fetch_remote_collection(ap, &uri).await?,
+        (_, None) => ingest::fetch_remote_collection(ap, Some(&post_ctx), &uri).await?,
     };
     follows::subscribe(
         &state,
@@ -1147,6 +1150,12 @@ pub async fn remote_refresh(
     let uri = param(&params, "uri")
         .ok_or_else(|| Error::Validation("uri is required".into()))?
         .to_string();
+    let valid_remote_url = url::Url::parse(&uri)
+        .ok()
+        .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+    if !valid_remote_url {
+        return Err(Error::Validation("invalid remote collection uri".into()));
+    }
     let ap = state
         .ap
         .as_ref()
@@ -1156,7 +1165,8 @@ pub async fn remote_refresh(
             "local collections cannot be cached as remote collections".into(),
         ));
     }
-    let remote = ingest::fetch_remote_collection(ap, &uri).await?;
+    let post_ctx = PostContext::new(&state);
+    let remote = ingest::fetch_remote_collection(ap, Some(&post_ctx), &uri).await?;
     Ok(Json(
         remote_entity(&state, &remote, Some(auth.account_id)).await?,
     ))

@@ -141,11 +141,31 @@ pub async fn reject(state: &AppState, target_id: i64, requester_id: i64) -> Resu
         .await
         .map_err(crate::Error::Federation)?;
     } else {
-        sqlx::query("DELETE FROM follow_requests WHERE account_id = $1 AND target_account_id = $2")
+        let mut tx = state.db.begin().await?;
+        let collection_only: Option<bool> = sqlx::query_scalar(
+            "DELETE FROM follow_requests WHERE account_id = $1 AND target_account_id = $2 \
+             RETURNING collection_only",
+        )
+        .bind(requester_id)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if collection_only.unwrap_or(false) {
+            // Actor-transport subscriptions depend on this owner-edge
+            // becoming active. Once the edge is rejected they can never
+            // deliver, so keeping them would misreport a dead subscription.
+            sqlx::query(
+                "DELETE FROM collection_follows cf USING collections c \
+                 WHERE cf.collection_id = c.id \
+                   AND cf.account_id = $1 AND c.account_id = $2 \
+                   AND cf.transport = 'actor'",
+            )
             .bind(requester_id)
             .bind(target_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
+        }
+        tx.commit().await?;
     }
     Ok(())
 }

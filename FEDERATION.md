@@ -252,7 +252,11 @@ A collection is served as an `OrderedCollection` at
 `curation` (only `closed` in v1) and `first`/`last` page links. Pages
 (`?page=N`, 20 items) are `OrderedCollectionPage` documents whose
 `orderedItems` are status URI strings — never embedded objects — so
-receivers always dereference posts from their origin. Extension terms
+receivers always dereference posts from their origin. Lifecycle
+`Create`/`Update` activities additionally embed up to 200 item URIs as
+inline `orderedItems`; that bounded copy is the replication artifact
+for rate-limited add bursts, while ordinary HTTP dereferencing remains
+paged. Extension terms
 live in the `https://w3id.org/yonder/ns#` namespace (prefix `yonder`):
 `curation`, `collectionVisibility`, `collections` and
 `sourceCollections`. The actor document advertises
@@ -284,8 +288,10 @@ goes to exactly the ledger inboxes of that item, after which those
 rows are cleared. `Add` is rate-limited: beyond 10 distinct posts per
 collection per minute the burst is folded into one debounced `Update`
 of the collection document 60 seconds later (ledger rows are still
-recorded, so a later narrowing is exact). `Remove` is never
-rate-limited.
+recorded, so a later narrowing is exact). That document carries the
+bounded inline item list described above, so Yonder receivers can
+materialize folded adds without needing to re-fetch a possibly
+followers-only document. `Remove` is never rate-limited.
 
 ### Receive rules
 
@@ -347,11 +353,17 @@ location once the remote server republishes it.
 A verified inbound `Add` creates a plain `Announce` boost for every
 local account with a matching accepted Tier-A or Tier-B subscription,
 provided the added target is `public`/`unlisted` and the subscriber
-can load it. A plain owner follow never auto-boosts. The boost status
-entity carries a `yonder.collections` annotation (`[{id|uri, title}]`)
-naming the source collection while the viewer may access it, and the
-item is cached against the remote collection. Collection `Update`s
-never create boosts.
+can load it. A plain owner follow never auto-boosts. When a pushed
+collection `Create`/`Update` carries inline items, items that join the
+membership are boosted the same way — this is how adds folded by the
+burst limit catch up. An item boosts once its status is local, and only
+items that joined through a pushed document are eligible: items already
+cached (by a pull or an earlier push) are not boosted, and a retried or
+replayed revision does not rewrite membership, so an owner `Remove`
+made in between stays effective. Pull refreshes never create boosts. The boost
+status entity carries a `yonder.collections` annotation
+(`[{id|uri, title}]`) naming the source collection while the viewer
+may access it, and the item is cached against the remote collection.
 
 ### `canCollect` (FEP-400e)
 

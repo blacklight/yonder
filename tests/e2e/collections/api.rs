@@ -24,6 +24,7 @@ use yonder::{
     jobs::queue,
 };
 
+use super::{collection_doc, collection_page, seed_pull_owner, serve_docs};
 use crate::harness;
 
 const BASE: &str = "http://127.0.0.1:4000";
@@ -1435,6 +1436,98 @@ async fn remote_follow_validates_input() {
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_refresh_validates_and_refreshes_without_subscribing() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let token = register(&env.app, "refreshuser", "refresh@example.com").await;
+    let account = account_id(&env.state.db, "refreshuser").await;
+    let path = "/api/v1/yonder/remote-collections/refresh";
+
+    let (code, _, body) = request(&env.app, "POST", path, Some(&token), Some(json!({}))).await;
+    assert_eq!(
+        code,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "missing uri: {body}"
+    );
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        path,
+        Some(&token),
+        Some(json!({"uri": "not-a-url"})),
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "malformed uri: {body}"
+    );
+    let local_uri = format!("{BASE}/ap/users/refreshuser/collections/1");
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        path,
+        Some(&token),
+        Some(json!({"uri": local_uri})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "local uri: {body}");
+
+    let empty_origin = serve_docs(|_| vec![]).await;
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        path,
+        Some(&token),
+        Some(json!({"uri": format!("{empty_origin}/collections/missing")})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "unknown uri: {body}");
+
+    let base = serve_docs(|base| {
+        vec![
+            ("/collections/picks", collection_doc(base, 0)),
+            (
+                "/collections/picks/pages/1",
+                collection_page(base, 1, vec![], false),
+            ),
+        ]
+    })
+    .await;
+    seed_pull_owner(&env.state.db, &base).await;
+    let uri = format!("{base}/collections/picks");
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        path,
+        Some(&token),
+        Some(json!({"uri": uri})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "refresh: {body}");
+    assert_eq!(body["title"], json!("Picks"));
+    assert_eq!(body["uri"], json!(uri));
+    assert!(body["last_fetched_at"].as_str().is_some(), "{body}");
+
+    let row = store::get_by_uri(&env.state.db, body["uri"].as_str().unwrap())
+        .await
+        .unwrap()
+        .expect("refreshed collection cached");
+    assert!(row.fetched_at.is_some());
+    let subscriptions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM collection_follows          WHERE account_id = $1 AND remote_collection_id = $2",
+    )
+    .bind(account)
+    .bind(row.id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(subscriptions, 0, "refresh must not create a subscription");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

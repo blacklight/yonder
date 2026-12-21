@@ -265,7 +265,7 @@ async function submitForm() {
   formStatusIds.value = [];
   const body = {
     title: form.value.title.trim(),
-    description: form.value.description.trim() || null,
+    description: form.value.description.trim(),
     visibility: form.value.visibility,
     sensitive: form.value.sensitive,
   };

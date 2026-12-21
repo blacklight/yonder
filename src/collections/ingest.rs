@@ -11,7 +11,7 @@
 //! Inbound processing runs in `CollectionInbound` jobs: the
 //! synchronous `on_activity` hook only verifies and enqueues.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -25,13 +25,15 @@ use crate::{
     Error, Result,
 };
 
-use super::model::{CollectionRef, RemoteCollectionItemRow, RemoteCollectionRow};
+use super::model::{
+    CollectionRef, RemoteCollectionItemRow, RemoteCollectionRow, REPLICATION_ITEM_CAP,
+};
 use super::store::RemoteCollectionUpsert;
 
 /// Page-walk cap: at most this many `first`/`next` hops per pull.
 const MAX_PAGES: usize = 10;
 /// Item cap: at most this many items materialize per collection.
-const MAX_ITEMS: usize = 200;
+const MAX_ITEMS: usize = REPLICATION_ITEM_CAP;
 /// Per-author cap: at most this many items sharing one item host and
 /// `attributedTo` key (string items key on the host alone).
 const MAX_PER_ACTOR: usize = 100;
@@ -225,6 +227,16 @@ fn item_entries(container: &Value) -> Vec<ItemEntry> {
     Vec::new()
 }
 
+/// The capped inline membership of a pushed lifecycle document, when
+/// the document actually carries a list. Absent `orderedItems` means a
+/// metadata-only document and must not erase the cached membership.
+fn inline_item_uris(container: &Value) -> Option<Vec<String>> {
+    let has_list = ["orderedItems", "items"]
+        .iter()
+        .any(|key| matches!(container.get(key), Some(Value::Array(_))));
+    has_list.then(|| apply_item_caps(item_entries(container)))
+}
+
 /// The hard pull caps, applied in document order: dedupe, at most
 /// [`MAX_PER_ACTOR`] entries per author key, at most [`MAX_ITEMS`]
 /// overall.
@@ -306,6 +318,71 @@ async fn fetch_doc(ap: &ApContext, url: &str) -> Result<Value> {
     }
 }
 
+/// Best-effort status fetch: a failed enqueue leaves the item unresolved,
+/// and the next delivery or pending retry enqueues it again.
+async fn enqueue_status_fetch(ap: &ApContext, item_uri: &str) {
+    if let Err(e) = ap
+        .core
+        .dispatcher
+        .enqueue(JobKind::RemoteStatusFetch, json!({"uri": item_uri}))
+        .await
+    {
+        tracing::debug!(uri = %item_uri, error = %e, "collection status fetch enqueue failed");
+    }
+}
+
+/// Link the ordered item URIs that are already materialized locally.
+/// Unknown URIs are fetched only when `fetch_missing` is set: pull ingest
+/// always fetches, pushed membership only for subscribed collections.
+async fn link_item_parts(
+    ap: &ApContext,
+    uris: Vec<String>,
+    fetch_missing: bool,
+) -> Result<Vec<(Option<i64>, String, usize)>> {
+    let mut parts = Vec::with_capacity(uris.len());
+    for (position, item_uri) in uris.into_iter().enumerate() {
+        let status = posts::load_by_uri_or_url(&ap.core.db, &item_uri).await?;
+        if status.is_none() && fetch_missing {
+            enqueue_status_fetch(ap, &item_uri).await;
+        }
+        parts.push((status.map(|status| status.id), item_uri, position));
+    }
+    Ok(parts)
+}
+
+/// Settle boost-pending items after a membership write: link statuses
+/// that materialized, boost pending ones for accepted subscribers and
+/// clear their flags. Returns whether any pending item is still
+/// unresolved. `None` skips settlement — callers without a
+/// `PostContext` (test seams) neither boost nor fetch for pending items.
+async fn settle_pending_boosts(
+    boosts: Option<&PostContext>,
+    ap: &ApContext,
+    uri: &str,
+    remote_id: i64,
+) -> Result<bool> {
+    let Some(post_ctx) = boosts else {
+        return Ok(false);
+    };
+    store::heal_item_links(&post_ctx.db, remote_id).await?;
+    let mut unresolved = false;
+    for item in store::boost_pending_items(&post_ctx.db, remote_id).await? {
+        let Some(status_id) = item.status_id else {
+            enqueue_status_fetch(ap, &item.remote_status_uri).await;
+            unresolved = true;
+            continue;
+        };
+        follows::boost_matching_subscribers(
+            post_ctx,
+            &CollectionRef::Remote(uri.to_string()),
+            status_id,
+        )
+        .await?;
+        store::clear_boost_pending(&post_ctx.db, remote_id, Some(status_id)).await?;
+    }
+    Ok(unresolved)
+}
+
 /// Fetch, validate and cache a remote collection document by URI.
 ///
 /// Pages are followed for at most [`MAX_PAGES`] hops; the item list is
@@ -313,8 +390,13 @@ async fn fetch_doc(ap: &ApContext, url: &str) -> Result<Value> {
 /// `RemoteStatusFetch`; known ones link their `status_id` immediately.
 /// When the item hash is unchanged the item replacement and fetch
 /// fan-out are skipped — a cheap relink still heals rows whose status
-/// arrived since the last pull.
-pub async fn fetch_remote_collection(ap: &ApContext, uri: &str) -> Result<RemoteCollectionRow> {
+/// arrived since the last pull. `boosts` settles boost-pending items
+/// on both paths, so a pending boost is not lost when pushes stop.
+pub async fn fetch_remote_collection(
+    ap: &ApContext,
+    boosts: Option<&PostContext>,
+    uri: &str,
+) -> Result<RemoteCollectionRow> {
     let doc = fetch_doc(ap, uri).await?;
     let parsed = validate_collection_document(&doc, uri)?;
 
@@ -384,15 +466,8 @@ pub async fn fetch_remote_collection(ap: &ApContext, uri: &str) -> Result<Remote
         // Heal rows whose status materialized since the last pull;
         // replacement and the fetch fan-out are redundant when the
         // document didn't change.
-        sqlx::query(
-            "UPDATE remote_collection_items rci SET status_id = s.id \
-             FROM statuses s \
-             WHERE rci.remote_collection_id = $1 AND rci.status_id IS NULL \
-               AND (s.uri = rci.remote_status_uri OR s.url = rci.remote_status_uri)",
-        )
-        .bind(row.id)
-        .execute(db)
-        .await?;
+        store::heal_item_links(db, row.id).await?;
+        settle_pending_boosts(boosts, ap, uri, row.id).await?;
         return Ok(row);
     }
 
@@ -400,21 +475,7 @@ pub async fn fetch_remote_collection(ap: &ApContext, uri: &str) -> Result<Remote
     // must commit with the hash in one transaction. `position` is the
     // document order and does not depend on the parent id, so fill the
     // parent id after the upsert inside the store transaction.
-    let mut item_parts = Vec::with_capacity(uris.len());
-    for (position, item_uri) in uris.iter().enumerate() {
-        let status = posts::load_by_uri_or_url(db, item_uri).await?;
-        if status.is_none() {
-            if let Err(e) = ap
-                .core
-                .dispatcher
-                .enqueue(JobKind::RemoteStatusFetch, json!({"uri": item_uri}))
-                .await
-            {
-                tracing::debug!(uri = %item_uri, error = %e, "collection status fetch enqueue failed");
-            }
-        }
-        item_parts.push((status.map(|s| s.id), item_uri.clone(), position));
-    }
+    let item_parts = link_item_parts(ap, uris, true).await?;
     let existing_id = existing.as_ref().map(|row| row.id);
     let mut items = Vec::with_capacity(item_parts.len());
     for (status_id, item_uri, position) in item_parts {
@@ -423,9 +484,12 @@ pub async fn fetch_remote_collection(ap: &ApContext, uri: &str) -> Result<Remote
             status_id,
             remote_status_uri: item_uri,
             position: i32::try_from(position).unwrap_or(i32::MAX),
+            boost_pending: false,
         });
     }
-    store::replace_remote_document(db, &upsert, &items).await
+    let row = store::replace_remote_document(db, &upsert, &items).await?;
+    settle_pending_boosts(boosts, ap, uri, row.id).await?;
+    Ok(row)
 }
 
 /// Verified inbound collection activity (`Add`/`Remove`/`Update`).
@@ -594,8 +658,10 @@ impl InboundJob {
     }
 
     /// Collection `Create`/`Update`: cache or refresh the document
-    /// metadata. Item membership only changes through `Add`/`Remove`
-    /// or pull ingest — never boosts.
+    /// metadata. A pushed Yonder document carries a bounded inline
+    /// membership list precisely so rate-limited add bursts replicate;
+    /// absent item lists remain metadata-only, while a present list is
+    /// authoritative and replaces the cached membership.
     async fn handle_upsert(
         &self,
         ctx: &JobContext,
@@ -636,40 +702,115 @@ impl InboundJob {
                 return Ok(());
             }
         }
+
+        // A snapshot older than the cached revision is a delayed or
+        // reordered delivery and must not roll membership back.
+        let doc_updated = object.get("updated").and_then(pubby_sdk::model::parse_dt);
+        let known_updated = existing.as_ref().and_then(|row| row.remote_updated);
+        if matches!((doc_updated, known_updated), (Some(doc), Some(known)) if doc < known) {
+            tracing::debug!(uri = %uri, "collection upsert older than cached revision dropped");
+            return Ok(());
+        }
+        let inline_uris = inline_item_uris(&object);
+        let inline_hash = inline_uris.as_deref().map(items_hash);
+        // A retry or redelivery of a revision already applied must not
+        // rewrite membership: that would undo an owner `Remove` made since.
+        let replayed =
+            existing
+                .as_ref()
+                .is_some_and(|row| match (doc_updated, row.remote_updated) {
+                    (Some(doc), Some(known)) => doc == known,
+                    _ => inline_hash.is_some() && row.remote_hash == inline_hash,
+                });
+        let followed = match &existing {
+            Some(row) => store::remote_collection_followed(&ctx.db, row.id).await?,
+            None => false,
+        };
+        let subscribed = match &existing {
+            Some(row) => !store::accepted_remote_subscribers(&ctx.db, row.id)
+                .await?
+                .is_empty(),
+            None => false,
+        };
+
         let owner_id = crate::posts::remote::ensure_account(&ap.core, &attributed_to).await?;
         let visibility_hint = visibility_hint(&object, Some(activity), "followers_only");
-        store::remote_collection_upsert(
-            &ctx.db,
-            &RemoteCollectionUpsert {
-                uri,
-                owner_account_id: owner_id,
-                doc_type: doc_type.to_string(),
-                title: object
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                summary: object
-                    .get("summary")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                sensitive: object
-                    .get("sensitive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                visibility_hint,
-                total_items: object
-                    .get("totalItems")
-                    .and_then(Value::as_i64)
-                    .map(|n| n.clamp(0, i64::from(i32::MAX)) as i32),
-                etag: existing.as_ref().and_then(|row| row.etag.clone()),
-                remote_updated: object
-                    .get("updated")
-                    .and_then(pubby_sdk::model::parse_dt)
-                    .or_else(|| existing.as_ref().and_then(|row| row.remote_updated)),
-                remote_hash: existing.as_ref().and_then(|row| row.remote_hash.clone()),
-            },
-        )
-        .await?;
+        let mut upsert = RemoteCollectionUpsert {
+            uri: uri.clone(),
+            owner_account_id: owner_id,
+            doc_type: doc_type.to_string(),
+            title: object
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            summary: object
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            sensitive: object
+                .get("sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            visibility_hint,
+            total_items: object
+                .get("totalItems")
+                .and_then(Value::as_i64)
+                .map(|n| n.clamp(0, i64::from(i32::MAX)) as i32),
+            etag: existing.as_ref().and_then(|row| row.etag.clone()),
+            remote_updated: object
+                .get("updated")
+                .and_then(pubby_sdk::model::parse_dt)
+                .or_else(|| existing.as_ref().and_then(|row| row.remote_updated)),
+            remote_hash: existing.as_ref().and_then(|row| row.remote_hash.clone()),
+        };
+
+        let row = match inline_uris {
+            Some(uris) if !replayed => {
+                upsert.remote_hash = inline_hash;
+                // Only items that join the membership owe a boost: adds
+                // already cached (pulled, or earlier pushes) do not.
+                let previous: HashSet<String> = match &existing {
+                    Some(row) => store::remote_items(&ctx.db, row.id)
+                        .await?
+                        .into_iter()
+                        .map(|item| item.remote_status_uri)
+                        .collect(),
+                    None => HashSet::new(),
+                };
+                let existing_id = existing.as_ref().map(|row| row.id);
+                let mut items = Vec::new();
+                for (status_id, remote_status_uri, position) in
+                    link_item_parts(ap, uris, followed).await?
+                {
+                    items.push(RemoteCollectionItemRow {
+                        remote_collection_id: existing_id.unwrap_or(0),
+                        status_id,
+                        boost_pending: subscribed && !previous.contains(&remote_status_uri),
+                        remote_status_uri,
+                        position: i32::try_from(position).unwrap_or(i32::MAX),
+                    });
+                }
+                store::replace_remote_document(&ctx.db, &upsert, &items).await?
+            }
+            _ => store::remote_collection_upsert(&ctx.db, &upsert).await?,
+        };
+
+        if !subscribed {
+            store::clear_boost_pending(&ctx.db, row.id, None).await?;
+            return Ok(());
+        }
+        // Inline membership is how folded `Add`s reach a Yonder subscriber.
+        // A pending item boosts once its status is local, and only pending
+        // items are retried, so backlog never boosts.
+        let post_ctx = PostContext::from_job(ctx, Some(ap.clone()));
+        let unresolved = settle_pending_boosts(Some(&post_ctx), ap, &uri, row.id).await?;
+        if unresolved {
+            // Match the `Add` path: the item rows are committed, but the
+            // job retries until the pending statuses land.
+            return Err(Error::Internal(format!(
+                "collection inline items not yet materialized: {uri}"
+            )));
+        }
         Ok(())
     }
 
@@ -807,7 +948,10 @@ impl PullRefreshJob {
         if attempt == 0 && fresh {
             return Ok(());
         }
-        match fetch_remote_collection(ap, &uri).await {
+        // A pull refresh settles boost-pending items too: otherwise a
+        // pending boost waits for a pushed document that may never come.
+        let post_ctx = PostContext::from_job(ctx, Some(ap.clone()));
+        match fetch_remote_collection(ap, Some(&post_ctx), &uri).await {
             Ok(_) => Ok(()),
             Err(e) => {
                 if attempt + 1 < MAX_ATTEMPTS {

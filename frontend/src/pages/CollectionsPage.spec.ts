@@ -190,6 +190,37 @@ describe("CollectionsPage", () => {
     wrapper.unmount();
   });
 
+  it("sends an empty string when clearing a description", async () => {
+    vi.mocked(listCollections).mockImplementation((following = false) =>
+      Promise.resolve(
+        following ? [] : [collection({ description: "Existing notes" })],
+      ),
+    );
+    vi.mocked(updateCollection).mockResolvedValue(collection());
+    const { wrapper } = await openPage();
+    const edit = wrapper.findAll("button").find((b) => b.text() === "Edit")!;
+    await edit.trigger("click");
+    await flushPromises();
+
+    const inputs = document.body.querySelectorAll<HTMLInputElement>(
+      "[data-testid='collection-form'] input",
+    );
+    expect(inputs.length).toBeGreaterThanOrEqual(2);
+    inputs[1].value = "";
+    inputs[1].dispatchEvent(new Event("input"));
+    document
+      .querySelector<HTMLFormElement>("[data-testid='collection-form']")!
+      .dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushPromises();
+
+    expect(updateCollection).toHaveBeenCalledWith(
+      "11",
+      expect.objectContaining({ description: "" }),
+    );
+    expect(wrapper.text()).not.toContain("Existing notes");
+    wrapper.unmount();
+  });
+
   it("treats local to followers-only as federation widening", async () => {
     vi.mocked(listCollections).mockImplementation((following = false) =>
       Promise.resolve(following ? [] : [collection({ visibility: "local" })]),

@@ -595,6 +595,79 @@ async fn remote_tier_b_accept_preserves_collection_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_tier_b_reject_removes_inert_collection_subscription() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let owner_token = register(&env.app, "lockedowner", "lockedowner@example.com").await;
+    register(&env.app, "localsub", "localsub@example.com").await;
+    let owner_id = account_id(&env.state.db, "lockedowner").await;
+    let subscriber_id = account_id(&env.state.db, "localsub").await;
+    sqlx::query("UPDATE accounts SET locked = true WHERE id = $1")
+        .bind(owner_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let collection = store::create(
+        &env.state.db,
+        owner_id,
+        "locked picks",
+        None,
+        "followers_only",
+        "closed",
+        false,
+    )
+    .await
+    .unwrap();
+    let target = CollectionRef::Local(collection.id);
+
+    collection_follows::subscribe(&env.state, subscriber_id, target.clone(), "actor")
+        .await
+        .unwrap();
+    assert!(store::follow_for(&env.state.db, subscriber_id, &target)
+        .await
+        .unwrap()
+        .is_some());
+    let pending_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follow_requests          WHERE account_id = $1 AND target_account_id = $2 AND collection_only)",
+    )
+    .bind(subscriber_id)
+    .bind(owner_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(pending_exists);
+
+    let (code, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/follow_requests/{subscriber_id}/reject"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    assert!(
+        store::follow_for(&env.state.db, subscriber_id, &target)
+            .await
+            .unwrap()
+            .is_none(),
+        "a rejected collection-only owner edge cannot leave a dead actor subscription"
+    );
+    let edge_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follow_requests          WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(subscriber_id)
+    .bind(owner_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!edge_exists);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_tier_b_reject_removes_inert_collection_subscription() {
     let _permit = harness::acquire().await;
     let Some(env) = test_env(true).await else {

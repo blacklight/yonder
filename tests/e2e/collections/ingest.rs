@@ -8,8 +8,7 @@ use std::sync::Arc;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
-    routing::get,
-    Json, Router,
+    Router,
 };
 use redis::AsyncCommands;
 use serde_json::{json, Value};
@@ -25,10 +24,11 @@ use yonder::{
     config::{Config, RateLimit},
     http::{build_router, AppState},
     jobs::{queue, JobContext, JobEnvelope, JobHandler, JobKind},
-    posts::{self, StatusRow},
+    posts::{self, PostContext, StatusRow},
     social,
 };
 
+use super::{collection_doc, collection_page, seed_pull_owner, serve_docs, spread_items};
 use crate::harness;
 
 const BASE: &str = "http://127.0.0.1:4000";
@@ -854,87 +854,6 @@ async fn inbound_author_remove_withdraws_local_item_non_author_ignored() {
     );
 }
 
-/// A mock remote instance: serves the JSON documents `docs` maps on
-/// an ephemeral loopback port for the lifetime of the test.
-async fn serve_docs(build: impl FnOnce(&str) -> Vec<(&'static str, Value)>) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let mut app = Router::new();
-    for (path, doc) in build(&base) {
-        app = app.route(
-            path,
-            get(move || {
-                let doc = doc.clone();
-                async move { Json(doc) }
-            }),
-        );
-    }
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
-}
-
-fn collection_doc(base: &str, total_items: usize) -> Value {
-    json!({
-        "@context": "https://www.w3.org/ns/activitystreams",
-        "id": format!("{base}/collections/picks"),
-        "type": "OrderedCollection",
-        "attributedTo": format!("{base}/users/owner"),
-        "name": "Picks",
-        "to": ["https://www.w3.org/ns/activitystreams#Public"],
-        "totalItems": total_items,
-        "first": format!("{base}/collections/picks/pages/1"),
-    })
-}
-
-fn collection_page(base: &str, page: usize, items: Vec<String>, next: bool) -> Value {
-    let mut doc = json!({
-        "id": format!("{base}/collections/picks/pages/{page}"),
-        "type": "OrderedCollectionPage",
-        "partOf": format!("{base}/collections/picks"),
-        "orderedItems": items,
-    });
-    if next {
-        doc["next"] = json!(format!("{base}/collections/picks/pages/{}", page + 1));
-    }
-    doc
-}
-
-/// Items spread across three hosts so the per-author cap (100 per
-/// host for string items) does not fire before the total cap.
-fn spread_items(start: usize, count: usize) -> Vec<String> {
-    (start..start + count)
-        .map(|n| format!("https://h{}.example/objects/{}", n % 3, n))
-        .collect()
-}
-
-async fn seed_pull_owner(db: &PgPool, base: &str) -> i64 {
-    let actor_id = format!("{base}/users/owner");
-    let inbox = format!("{actor_id}/inbox");
-    // Several isolated document servers can exist in one test database;
-    // their owners share the fixed remote domain, so key the username on
-    // the ephemeral port rather than colliding on `(username, domain)`.
-    let username = format!("pullowner{}", base.rsplit(':').next().unwrap_or("x"));
-    sqlx::query_scalar(
-        "INSERT INTO accounts \
-             (domain, username, actor_id, url, inbox, actor_data) \
-         VALUES ('remote.example', $3, $1, $1, $2, $4) \
-         ON CONFLICT (actor_id) DO UPDATE SET actor_id = EXCLUDED.actor_id \
-         RETURNING id",
-    )
-    .bind(&actor_id)
-    .bind(&inbox)
-    .bind(&username)
-    .bind(json!({
-        "id": actor_id,
-        "type": "Person",
-        "preferredUsername": username,
-        "inbox": inbox,
-    }))
-    .fetch_one(db)
-    .await
-    .unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     let _permit = harness::acquire().await;
@@ -964,7 +883,7 @@ async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     let ap = env.state.ap.clone().unwrap();
     let uri = format!("{base}/collections/picks");
 
-    let row = fetch_remote_collection(&ap, &uri).await.unwrap();
+    let row = fetch_remote_collection(&ap, None, &uri).await.unwrap();
     assert_eq!(row.title.as_deref(), Some("Picks"));
     assert_eq!(row.total_items, Some(270));
     let items = store::remote_items(&env.state.db, row.id).await.unwrap();
@@ -984,7 +903,7 @@ async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     .execute(&env.state.db)
     .await
     .unwrap();
-    let row = fetch_remote_collection(&ap, &uri).await.unwrap();
+    let row = fetch_remote_collection(&ap, None, &uri).await.unwrap();
     let items = store::remote_items(&env.state.db, row.id).await.unwrap();
     assert_eq!(
         items.len(),
@@ -1013,7 +932,7 @@ async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     })
     .await;
     seed_pull_owner(&env.state.db, &object_first).await;
-    let row = fetch_remote_collection(&ap, &format!("{object_first}/collections/picks"))
+    let row = fetch_remote_collection(&ap, None, &format!("{object_first}/collections/picks"))
         .await
         .unwrap();
     let items = store::remote_items(&env.state.db, row.id).await.unwrap();
@@ -1030,7 +949,7 @@ async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     .await;
     seed_pull_owner(&env.state.db, &foreign_page).await;
     assert!(
-        fetch_remote_collection(&ap, &format!("{foreign_page}/collections/picks"))
+        fetch_remote_collection(&ap, None, &format!("{foreign_page}/collections/picks"))
             .await
             .is_err()
     );
@@ -1043,7 +962,7 @@ async fn pull_ingest_walks_pages_within_caps_and_skips_unchanged_hash() {
     })
     .await;
     assert!(
-        fetch_remote_collection(&ap, &format!("{evil}/collections/evil"))
+        fetch_remote_collection(&ap, None, &format!("{evil}/collections/evil"))
             .await
             .is_err()
     );
@@ -1081,7 +1000,7 @@ async fn collection_item_references_match_status_url_forms() {
     .await;
     seed_pull_owner(&env.state.db, &base).await;
     let ap = env.state.ap.clone().unwrap();
-    let pulled = fetch_remote_collection(&ap, &format!("{base}/collections/picks"))
+    let pulled = fetch_remote_collection(&ap, None, &format!("{base}/collections/picks"))
         .await
         .unwrap();
     let items = store::remote_items(&env.state.db, pulled.id).await.unwrap();
@@ -1149,6 +1068,210 @@ async fn collection_item_references_match_status_url_forms() {
         "the canonical-id Remove must match the item stored under its URL form"
     );
     assert_ne!(canonical_uri, stored_uri);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_update_inline_items_materialize_and_boost_folded_adds() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "subscriber", "subscriber@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "subscriber").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "foldowner").await;
+    let (remote_id, collection_uri) =
+        insert_remote_collection(&env.state.db, owner_id, "folded", "OrderedCollection").await;
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut item_uris = Vec::new();
+    let mut status_ids = Vec::new();
+    for index in 0..12 {
+        let status = insert_remote_status(
+            &env.state.db,
+            owner_id,
+            "public",
+            &format!("folded-{index}"),
+        )
+        .await;
+        item_uris.push(status.uri.clone().unwrap());
+        status_ids.push(status.id);
+    }
+
+    run_incoming(
+        &env.state,
+        "subscriber",
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": "https://remote.example/activities/update-folded-collection",
+            "type": "Update",
+            "actor": owner_actor,
+            "object": {
+                "id": collection_uri,
+                "type": "OrderedCollection",
+                "attributedTo": owner_actor,
+                "name": "Folded adds",
+                "to": [pubby_sdk::AS_PUBLIC],
+                "totalItems": 12,
+                "orderedItems": item_uris.clone(),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    let items = store::remote_items(&env.state.db, remote_id).await.unwrap();
+    assert_eq!(items.len(), 12);
+    assert!(items.iter().all(|item| item.status_id.is_some()));
+    let boosted: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT reblog_of_id) FROM statuses          WHERE account_id = $1 AND reblog_of_id = ANY($2) AND NOT tombstone",
+    )
+    .bind(subscriber_id)
+    .bind(&status_ids)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(boosted, 12);
+    let annotated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM status_collection_refs scr          JOIN statuses boost ON boost.id = scr.status_id          WHERE boost.account_id = $1 AND scr.remote_collection_id = $2",
+    )
+    .bind(subscriber_id)
+    .bind(remote_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(annotated, 12);
+
+    // Replaying the same membership with new metadata must not reflood
+    // subscriber home timelines; only previously unseen materializations boost.
+    run_incoming(
+        &env.state,
+        "subscriber",
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": "https://remote.example/activities/update-folded-collection-metadata",
+            "type": "Update",
+            "actor": owner_actor,
+            "object": {
+                "id": collection_uri,
+                "type": "OrderedCollection",
+                "attributedTo": owner_actor,
+                "name": "Folded adds renamed",
+                "to": [pubby_sdk::AS_PUBLIC],
+                "totalItems": 12,
+                "orderedItems": item_uris,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+    let boosted_after_replay: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT reblog_of_id) FROM statuses          WHERE account_id = $1 AND reblog_of_id = ANY($2) AND NOT tombstone",
+    )
+    .bind(subscriber_id)
+    .bind(&status_ids)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(boosted_after_replay, 12);
+    let row = store::get_by_uri(&env.state.db, &collection_uri)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.title.as_deref(), Some("Folded adds renamed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lifecycle_update_retries_until_inline_items_materialize() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "retrysub", "retrysub@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "retrysub").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "retryowner").await;
+    let (remote_id, collection_uri) =
+        insert_remote_collection(&env.state.db, owner_id, "retry-picks", "OrderedCollection").await;
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+    let item_uri = "https://remote.example/objects/late";
+
+    run_incoming(
+        &env.state,
+        "retrysub",
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": "https://remote.example/activities/update-retry-picks",
+            "type": "Update",
+            "actor": owner_actor,
+            "object": {
+                "id": collection_uri,
+                "type": "OrderedCollection",
+                "attributedTo": owner_actor,
+                "name": "Retry picks",
+                "to": [pubby_sdk::AS_PUBLIC],
+                "totalItems": 1,
+                "orderedItems": [item_uri],
+            },
+        }),
+    )
+    .await;
+    let jobs = drain_queue(&env, "federation").await;
+    let inbound: Vec<_> = jobs
+        .into_iter()
+        .filter(|job| job.kind == JobKind::CollectionInbound)
+        .collect();
+    assert_eq!(inbound.len(), 1);
+    let first = InboundJob::new(env.state.ap.clone())
+        .run(&job_ctx(&env.state), &inbound[0].payload)
+        .await;
+    assert!(
+        first.is_err(),
+        "an unresolved inline item must keep the job retryable"
+    );
+    let cached_status: Option<i64> = sqlx::query_scalar(
+        "SELECT status_id FROM remote_collection_items          WHERE remote_collection_id = $1 AND remote_status_uri = $2",
+    )
+    .bind(remote_id)
+    .bind(item_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(cached_status, None, "the item row itself is committed");
+
+    // Once the fetch has landed, retrying the same job payload links the
+    // committed row and emits the subscriber boost exactly then.
+    let late = insert_remote_status(&env.state.db, owner_id, "public", "late").await;
+    InboundJob::new(env.state.ap.clone())
+        .run(&job_ctx(&env.state), &inbound[0].payload)
+        .await
+        .unwrap();
+    let linked_status: Option<i64> = sqlx::query_scalar(
+        "SELECT status_id FROM remote_collection_items          WHERE remote_collection_id = $1 AND remote_status_uri = $2",
+    )
+    .bind(remote_id)
+    .bind(item_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(linked_status, Some(late.id));
+    assert!(boost_of(&env.state.db, subscriber_id, late.id)
+        .await
+        .is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1477,4 +1600,458 @@ async fn postcollection_lifecycle_is_ignored_while_pixelfed_push_is_disabled() {
             .await
             .unwrap();
     assert_eq!(title.as_deref(), Some("pix"));
+}
+
+fn inline_update(
+    id: &str,
+    owner_actor: &str,
+    collection_uri: &str,
+    updated: &str,
+    items: &[&str],
+) -> Value {
+    json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": id,
+        "type": "Update",
+        "actor": owner_actor,
+        "object": {
+            "id": collection_uri,
+            "type": "OrderedCollection",
+            "attributedTo": owner_actor,
+            "name": "Picks",
+            "updated": updated,
+            "to": [pubby_sdk::AS_PUBLIC],
+            "totalItems": items.len(),
+            "orderedItems": items,
+        },
+    })
+}
+
+async fn collection_item_uris(db: &PgPool, remote_id: i64) -> Vec<String> {
+    store::remote_items(db, remote_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.remote_status_uri)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_cached_backlog_is_not_boosted_by_a_later_update() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "backlogsub", "backlogsub@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "backlogsub").await;
+    let backlog_item = "https://remote.example/objects/backlog-1";
+    let base = serve_docs(|base| {
+        vec![(
+            "/collections/backlog",
+            json!({
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": format!("{base}/collections/backlog"),
+                "type": "OrderedCollection",
+                "attributedTo": format!("{base}/users/owner"),
+                "name": "Backlog",
+                "updated": "2026-01-01T00:00:00Z",
+                "to": [pubby_sdk::AS_PUBLIC],
+                "totalItems": 1,
+                "orderedItems": [backlog_item],
+            }),
+        )]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let owner_actor = format!("{base}/users/owner");
+    let uri = format!("{base}/collections/backlog");
+    let ap = env.state.ap.clone().unwrap();
+    // Pull while the backlog item is still unknown, as a new subscription does.
+    let row = fetch_remote_collection(&ap, None, &uri).await.unwrap();
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+    let backlog = insert_remote_status(&env.state.db, owner_id, "public", "backlog-1").await;
+
+    run_incoming(
+        &env.state,
+        "backlogsub",
+        inline_update(
+            "https://remote.example/activities/update-backlog",
+            &owner_actor,
+            &uri,
+            "2026-02-01T00:00:00Z",
+            &[backlog_item],
+        ),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    assert_eq!(
+        store::remote_items(&env.state.db, row.id).await.unwrap()[0].status_id,
+        Some(backlog.id),
+    );
+    assert_eq!(
+        boost_of(&env.state.db, subscriber_id, backlog.id).await,
+        None,
+        "backlog already cached by a pull must not boost on a later update"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_retry_does_not_resurrect_a_removed_item() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "removesub", "removesub@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "removesub").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "removeowner").await;
+    let (remote_id, collection_uri) = insert_remote_collection(
+        &env.state.db,
+        owner_id,
+        "removed-picks",
+        "OrderedCollection",
+    )
+    .await;
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+    let kept = insert_remote_status(&env.state.db, owner_id, "public", "kept").await;
+    let kept_uri = kept.uri.clone().unwrap();
+    let late_uri = "https://remote.example/objects/late-removed";
+
+    run_incoming(
+        &env.state,
+        "removesub",
+        inline_update(
+            "https://remote.example/activities/update-removed-picks",
+            &owner_actor,
+            &collection_uri,
+            "2026-03-01T00:00:00Z",
+            &[&kept_uri, late_uri],
+        ),
+    )
+    .await;
+    let jobs = drain_queue(&env, "federation").await;
+    let inbound: Vec<_> = jobs
+        .into_iter()
+        .filter(|job| job.kind == JobKind::CollectionInbound)
+        .collect();
+    assert_eq!(inbound.len(), 1);
+    let ctx = job_ctx(&env.state);
+    let ap = env.state.ap.clone();
+    assert!(InboundJob::new(ap.clone())
+        .run(&ctx, &inbound[0].payload)
+        .await
+        .is_err());
+    assert!(
+        boost_of(&env.state.db, subscriber_id, kept.id)
+            .await
+            .is_some(),
+        "the resolved pending item boosts on the first attempt"
+    );
+
+    // The owner withdraws the still-unresolved item before the retry runs.
+    run_incoming(
+        &env.state,
+        "removesub",
+        json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": "https://remote.example/activities/remove-late",
+            "type": "Remove",
+            "actor": owner_actor,
+            "object": late_uri,
+            "target": collection_uri,
+        }),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    InboundJob::new(ap.clone())
+        .run(&ctx, &inbound[0].payload)
+        .await
+        .unwrap();
+    assert_eq!(
+        collection_item_uris(&env.state.db, remote_id).await,
+        vec![kept_uri.clone()],
+        "a retry of the applied revision must not re-add the removed item"
+    );
+
+    let late = insert_remote_status(&env.state.db, owner_id, "public", "late-removed").await;
+    InboundJob::new(ap)
+        .run(&ctx, &inbound[0].payload)
+        .await
+        .unwrap();
+    assert_eq!(boost_of(&env.state.db, subscriber_id, late.id).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_inline_update_cannot_roll_back_membership() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "stalesub", "stalesub@example.com").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "staleowner").await;
+    let (remote_id, collection_uri) =
+        insert_remote_collection(&env.state.db, owner_id, "stale-picks", "OrderedCollection").await;
+    let newer = "https://remote.example/objects/newer";
+    let older = "https://remote.example/objects/older";
+
+    run_incoming(
+        &env.state,
+        "stalesub",
+        inline_update(
+            "https://remote.example/activities/update-stale-newer",
+            &owner_actor,
+            &collection_uri,
+            "2026-03-02T00:00:00Z",
+            &[newer],
+        ),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+    run_incoming(
+        &env.state,
+        "stalesub",
+        inline_update(
+            "https://remote.example/activities/update-stale-older",
+            &owner_actor,
+            &collection_uri,
+            "2026-03-01T00:00:00Z",
+            &[older],
+        ),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    assert_eq!(
+        collection_item_uris(&env.state.db, remote_id).await,
+        vec![newer.to_string()],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_items_without_subscribers_enqueue_no_status_fetch() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "lonelysub", "lonelysub@example.com").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "lonelyowner").await;
+    let (remote_id, collection_uri) =
+        insert_remote_collection(&env.state.db, owner_id, "unfollowed", "OrderedCollection").await;
+    let item = "https://remote.example/objects/unfollowed-1";
+
+    run_incoming(
+        &env.state,
+        "lonelysub",
+        inline_update(
+            "https://remote.example/activities/update-unfollowed",
+            &owner_actor,
+            &collection_uri,
+            "2026-04-01T00:00:00Z",
+            &[item],
+        ),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    assert_eq!(
+        collection_item_uris(&env.state.db, remote_id).await,
+        vec![item.to_string()],
+    );
+    assert!(drain_queue(&env, "remote_status").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_items_fetch_for_pull_followers() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "pullsub", "pullsub@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "pullsub").await;
+    let (owner_id, owner_actor) = insert_remote_actor(&env.state.db, "pullfollow").await;
+    let (remote_id, collection_uri) = insert_remote_collection(
+        &env.state.db,
+        owner_id,
+        "pull-followed",
+        "OrderedCollection",
+    )
+    .await;
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "pull",
+        true,
+    )
+    .await
+    .unwrap();
+    let item = "https://remote.example/objects/pull-followed-1";
+
+    run_incoming(
+        &env.state,
+        "pullsub",
+        inline_update(
+            "https://remote.example/activities/update-pull-followed",
+            &owner_actor,
+            &collection_uri,
+            "2026-05-01T00:00:00Z",
+            &[item],
+        ),
+    )
+    .await;
+    assert_eq!(run_inbound_jobs(&env).await, 1);
+
+    assert_eq!(
+        collection_item_uris(&env.state.db, remote_id).await,
+        vec![item.to_string()],
+    );
+    let fetches = drain_queue(&env, "remote_status").await;
+    assert_eq!(
+        fetches.len(),
+        1,
+        "a pull follower is local interest: the unknown item is fetched"
+    );
+    let boosts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM statuses \
+         WHERE account_id = $1 AND reblog_of_id IS NOT NULL",
+    )
+    .bind(subscriber_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(boosts, 0, "a pull follower never boosts");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_refresh_settles_pending_boosts() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    register(&env.app, "settlesub", "settlesub@example.com").await;
+    let subscriber_id = account_id(&env.state.db, "settlesub").await;
+    let backlog_item = "https://remote.example/objects/settle-backlog";
+    let late_item = "https://remote.example/objects/settle-late";
+    let base = serve_docs(|base| {
+        vec![(
+            "/collections/picks",
+            json!({
+                "@context": "https://www.w3.org/ns/activitystreams",
+                "id": format!("{base}/collections/picks"),
+                "type": "OrderedCollection",
+                "attributedTo": format!("{base}/users/owner"),
+                "name": "Picks",
+                "updated": "2026-06-01T00:00:00Z",
+                "to": [pubby_sdk::AS_PUBLIC],
+                "totalItems": 2,
+                "orderedItems": [backlog_item, late_item],
+            }),
+        )]
+    })
+    .await;
+    let owner_id = seed_pull_owner(&env.state.db, &base).await;
+    let owner_actor = format!("{base}/users/owner");
+    let collection_uri = format!("{base}/collections/picks");
+    // Cache the row without a pull so the pushed update below introduces
+    // both items as new membership.
+    let remote_id = store::remote_collection_upsert(
+        &env.state.db,
+        &RemoteCollectionUpsert {
+            uri: collection_uri.clone(),
+            owner_account_id: owner_id,
+            doc_type: "OrderedCollection".into(),
+            title: Some("Picks".into()),
+            summary: None,
+            sensitive: false,
+            visibility_hint: "public".into(),
+            total_items: Some(2),
+            etag: None,
+            remote_updated: None,
+            remote_hash: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    store::upsert_follow(
+        &env.state.db,
+        subscriber_id,
+        &CollectionRef::Remote(collection_uri.clone()),
+        "yonder",
+        true,
+    )
+    .await
+    .unwrap();
+    let backlog = insert_remote_status(&env.state.db, owner_id, "public", "settle-backlog").await;
+
+    run_incoming(
+        &env.state,
+        "settlesub",
+        inline_update(
+            &format!("{base}/activities/update-settle"),
+            &owner_actor,
+            &collection_uri,
+            "2026-06-02T00:00:00Z",
+            &[backlog_item, late_item],
+        ),
+    )
+    .await;
+    let jobs = drain_queue(&env, "federation").await;
+    let inbound: Vec<_> = jobs
+        .into_iter()
+        .filter(|job| job.kind == JobKind::CollectionInbound)
+        .collect();
+    assert_eq!(inbound.len(), 1);
+    let ctx = job_ctx(&env.state);
+    let ap = env.state.ap.clone().unwrap();
+    assert!(InboundJob::new(env.state.ap.clone())
+        .run(&ctx, &inbound[0].payload)
+        .await
+        .is_err());
+    assert!(
+        boost_of(&env.state.db, subscriber_id, backlog.id)
+            .await
+            .is_some(),
+        "the resolved pending item boosts at push time"
+    );
+
+    // The pull document carries the same membership, so the refresh takes
+    // the unchanged-hash path: heal the late item, then settle its boost.
+    let late = insert_remote_status(&env.state.db, owner_id, "public", "settle-late").await;
+    let post_ctx = PostContext::new(&env.state);
+    fetch_remote_collection(&ap, Some(&post_ctx), &collection_uri)
+        .await
+        .unwrap();
+    assert!(
+        boost_of(&env.state.db, subscriber_id, late.id)
+            .await
+            .is_some(),
+        "the pending boost lands on the next pull refresh"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM remote_collection_items \
+         WHERE remote_collection_id = $1 AND boost_pending",
+    )
+    .bind(remote_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
 }

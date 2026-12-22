@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { registerRoute } from "workbox-routing";
+import { NavigationRoute, registerRoute } from "workbox-routing";
 
 // `src/sw.ts` is a service-worker module: importing it registers
 // listeners on the global `self`. Workbox is mocked out; `self` is
@@ -180,5 +180,17 @@ describe("service worker", () => {
     self.listeners.notificationclick(event as never);
     await waited;
     expect(self.clients.openWindow).toHaveBeenCalledWith("/");
+  });
+
+  it("keeps webmention documents out of the SPA navigation fallback", async () => {
+    await loadWorker();
+    const options = vi.mocked(NavigationRoute).mock.calls[0]?.[1] as {
+      denylist: RegExp[];
+    };
+    expect(
+      options.denylist.some((pattern) =>
+        pattern.test("/webmentions/source/42"),
+      ),
+    ).toBe(true);
   });
 });

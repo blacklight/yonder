@@ -35,6 +35,7 @@ const NAV_DENYLIST = [
   /^\/\.well-known/,
   /^\/(users|tags|lists)\/.*\.(atom|rss)$/,
   /^\/media\//,
+  /^\/webmentions\//,
   /^\/oauth/,
   /^\/swagger-ui/,
   /^\/openapi\.json$/,

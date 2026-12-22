@@ -590,6 +590,14 @@ export const router = createRouter({
       component: () => import("@/pages/PasswordResetPage.vue"),
     },
     {
+      path: "/webmentions/source/:id(\\d+)",
+      name: "webmention-source",
+      redirect: (to) => ({
+        name: "status",
+        params: { id: to.params.id },
+      }),
+    },
+    {
       // `*.atom`/`*.rss` documents are served by the backend — if the
       // SPA shell was loaded for one (dev server, or a service worker
       // that predates the fallback denylist), bounce to the real URL

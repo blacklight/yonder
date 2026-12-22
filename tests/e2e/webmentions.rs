@@ -533,6 +533,12 @@ async fn outgoing_webmention_delivers() {
         return;
     };
     let token = register(&env.app, "wmsend", "wmsend@example.com").await;
+    sqlx::query("UPDATE accounts SET avatar_path = $1 WHERE username = $2")
+        .bind("avatars/wmsend/avatar.png")
+        .bind("wmsend")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
 
     let (site, captured) = mock_site(|_| String::new()).await;
     let target_page = format!("{site}/target");
@@ -599,6 +605,17 @@ async fn outgoing_webmention_delivers() {
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("class=\"h-entry\""), "{html}");
     assert!(html.contains(&target_page), "{html}");
+    assert!(
+        html.contains(
+            "img class=\"u-photo\" src=\"http://127.0.0.1:4000/media/avatars/wmsend/avatar.png\""
+        ),
+        "{html}"
+    );
+    let status_url = format!("{BASE}/@wmsend/{status_id}");
+    assert!(
+        html.contains(&format!("window.location.replace(\"{status_url}\")")),
+        "{html}"
+    );
     let link = headers
         .get(axum::http::header::LINK)
         .unwrap()

@@ -243,7 +243,7 @@ fn account_row(r: &sqlx::postgres::PgRow) -> AccountRow {
 /// Public media URL for a stored key (`avatars/…`, `headers/…`) or the
 /// remote URL — the remote value wins for remote rows (which never
 /// carry a local key).
-fn media_url(
+pub(crate) fn media_url(
     config: &crate::config::Config,
     base_url: &str,
     local_key: &Option<String>,

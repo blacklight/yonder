@@ -86,6 +86,10 @@ pub fn render_source_page(
             "<link rel=\"webmention\" href=\"{}\" />",
             esc(endpoint_url)
         ),
+        format!(
+            "<script>window.location.replace({});</script>",
+            serde_json::json!(status_url),
+        ),
         // The author's search-engine opt-out applies to this document
         // too — it carries their content verbatim.
         author

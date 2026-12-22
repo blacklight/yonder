@@ -217,6 +217,14 @@ describe("profile-directory gate", () => {
   });
 });
 
+describe("webmention source route", () => {
+  it("redirects mention source permalinks to the status page", async () => {
+    await router.push("/webmentions/source/42");
+    expect(router.currentRoute.value.name).toBe("status");
+    expect(router.currentRoute.value.path).toBe("/statuses/42");
+  });
+});
+
 describe("feed document route", () => {
   // `*.atom`/`*.rss` URLs resolve to the `feed` route, whose guard
   // bounces to the backend document (`location.assign` is not

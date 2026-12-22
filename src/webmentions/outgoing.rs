@@ -132,21 +132,28 @@ async fn author_card(
     db: &sqlx::PgPool,
     base_url: &str,
     account_id: i64,
+    config: &crate::config::Config,
 ) -> Result<render::AuthorCard> {
-    let (username, display_name, avatar, noindex): (String, Option<String>, Option<String>, bool) =
-        sqlx::query_as(
-            "SELECT a.username, a.display_name, a.avatar_remote_url, \
+    let (username, display_name, avatar_path, avatar_remote, noindex): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT a.username, a.display_name, a.avatar_path, a.avatar_remote_url, \
              COALESCE(u.indexable, true) = false \
              FROM accounts a LEFT JOIN users u ON u.account_id = a.id \
              WHERE a.id = $1",
-        )
-        .bind(account_id)
-        .fetch_one(db)
-        .await?;
+    )
+    .bind(account_id)
+    .fetch_one(db)
+    .await?;
+    let photo = crate::users::account::media_url(config, base_url, &avatar_path, &avatar_remote);
     Ok(render::AuthorCard {
         profile_url: format!("{base_url}/@{username}"),
         name: display_name.unwrap_or_else(|| username.clone()),
-        photo: avatar.filter(|a| !a.is_empty()),
+        photo: if photo.is_empty() { None } else { Some(photo) },
         username,
         noindex,
     })
@@ -159,7 +166,7 @@ async fn source_document(ctx: &PostContext, status: &StatusRow) -> Result<String
         return Ok(String::new());
     }
     let base = ctx.base_url();
-    let author = author_card(&ctx.db, &base, status.account_id).await?;
+    let author = author_card(&ctx.db, &base, status.account_id, &ctx.config).await?;
     let (_, status_url) = ctx.status_urls(&author.username, status.id);
     let interactions = related_urls(&ctx.db, status).await?;
     let tags: Vec<String> = sqlx::query_scalar(
@@ -240,7 +247,7 @@ async fn like_document(ctx: &PostContext, status_id: i64, account_id: i64) -> Re
         return Ok(String::new());
     }
     let base = ctx.base_url();
-    let liker = author_card(&ctx.db, &base, account_id).await?;
+    let liker = author_card(&ctx.db, &base, account_id, &ctx.config).await?;
     Ok(render::render_like_page(
         &endpoint_url(&ctx.config),
         &like_source_url(&ctx.config, status_id, account_id),

@@ -179,7 +179,8 @@ pub(crate) async fn cancel_pending_activity_deliveries(
 }
 
 /// Cancel queued wire copies of every local `Follow` from one actor to
-/// another. `Undo{Follow}` must not race ahead of a still-queued Follow
+/// one object (an actor, or a collection document for Tier-A collection
+/// follows). `Undo{Follow}` must not race ahead of a still-queued Follow
 /// only for the Follow retry budget to resurrect the relationship after
 /// the withdrawal. Copies already being POSTed cannot be recalled, but
 /// rows not yet claimed are terminally suppressed before the Undo is
@@ -187,7 +188,7 @@ pub(crate) async fn cancel_pending_activity_deliveries(
 pub(crate) async fn cancel_pending_follow_deliveries(
     db: &sqlx::PgPool,
     follower_actor_id: &str,
-    target_actor_id: &str,
+    target_object_id: &str,
 ) -> Result<u64> {
     let updated = sqlx::query(
         "UPDATE deliveries d SET state = 'failed', \
@@ -198,7 +199,7 @@ pub(crate) async fn cancel_pending_follow_deliveries(
            AND a.actor_id = $1 AND a.object_id = $2",
     )
     .bind(follower_actor_id)
-    .bind(target_actor_id)
+    .bind(target_object_id)
     .execute(db)
     .await?
     .rows_affected();

@@ -123,6 +123,8 @@ pub struct SettingsPatchSchema {
     pub include_public_posts_in_search: Option<bool>,
     /// Opt into the instance profile directory.
     pub directory_opt_in: Option<bool>,
+    /// FEP-400e collection consent (`everyone`/`followers`/`nobody`).
+    pub can_collect: Option<String>,
     /// Always expand CW'd content (`false` = show warning).
     pub cw_always_expand: Option<bool>,
     /// Hide posts in these languages from timelines.
@@ -164,8 +166,31 @@ pub async fn patch_settings(
 ) -> Result<Response> {
     require_scope(&state.config(), &auth, "write:accounts")?;
     let patch = settings::parse_patch(&state.config(), &body)?;
+    let before = settings::load(&state.db, auth.user_id).await?;
     settings::save(&state.db, &auth, &patch).await?;
     let user_settings = settings::load(&state.db, auth.user_id).await?;
+    // A stricter `can_collect` retracts consent for posts already
+    // sitting in shared collections — the reconcile job diffes and
+    // removes them, and the actor document cache must not keep
+    // serving the old policy.
+    if settings::can_collect_rank(&user_settings.can_collect)
+        > settings::can_collect_rank(&before.can_collect)
+    {
+        // Enqueue even while the feature is currently disabled: the job
+        // itself no-ops in that configuration, but if it is enabled before
+        // the queue drains, consent narrowing is not silently skipped.
+        if let Err(e) = state
+            .dispatcher
+            .enqueue(
+                crate::jobs::JobKind::CollectionReconcile,
+                serde_json::json!({"kind": "can_collect", "author_id": auth.account_id}),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "can_collect reconcile enqueue failed");
+        }
+        invalidate_actor_document(&state, auth.account_id).await;
+    }
     Ok(with_frontend_cookie(
         &state.config(),
         user_settings.frontend.as_deref(),
@@ -174,4 +199,29 @@ pub async fn patch_settings(
             settings::accept_language(&headers).as_deref(),
         )),
     ))
+}
+
+/// Drop the cached actor document (and handler, which caches the
+/// ActorConfig feeding it) so the next signed fetch re-renders with
+/// the current `canCollect` policy — the same invalidation a remote
+/// move performs, scoped to the actor document alone. Best-effort:
+/// federation-less setups have no cache to clear.
+async fn invalidate_actor_document(state: &Arc<AppState>, account_id: i64) {
+    let Some(ap) = state.ap.as_ref() else {
+        return;
+    };
+    let username: Option<String> =
+        sqlx::query_scalar("SELECT username FROM accounts WHERE id = $1 AND domain IS NULL")
+            .bind(account_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let Some(username) = username else {
+        return;
+    };
+    crate::activitypub::actors::invalidate_handlers(&ap.handlers, Some(&username));
+    ap.core
+        .doc_cache
+        .invalidate_prefix(&[pubby_sdk::cache::actor_document_key_for(&username)]);
 }

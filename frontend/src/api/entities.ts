@@ -206,6 +206,37 @@ export interface EmojiReaction {
 export type StatusVisibility =
   "public" | "unlisted" | "private" | "direct" | "local";
 
+export type CollectionVisibility =
+  "private" | "local" | "followers_only" | "public";
+
+export type CollectionSubscription = "yonder" | "actor" | "pull";
+
+/** Collection entity of the `/api/v1/yonder/collections` API. */
+export interface Collection {
+  id: string;
+  title: string;
+  description: string | null;
+  visibility: CollectionVisibility;
+  curation: "closed" | "open" | "curated";
+  sensitive: boolean;
+  items_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+  account: Account;
+  /** `local` for a collection hosted here, otherwise the remote host. */
+  source: string;
+  uri?: string | null;
+  subscribed: CollectionSubscription | null;
+  last_fetched_at?: string | null;
+}
+
+/** Source-collection annotation carried on boost status entities. */
+export interface StatusCollectionRef {
+  id?: string;
+  uri?: string;
+  title: string;
+}
+
 /** `posts::entity::status_entity` — the Status entity. */
 export interface Status {
   id: string;
@@ -260,6 +291,9 @@ export interface Status {
     /** Set on a boost wrapper whose target is deleted, unfetchable or
      * not visible to the viewer; render an explicit placeholder. */
     reblog_target_missing?: boolean;
+    /** Source collection of a collection-boost wrapper
+     * (`status_collection_refs`). */
+    collections?: StatusCollectionRef[];
     /** Threadiverse group reference (`status_groups`) rendered as a
      * channel chip; audience-only rows may be author-claimed. */
     group?: {
@@ -688,6 +722,8 @@ export interface InstanceEntity {
     events_enabled?: boolean;
     /** `groups.enabled` — absent on older servers. */
     groups_enabled?: boolean;
+    /** `collections.enabled` — absent on older servers. */
+    collections_enabled?: boolean;
     /** Global profile directory (`instance.directory_enabled`). */
     directory_enabled?: boolean;
     /** Local profile directory (`instance.directory_local_enabled`). */

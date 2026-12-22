@@ -169,6 +169,14 @@ async fn prune_round(
                AND NOT EXISTS (SELECT 1 FROM bookmarks b \
                                JOIN accounts la ON la.id = b.account_id AND la.domain IS NULL \
                                WHERE b.status_id = s.id) \
+               AND NOT EXISTS (SELECT 1 FROM collection_items ci \
+                               JOIN collections c ON c.id = ci.collection_id \
+                               JOIN accounts la ON la.id = c.account_id AND la.domain IS NULL \
+                               WHERE ci.status_id = s.id) \
+               AND NOT EXISTS (SELECT 1 FROM remote_collection_items rci \
+                               JOIN collection_follows cf ON cf.remote_collection_id = rci.remote_collection_id \
+                               JOIN accounts la ON la.id = cf.account_id AND la.domain IS NULL \
+                               WHERE rci.status_id = s.id) \
                AND NOT EXISTS (SELECT 1 FROM status_mentions m \
                                JOIN accounts la ON la.id = m.account_id AND la.domain IS NULL \
                                WHERE m.status_id = s.id) \

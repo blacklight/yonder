@@ -26,7 +26,8 @@
     "signUp": "Registrieren",
     "restricted": "Deine Daten",
     "events": "Veranstaltungen",
-    "communities": "Communities"
+    "communities": "Communities",
+    "collections": "Sammlungen"
   },
   "settingsNav": {
     "label": "Einstellungsbereiche",
@@ -537,6 +538,9 @@
     },
     "events": {
       "title": "Veranstaltungen"
+    },
+    "collections": {
+      "title": "Sammlungen"
     }
   },
   "not_found": {
@@ -693,7 +697,8 @@
     "inGroup": "in {group}",
     "missingBoostTarget": "Dieser Beitrag konnte nicht geladen werden.",
     "upvote": "Hochwählen",
-    "downvote": "Runterwählen"
+    "downvote": "Runterwählen",
+    "fromCollection": "aus"
   },
   "timeline": {
     "empty": "Hier ist noch nichts.",
@@ -1219,6 +1224,7 @@
     "users": "Nutzer",
     "posts": "Beiträge",
     "hashtags": "Hashtags",
+    "collections": "Sammlungen",
     "signInRequired": "Zum Suchen auf dieser Instanz anmelden.",
     "remoteHint": "Anmelden, um entfernte Konten und Beiträge zu finden.",
     "resultTypes": "Suchergebnistypen",
@@ -1366,7 +1372,8 @@
     "goToProfile": "Zum Profil",
     "movedUnavailable": "Dieses Konto ist zu einem nicht mehr verfügbaren Konto umgezogen",
     "events": "Veranstaltungen",
-    "noEvents": "Keine Veranstaltungen."
+    "noEvents": "Keine Veranstaltungen.",
+    "collections": "Sammlungen"
   },
   "register": {
     "title": "Konto erstellen",
@@ -1801,5 +1808,58 @@
     "following": "Thread gefolgt",
     "subscribe": "Updates abonnieren",
     "subscribed": "Abonniert"
+  },
+  "collections": {
+    "saveTitle": "Speichern in…",
+    "titleLabel": "Sammlungstitel",
+    "descriptionLabel": "Beschreibung",
+    "visibilityLabel": "Sichtbarkeit",
+    "visibility": {
+      "private": "Privat",
+      "local": "Lokal",
+      "followers_only": "Nur Follower",
+      "public": "Öffentlich"
+    },
+    "createAndAdd": "Erstellen und hinzufügen",
+    "addToNew": "Zu neuer Sammlung hinzufügen",
+    "emptyMine": "Noch keine Sammlungen.",
+    "mine": "Meine",
+    "following": "Gefolgt",
+    "tabs": "Sammlungs-Tabs",
+    "create": "Neue Sammlung",
+    "edit": "Bearbeiten",
+    "createTitle": "Sammlung erstellen",
+    "editTitle": "Sammlung bearbeiten",
+    "deleteTitle": "Sammlung löschen",
+    "deleteBody": "„{title}“ löschen? Die Beiträge werden nicht gelöscht.",
+    "itemCount": "keine Einträge | 1 Eintrag | {count} Einträge",
+    "sourceLocal": "Yonder",
+    "curation": {
+      "closed": "Geschlossen",
+      "open": "Offen",
+      "curated": "Kuratiert"
+    },
+    "subscribed": {
+      "yonder": "Yonder-Folge",
+      "actor": "Besitzer-Folge",
+      "pull": "Abruf"
+    },
+    "lastUpdated": "Zuletzt aktualisiert {time}",
+    "neverUpdated": "Nie aktualisiert",
+    "checkUpdates": "Nach Updates suchen",
+    "follow": "Folgen",
+    "unfollow": "Entfolgen",
+    "followRemote": "Entfernter Sammlung folgen",
+    "remoteUrl": "URL der entfernten Sammlung",
+    "transport": "Folgeart",
+    "transportPull": "Abruf (aktualisiert)",
+    "transportActor": "Besitzer-Folge",
+    "transportYonder": "Yonder-Sammlungsfolge",
+    "emptyFollowing": "Du folgst keinen Sammlungen.",
+    "emptyItems": "Keine sichtbaren Beiträge in dieser Sammlung.",
+    "signIn": "Melde dich an, um Sammlungen zu verwalten.",
+    "removeItem": "Aus Sammlung entfernen",
+    "sensitive": "Sensibel",
+    "wideningNote": "Vorhandene Einträge werden nicht an Follower gesendet."
   }
 }

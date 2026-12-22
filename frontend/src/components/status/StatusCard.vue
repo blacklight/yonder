@@ -37,7 +37,12 @@ import { adminAccountAction, adminStatusAction } from "@/api/admin";
 import { useAuthStore } from "@/stores/auth";
 import { useComposeStore } from "@/stores/compose";
 import { useInstanceStore } from "@/stores/instance";
-import type { Status, StatusVisibility, Translation } from "@/api/entities";
+import type {
+  Status,
+  StatusCollectionRef,
+  StatusVisibility,
+  Translation,
+} from "@/api/entities";
 
 const props = defineProps<{
   status: Status;
@@ -51,9 +56,14 @@ const props = defineProps<{
    * "Pinned" marker line — Mastodon only annotates pins there, not on
    * timelines where the same flag is also true. */
   pinnedContext?: boolean;
+  /** Set on the statuses of a collection the viewer owns: the menu
+   * offers removing the status from that collection. */
+  removableFromCollection?: boolean;
 }>();
 const emit = defineEmits<{
   removed: [id: string];
+  /** Remove this status from the collection being viewed. */
+  removeFromCollection: [status: Status];
   /** Own-status pin/unpin succeeded — the profile re-reads its pinned
    * list; everywhere else it's ignored. */
   pinned: [status: Status];
@@ -146,6 +156,17 @@ function onCardClick(event: MouseEvent) {
 const booster = computed(() =>
   props.status.reblog ? props.status.account : null,
 );
+// Collection-boost annotation: the backend hangs it on the boost wrapper
+// only while the viewer can still access the source collection.
+const collectionSource = computed<StatusCollectionRef | null>(() => {
+  if (!props.status.reblog) return null;
+  return props.status.yonder?.collections?.[0] ?? null;
+});
+const collectionSourceHref = computed(() => {
+  const c = collectionSource.value;
+  if (!c?.uri) return null;
+  return safeHttpUrl(c.uri);
+});
 // Long bodies clamp behind a "Show more" fade — except CW'd posts
 // (already gated by CwBlock) and the expanded focal status.
 const clampBody = computed(() => !props.expanded && !shown.value.spoiler_text);
@@ -422,6 +443,13 @@ const menuItems = computed<MenuItem[]>(() => {
   if (embeddable.value) {
     items.push({ id: "embed", label: t("status.embed"), icon: "code" });
   }
+  if (props.removableFromCollection) {
+    items.push({
+      id: "remove-from-collection",
+      label: t("collections.removeItem"),
+      icon: "xmark",
+    });
+  }
   if (auth.isLoggedIn) {
     const isOwn = auth.account?.id === account.value.id;
     items.push(
@@ -565,6 +593,9 @@ async function runAction(item: MenuItem) {
       case "embed":
         embedOpen.value = true;
         break;
+      case "remove-from-collection":
+        emit("removeFromCollection", props.status);
+        break;
       case "mention":
         compose.openMention(s.account.acct);
         await router.push("/compose");
@@ -668,6 +699,28 @@ async function onReact(emoji: string) {
             :emojis="booster.emojis"
         /></template>
       </i18n-t>
+      <span
+        v-if="collectionSource"
+        class="status-card__collection-source"
+        data-testid="collection-source"
+      >
+        · {{ t("status.fromCollection") }}
+        <router-link
+          v-if="collectionSource.id"
+          :to="`/collections/${encodeURIComponent(collectionSource.id)}`"
+        >
+          {{ collectionSource.title }}
+        </router-link>
+        <a
+          v-else-if="collectionSourceHref"
+          :href="collectionSourceHref"
+          target="_blank"
+          rel="noopener"
+        >
+          {{ collectionSource.title }}
+        </a>
+        <span v-else>{{ collectionSource.title }}</span>
+      </span>
     </p>
     <p
       v-else-if="pinnedContext && shown.pinned"

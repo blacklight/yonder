@@ -1,7 +1,9 @@
 //! Import job orchestration (epic 31 section 7): the `Import` handler,
 //! CSV/JSON row application, overwrite prep, and progress accounting.
 
-use super::restore::{apply_collection_item, import_archive};
+use super::restore::{
+    apply_collection_doc, apply_collection_item, collection_items, import_archive, ItemOutcome,
+};
 use super::*;
 use crate::{
     activitypub::ApContext,
@@ -22,7 +24,7 @@ use std::collections::HashMap;
 /// Row shapes differ per kind; each row is a `Vec<String>` except
 /// `filters` (parsed as a single JSON doc) and `archive` (deferred).
 pub(crate) fn parse_rows(kind: Kind, bytes: &[u8]) -> Result<Vec<Vec<String>>> {
-    if kind == Kind::Filters || kind == Kind::Archive {
+    if kind == Kind::Filters || kind == Kind::Archive || kind == Kind::Collections {
         return Ok(Vec::new());
     }
     let mut rdr = ::csv::ReaderBuilder::new()
@@ -61,7 +63,7 @@ pub(crate) fn parse_rows(kind: Kind, bytes: &[u8]) -> Result<Vec<Vec<String>>> {
 /// their count is known only once the job parses them.
 pub fn count_rows(kind: Kind, bytes: &[u8]) -> Result<Option<i32>> {
     match kind {
-        Kind::Archive | Kind::Filters => Ok(None),
+        Kind::Archive | Kind::Filters | Kind::Collections => Ok(None),
         _ => {
             let rows = parse_rows(kind, bytes)?;
             if rows.len() as i64 > ROWS_LIMIT {
@@ -628,7 +630,7 @@ pub(crate) async fn overwrite_prep(
                 .execute(&ctx.db)
                 .await?;
         }
-        Kind::Followers | Kind::Archive => {}
+        Kind::Followers | Kind::Collections | Kind::Archive => {}
     }
     Ok(())
 }
@@ -704,6 +706,7 @@ pub(crate) async fn apply_row(
                 FollowOpts {
                     show_reblogs: Some(show_boosts),
                     notify: Some(notify),
+                    collection_only: false,
                 },
             )
             .await?;
@@ -786,7 +789,7 @@ pub(crate) async fn apply_row(
             .execute(db)
             .await?;
         }
-        Kind::Followers | Kind::Filters | Kind::Archive => {}
+        Kind::Followers | Kind::Filters | Kind::Collections | Kind::Archive => {}
     }
     Ok(())
 }
@@ -915,6 +918,42 @@ pub(crate) async fn import_flat(run: ImportRun<'_>, kind: Kind) -> Result<()> {
         {
             match apply_filter(&ctx.db, account_id, &entries[idx]).await {
                 Ok(()) => tally.applied += 1,
+                Err(_) => tally.failed += 1,
+            }
+            idx += 1;
+        }
+        if idx < entries.len() {
+            return requeue_import(ctx, import_id, lease, file_key, idx as i64, &tally).await;
+        }
+        if !persist_progress(ctx, import_id, lease, file_key, idx as i64, &tally).await? {
+            return Ok(());
+        }
+        return finish_import(ctx, import_id, lease, file_key).await;
+    }
+
+    if kind == Kind::Collections {
+        let entries = match collection_items(&bytes, "collections.json") {
+            Ok(e) => e,
+            Err(e) => {
+                return fail_import(ctx, import_id, lease, file_key, &e.to_string()).await;
+            }
+        };
+        if entries.len() as i64 > ROWS_LIMIT {
+            return fail_import(ctx, import_id, lease, file_key, "too many entries").await;
+        }
+        let mut tally = Tally::default();
+        let mut idx = cursor.max(0) as usize;
+        while idx < entries.len()
+            && tally.seen() < BATCH_ROWS
+            && std::time::Instant::now() < deadline
+        {
+            match apply_collection_doc(ctx, account_id, import_id, &entries[idx]).await {
+                Ok(outcome) => match outcome {
+                    ItemOutcome::Applied | ItemOutcome::Partial(_) => tally.applied += 1,
+                    ItemOutcome::Present => tally.present += 1,
+                    ItemOutcome::Skipped => tally.skipped += 1,
+                    ItemOutcome::Unsupported => tally.unsupported += 1,
+                },
                 Err(_) => tally.failed += 1,
             }
             idx += 1;

@@ -1020,6 +1020,7 @@ async fn run_follower_batch(
          FROM follows f \
          JOIN accounts a ON a.id = f.account_id \
          WHERE f.target_account_id = $1 AND a.domain IS NULL AND f.id > $3 \
+         AND NOT f.collection_only \
          AND a.suspended_at IS NULL AND a.deleted_at IS NULL \
          AND f.account_id <> $2 \
          AND NOT EXISTS (SELECT 1 FROM blocks b \
@@ -1056,6 +1057,7 @@ async fn run_follower_batch(
         let opts = FollowOpts {
             show_reblogs: Some(*show_reblogs),
             notify: Some(*notify),
+            collection_only: false,
         };
         match migrate_one(rel, *follower_id, origin_id, target_id, target_local, opts).await {
             Ok(()) => {
@@ -1131,8 +1133,38 @@ async fn run_follower_batch(
             delay: Some(delay),
         });
     }
+    terminate_collection_only_edges(rel, origin_id).await?;
     finish_event(&ctx.db, event_id).await?;
     Ok(BatchStep::Finished)
+}
+
+/// Remove every local account's collection-only edge to the moved
+/// origin. The edge is the activation condition for Tier-B collection
+/// subscriptions; because collection objects themselves do not migrate,
+/// keeping it after a verified move would leave those subscriptions
+/// silently inert. `relationships::unfollow` deletes the derived
+/// `collection_follows` rows transactionally with the edge and sends the
+/// ordinary best-effort `Undo(Follow)` for a remote origin.
+async fn terminate_collection_only_edges(ctx: Ctx<'_>, origin_id: i64) -> Result<()> {
+    let followers = sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT edges.account_id FROM ( \
+             SELECT account_id FROM follows \
+             WHERE target_account_id = $1 AND collection_only \
+             UNION \
+             SELECT account_id FROM follow_requests \
+             WHERE target_account_id = $1 AND collection_only \
+         ) edges \
+         JOIN accounts a ON a.id = edges.account_id \
+         WHERE a.domain IS NULL AND a.suspended_at IS NULL AND a.deleted_at IS NULL \
+         ORDER BY edges.account_id",
+    )
+    .bind(origin_id)
+    .fetch_all(ctx.db)
+    .await?;
+    for follower_id in followers {
+        relationships::unfollow(ctx, follower_id, origin_id).await?;
+    }
+    Ok(())
 }
 
 /// Job-handler wrapper around [`run_follower_batch`]: translate the

@@ -25,6 +25,13 @@ pub async fn block(state: &AppState, caller_id: i64, target_id: i64) -> Result<(
         return Err(Error::Validation("cannot block yourself".to_string()));
     }
     let changed = relationships::block(&state.db, caller_id, target_id).await?;
+    crate::collections::follows::sever_pair_subscriptions(
+        &state.db,
+        state.ap.as_ref().map(|ap| ap.core.as_ref()),
+        caller_id,
+        target_id,
+    )
+    .await?;
 
     if state.config().admin.unfollow_blocked {
         let cfg = state.config();

@@ -15,6 +15,7 @@ mod admin;
 mod auth;
 mod cli;
 mod client_compat;
+mod collections;
 mod conversations;
 mod db;
 mod directory;

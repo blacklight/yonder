@@ -237,6 +237,103 @@ fn remote_profile_fields(actor_data: &Value, previous: &[Value]) -> Option<Value
     ))
 }
 
+/// URI values of a FEP-400e approval list — strings, arrays or
+/// objects with `id`.
+fn approval_uris(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("id").and_then(|id| id.as_str()))
+                    .map(str::to_string)
+            })
+            .collect(),
+        Some(obj @ Value::Object(_)) => obj
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Map a remote actor document's `interactionPolicy.canCollect` onto
+/// the stored policy: Public in `automaticApproval` → `everyone`, the
+/// actor's followers collection there → `followers`, anything else
+/// (including `manualApproval`-only) → `nobody`. `None` when the key
+/// is absent — the column then keeps its stored value. Pure; unit
+/// tests live in `collections::ingest`.
+pub(crate) fn can_collect_policy(actor_data: &Value, actor_id: &str) -> Option<&'static str> {
+    let policy = actor_data.get("interactionPolicy")?.get("canCollect")?;
+    let automatic = approval_uris(policy.get("automaticApproval"));
+    if automatic.iter().any(|u| u == pubby_sdk::AS_PUBLIC) {
+        return Some("everyone");
+    }
+    let followers = actor_data
+        .get("followers")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}/followers", actor_id.trim_end_matches('/')));
+    let followers = followers.trim_end_matches('/');
+    if automatic
+        .iter()
+        .any(|u| u.trim_end_matches('/') == followers)
+    {
+        return Some("followers");
+    }
+    Some("nobody")
+}
+
+/// Strictness rank of a stored `can_collect` policy — a tighten moves
+/// upward.
+fn can_collect_rank(policy: &str) -> u8 {
+    match policy {
+        "everyone" => 0,
+        "followers" => 1,
+        _ => 2,
+    }
+}
+
+/// Write the parsed remote `canCollect` policy. When the value
+/// tightened, the membership reconcile runs: items of this author may
+/// no longer belong in shared collections. Best-effort like the other
+/// post-upsert side-effects — the caller logs failures.
+async fn apply_can_collect_policy(
+    pool: &PgPool,
+    dispatcher: &crate::jobs::Dispatcher,
+    enabled: bool,
+    account_id: i64,
+    policy: &str,
+) -> crate::Result<()> {
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT can_collect FROM accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    if current == policy {
+        return Ok(());
+    }
+    sqlx::query("UPDATE accounts SET can_collect = $2 WHERE id = $1")
+        .bind(account_id)
+        .bind(policy)
+        .execute(pool)
+        .await?;
+    if enabled && can_collect_rank(policy) > can_collect_rank(&current) {
+        dispatcher
+            .enqueue(
+                crate::jobs::JobKind::CollectionReconcile,
+                json!({"kind": "can_collect", "author_id": account_id}),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Upsert a remote actor into `accounts`, returning its id.
 ///
 /// `actor_data` may be partial (e.g. the shape carried by a follower
@@ -583,6 +680,24 @@ async fn upsert_remote_account(
         .await
         {
             tracing::warn!(actor = %actor_id, error = %e, "remote group policy cache write failed");
+        }
+    }
+
+    // FEP-400e `canCollect` consent, parsed from the document when
+    // present; a tightened policy enqueues the membership reconcile.
+    if let Ok(Some(account_id)) = &result {
+        if let Some(policy) = can_collect_policy(actor_data, actor_id) {
+            if let Err(e) = apply_can_collect_policy(
+                pool,
+                dispatcher,
+                config.collections.enabled,
+                *account_id,
+                policy,
+            )
+            .await
+            {
+                tracing::warn!(actor = %actor_id, error = %e, "remote canCollect policy write failed");
+            }
         }
     }
 

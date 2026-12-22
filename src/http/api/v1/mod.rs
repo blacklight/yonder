@@ -18,6 +18,7 @@ pub mod admin_settings;
 pub mod announcements;
 pub mod apps;
 pub mod blocks;
+pub mod collections;
 pub mod conversations;
 pub mod custom_emojis;
 pub mod directory;
@@ -546,6 +547,75 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             post(threads::subscribe)
                 .delete(threads::unsubscribe)
                 .route_layer(ratelimit::layer(state, "relation")),
+        )
+        // Collections (FEP-400e) — every handler 404s while
+        // `collections.enabled` is off; reads behave like timelines,
+        // mutations like relationship writes.
+        .route(
+            "/api/v1/yonder/collections",
+            get(collections::list).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/collections",
+            post(collections::create).route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}",
+            get(collections::show).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}",
+            axum::routing::put(collections::update)
+                .delete(collections::delete_collection)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}/statuses",
+            get(collections::statuses).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}/statuses/{status_id}",
+            post(collections::add_status)
+                .delete(collections::remove_status)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/statuses/{id}/collections",
+            get(collections::status_collections).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}/follow",
+            post(collections::follow)
+                .delete(collections::unfollow)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/collections/{id}/owner-follow",
+            post(collections::owner_follow)
+                .delete(collections::owner_unfollow)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/remote-collections/follow",
+            post(collections::remote_follow)
+                .delete(collections::remote_unfollow)
+                .route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/remote-collections/refresh",
+            post(collections::remote_refresh).route_layer(ratelimit::layer(state, "relation")),
+        )
+        .route(
+            "/api/v1/yonder/remote-collections/{id}",
+            get(collections::remote_show).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/remote-collections/{id}/statuses",
+            get(collections::remote_statuses).route_layer(ratelimit::layer(state, "timeline")),
+        )
+        .route(
+            "/api/v1/yonder/accounts/{id}/collections",
+            get(collections::account_collections).route_layer(ratelimit::layer(state, "timeline")),
         )
         .route("/api/v1/yonder/events/{id}/ics", get(events::event_ics))
         // Section 11 RSVP + organizer management — dedicated
@@ -1404,6 +1474,25 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     events::event_participations,
     events::calendar_token_create,
     events::calendar_token_revoke,
-    events::events_list
+    events::events_list,
+    collections::list,
+    collections::create,
+    collections::show,
+    collections::update,
+    collections::delete_collection,
+    collections::statuses,
+    collections::add_status,
+    collections::remove_status,
+    collections::status_collections,
+    collections::follow,
+    collections::unfollow,
+    collections::owner_follow,
+    collections::owner_unfollow,
+    collections::remote_follow,
+    collections::remote_unfollow,
+    collections::remote_refresh,
+    collections::remote_show,
+    collections::remote_statuses,
+    collections::account_collections
 ))]
 pub struct ApiDoc;

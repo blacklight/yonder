@@ -26,7 +26,8 @@
     "signUp": "إنشاء حساب",
     "restricted": "بياناتك",
     "events": "الفعاليات",
-    "communities": "المجتمعات"
+    "communities": "المجتمعات",
+    "collections": "المجموعات"
   },
   "settingsNav": {
     "label": "أقسام الإعدادات",
@@ -537,6 +538,9 @@
     },
     "events": {
       "title": "الفعاليات"
+    },
+    "collections": {
+      "title": "المجموعات"
     }
   },
   "not_found": {
@@ -693,7 +697,8 @@
     "inGroup": "في {group}",
     "missingBoostTarget": "تعذر تحميل هذا المنشور.",
     "upvote": "تصويت إيجابي",
-    "downvote": "تصويت سلبي"
+    "downvote": "تصويت سلبي",
+    "fromCollection": "من"
   },
   "timeline": {
     "empty": "لا يوجد شيء هنا بعد.",
@@ -1219,6 +1224,7 @@
     "users": "المستخدمون",
     "posts": "المنشورات",
     "hashtags": "الوسوم",
+    "collections": "المجموعات",
     "signInRequired": "سجّل الدخول للبحث في هذا الخادم.",
     "remoteHint": "سجّل الدخول للبحث عن حسابات ومنشورات بعيدة.",
     "resultTypes": "أنواع نتائج البحث",
@@ -1366,7 +1372,8 @@
     "goToProfile": "انتقل إلى الملف الشخصي",
     "movedUnavailable": "انتقل هذا الحساب إلى حساب لم يعد متاحًا",
     "events": "الفعاليات",
-    "noEvents": "لا فعاليات."
+    "noEvents": "لا فعاليات.",
+    "collections": "المجموعات"
   },
   "register": {
     "title": "إنشاء حساب",
@@ -1801,5 +1808,58 @@
     "following": "الموضوع متابَع",
     "subscribe": "الاشتراك في التحديثات",
     "subscribed": "مشترك"
+  },
+  "collections": {
+    "saveTitle": "حفظ في…",
+    "titleLabel": "عنوان المجموعة",
+    "descriptionLabel": "الوصف",
+    "visibilityLabel": "الظهور",
+    "visibility": {
+      "private": "خاصة",
+      "local": "محلية",
+      "followers_only": "للمتابِعين فقط",
+      "public": "عامة"
+    },
+    "createAndAdd": "إنشاء وإضافة",
+    "addToNew": "إضافة إلى مجموعة جديدة",
+    "emptyMine": "لا توجد مجموعات بعد.",
+    "mine": "الخاصة بي",
+    "following": "المتابَعة",
+    "tabs": "ألسنة المجموعات",
+    "create": "مجموعة جديدة",
+    "edit": "تحرير",
+    "createTitle": "إنشاء مجموعة",
+    "editTitle": "تحرير المجموعة",
+    "deleteTitle": "حذف المجموعة",
+    "deleteBody": "حذف «{title}»؟ لن تُحذف المنشورات.",
+    "itemCount": "لا عناصر | عنصر واحد | {count} عناصر",
+    "sourceLocal": "Yonder",
+    "curation": {
+      "closed": "مغلقة",
+      "open": "مفتوحة",
+      "curated": "منسقة"
+    },
+    "subscribed": {
+      "yonder": "متابعة Yonder",
+      "actor": "متابعة المالك",
+      "pull": "سحب"
+    },
+    "lastUpdated": "آخر تحديث {time}",
+    "neverUpdated": "لم تُحدَّث أبداً",
+    "checkUpdates": "التحقق من التحديثات",
+    "follow": "متابعة",
+    "unfollow": "إلغاء المتابعة",
+    "followRemote": "متابعة مجموعة بعيدة",
+    "remoteUrl": "عنوان المجموعة البعيدة",
+    "transport": "نوع المتابعة",
+    "transportPull": "سحب (تحديث)",
+    "transportActor": "متابعة المالك",
+    "transportYonder": "متابعة مجموعة Yonder",
+    "emptyFollowing": "لا تتابع أي مجموعات.",
+    "emptyItems": "لا توجد منشورات مرئية في هذه المجموعة.",
+    "signIn": "سجّل الدخول لإدارة المجموعات.",
+    "removeItem": "إزالة من المجموعة",
+    "sensitive": "حساسة",
+    "wideningNote": "لا تُرسَل العناصر الموجودة إلى المتابِعين."
   }
 }

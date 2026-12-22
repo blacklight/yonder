@@ -6,6 +6,7 @@ import { useInstanceStore } from "@/stores/instance";
 import ProfilePage from "./ProfilePage.vue";
 import { ApiError } from "@/api/errors";
 import type { Account, Status } from "@/api/entities";
+import type { Collection } from "@/api/entities";
 
 vi.mock("@/api/accounts", async (orig) => {
   const m = await orig<typeof import("@/api/accounts")>();
@@ -45,6 +46,10 @@ vi.mock("@/api/events", () => ({
       ? (new URL(url, location.origin).searchParams.get("cursor") ?? undefined)
       : undefined,
 }));
+vi.mock("@/api/collections", async (orig) => {
+  const m = await orig<typeof import("@/api/collections")>();
+  return { ...m, accountCollections: vi.fn() };
+});
 import {
   lookup,
   getAccount,
@@ -61,6 +66,7 @@ import {
 } from "@/api/lists";
 import { adminAccountAction } from "@/api/admin";
 import { reverseAdminAction } from "@/api/adminUsers";
+import { accountCollections } from "@/api/collections";
 
 class FakeObserver {
   static last: FakeObserver;
@@ -160,6 +166,24 @@ function status(over: Partial<Status> = {}): Status {
   } as Status;
 }
 
+function collection(over: Partial<Collection> = {}): Collection {
+  return {
+    id: "11",
+    title: "Recipes",
+    description: null,
+    visibility: "public",
+    curation: "closed",
+    sensitive: false,
+    items_count: 2,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    account: account({}),
+    source: "local",
+    subscribed: null,
+    ...over,
+  };
+}
+
 async function openProfile(path: string) {
   const { wrapper, router } = mountWith(ProfilePage);
   await router.push(path);
@@ -194,6 +218,8 @@ describe("ProfilePage", () => {
     });
     listEventsMock.mockReset();
     listEventsMock.mockResolvedValue({ items: [], next: undefined });
+    vi.mocked(accountCollections).mockReset();
+    vi.mocked(accountCollections).mockResolvedValue([]);
     document.title = "";
   });
 
@@ -1231,6 +1257,78 @@ describe("ProfilePage", () => {
       });
       await flushPromises();
       expect(wrapper.text()).toContain("once");
+    });
+  });
+
+  describe("Collections tab", () => {
+    function setCollectionsEnabled(enabled: boolean) {
+      useInstanceStore().entity = {
+        yonder: { collections_enabled: enabled, events_enabled: false },
+      } as never;
+    }
+
+    const tabLabels = (wrapper: ReturnType<typeof mountWith>["wrapper"]) =>
+      wrapper.findAll(".tabs button").map((b) => b.text());
+
+    it("is hidden when the instance feature flag is off", async () => {
+      setCollectionsEnabled(false);
+      vi.mocked(accountCollections).mockResolvedValue([collection()]);
+      vi.mocked(lookup).mockResolvedValue(account({ acct: "alice" }));
+      const wrapper = await openProfile("/@alice");
+      await flushPromises();
+      expect(tabLabels(wrapper)).toEqual(["Posts", "Media"]);
+      expect(accountCollections).not.toHaveBeenCalled();
+    });
+
+    it("is hidden when the account has no viewer-visible collections", async () => {
+      setCollectionsEnabled(true);
+      vi.mocked(lookup).mockResolvedValue(account({ acct: "alice" }));
+      const wrapper = await openProfile("/@alice");
+      await flushPromises();
+      expect(accountCollections).toHaveBeenCalledWith("1");
+      expect(tabLabels(wrapper)).toEqual(["Posts", "Media"]);
+    });
+
+    it("appears and renders collection cards when at least one is visible", async () => {
+      setCollectionsEnabled(true);
+      vi.mocked(accountCollections).mockResolvedValue([collection()]);
+      vi.mocked(lookup).mockResolvedValue(account({ id: "1", acct: "alice" }));
+      const wrapper = await openProfile("/@alice");
+      await flushPromises();
+      expect(tabLabels(wrapper)).toContain("Collections");
+      const tab = wrapper
+        .findAll(".tabs button")
+        .find((b) => b.text() === "Collections")!;
+      await tab.trigger("click");
+      await flushPromises();
+      const card = wrapper.find("[data-testid='profile-collection-card']");
+      expect(card.exists()).toBe(true);
+      expect(card.text()).toContain("Recipes");
+      expect(card.text()).toContain("Public");
+    });
+
+    it("links remote collection cards to their detail page", async () => {
+      setCollectionsEnabled(true);
+      vi.mocked(accountCollections).mockResolvedValue([
+        collection({
+          id: "remote:99",
+          title: "Remote picks",
+          source: "pixelfed.example",
+        }),
+      ]);
+      vi.mocked(lookup).mockResolvedValue(account({ id: "1", acct: "alice" }));
+      const wrapper = await openProfile("/@alice");
+      await flushPromises();
+      const tab = wrapper
+        .findAll(".tabs button")
+        .find((b) => b.text() === "Collections")!;
+      await tab.trigger("click");
+      await flushPromises();
+      const link = wrapper.find(
+        "[data-testid='profile-collection-card'] a.profile__collection-title",
+      );
+      expect(link.exists()).toBe(true);
+      expect(link.attributes("href")).toBe("/collections/remote%3A99");
     });
   });
 });

@@ -207,6 +207,10 @@ pub(crate) fn yonder_metadata(config: &crate::config::Config) -> Value {
         // `groups_enabled` — the SPA exposes group creation/discovery
         // surfaces only while local groups are enabled.
         "groups_enabled": config.groups.enabled,
+        // `collections_enabled` — the SPA exposes the save sheet, the
+        // Collections page and the profile tab only while the feature
+        // gate is on (absent means off for older servers).
+        "collections_enabled": config.collections.enabled,
         // Profile-directory gates — global covers the whole known
         // Fediverse, local additionally admits this instance's users.
         "directory_enabled": config.instance.directory_enabled,

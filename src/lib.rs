@@ -10,6 +10,7 @@ pub mod auth;
 pub mod banner;
 pub mod cache;
 pub mod cli;
+pub mod collections;
 pub mod config;
 pub mod db;
 pub mod emoji;

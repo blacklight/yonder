@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { DOMWrapper, flushPromises } from "@vue/test-utils";
 import { mountWith } from "@/test/render";
 import { useAuthStore } from "@/stores/auth";
+import { useInstanceStore } from "@/stores/instance";
 import StatusCard from "./StatusCard.vue";
 import type { Status } from "@/api/entities";
 
@@ -88,6 +89,12 @@ describe("StatusCard", () => {
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(
       () => scrollHeight,
     );
+    // StatusFooter asks the shared instance store whether collections
+    // are enabled. Seed an unrelated-feature-off entity so that lazy fetch
+    // does not interleave with the API calls each interaction test asserts.
+    useInstanceStore().entity = {
+      yonder: { collections_enabled: false },
+    } as never;
   });
 
   it("renders header, content and footer", () => {
@@ -165,6 +172,40 @@ describe("StatusCard", () => {
     const { wrapper } = mountWith(StatusCard, { props: { status: s } });
     expect(wrapper.text()).toContain("boosted");
     expect(wrapper.find(".status-card__content").html()).toContain("inner");
+  });
+
+  it("shows the source collection annotation on an annotated boost", () => {
+    const s = status({
+      reblog: status({ id: "9" }),
+      yonder: {
+        collections: [{ id: "11", title: "Recipes" }],
+      } as never,
+    });
+    const { wrapper } = mountWith(StatusCard, { props: { status: s } });
+    const note = wrapper.find("[data-testid='collection-source']");
+    expect(note.exists()).toBe(true);
+    expect(note.text()).toContain("from");
+    expect(note.text()).toContain("Recipes");
+    expect(note.find("a").exists()).toBe(true);
+  });
+
+  it("omits the collection annotation without accessible collections", () => {
+    const plain = mountWith(StatusCard, {
+      props: { status: status({ reblog: status({ id: "9" }) }) },
+    });
+    expect(
+      plain.wrapper.find("[data-testid='collection-source']").exists(),
+    ).toBe(false);
+    plain.wrapper.unmount();
+
+    const empty = status({
+      reblog: status({ id: "9" }),
+      yonder: { collections: [] } as never,
+    });
+    const mounted = mountWith(StatusCard, { props: { status: empty } });
+    expect(
+      mounted.wrapper.find("[data-testid='collection-source']").exists(),
+    ).toBe(false);
   });
 
   it("hides content behind a CW and toggles it", async () => {
@@ -407,6 +448,26 @@ describe("StatusCard", () => {
         String(c[0]).includes("/admin/statuses/1/action"),
       ),
     ).toBe(true);
+  });
+
+  it("offers removing from the collection only when the view allows it", async () => {
+    const label = "Remove from collection";
+    const { wrapper } = mountWith(StatusCard, { props: { status: status() } });
+    await wrapper.get(".menu__trigger").trigger("click");
+    expect(menuItems().some((i) => i.text().includes(label))).toBe(false);
+    wrapper.unmount();
+
+    const removable = mountWith(StatusCard, {
+      props: { status: status(), removableFromCollection: true },
+    });
+    await removable.wrapper.get(".menu__trigger").trigger("click");
+    await menuItems()
+      .find((i) => i.text().includes(label))!
+      .trigger("click");
+    await flushPromises();
+    const emitted = removable.wrapper.emitted("removeFromCollection");
+    expect(emitted).toHaveLength(1);
+    expect((emitted![0][0] as Status).id).toBe("1");
   });
 
   it("public posts offer an Embed item that opens the snippet modal", async () => {

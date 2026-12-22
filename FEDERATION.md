@@ -15,6 +15,7 @@ interoperability notes (FEP-8a8e).
 | FEP-0449 (quote controls) | quotes with consent |
 | FEP-044f (QuoteRequest) | outbound quote requests |
 | FEP-8a8e (FEP for Events) | implemented; live interop pending — see below |
+| FEP-400e (collection consent) | `canCollect` advertisement, enforcement and withdrawal — see Collections below |
 | Webmention | incoming verification + outgoing notifications |
 | NodeInfo 2.0/2.1 | yes |
 
@@ -234,6 +235,205 @@ content itself — with two consequences worth knowing:
   it is documented rather than worked around.
 - **Blocking/muting/reports are account-shaped** and behave exactly as
   they do for any other profile.
+
+## Collections
+
+Yonder federates user-curated collections of posts (the feature is
+gated by `collections.enabled`, default off). Everything below only
+applies when the gate is on; when it is off the API and the AP routes
+are 404 and inbound collection activities fall back to the generic
+unhandled-interaction recording.
+
+### Document shape and namespace
+
+A collection is served as an `OrderedCollection` at
+`/ap/users/{username}/collections/{id}` with `attributedTo`, `name`,
+`summary`, `sensitive`, `published`, `updated`, `totalItems`,
+`curation` (only `closed` in v1) and `first`/`last` page links. Pages
+(`?page=N`, 20 items) are `OrderedCollectionPage` documents whose
+`orderedItems` are status URI strings — never embedded objects — so
+receivers always dereference posts from their origin. Lifecycle
+`Create`/`Update` activities additionally embed up to 200 item URIs as
+inline `orderedItems`; that bounded copy is the replication artifact
+for rate-limited add bursts, while ordinary HTTP dereferencing remains
+paged.
+
+Collection ids are snowflakes for collections created after migration
+`0077`. Collections that existed before it keep their sequential ids,
+which stay enumerable. They are not re-keyed automatically: the id is
+part of the document URI that remote servers have already cached and
+referenced, so re-keying breaks those references. Re-keying an existing
+collection needs an explicit decision and a redirect plan.
+
+Extension terms
+live in the `https://w3id.org/yonder/ns#` namespace (prefix `yonder`):
+`curation`, `collectionVisibility`, `collections` and
+`sourceCollections`. The actor document advertises
+`collections` — an `OrderedCollection` index of the owner's `public`
+collection ids — and its collection consent policy (see `canCollect`
+below). A Yonder instance consumes that advertisement for discovery:
+rendering a remote profile fetches the index (signed), caches each
+listed document through the same ingest path as pull subscribe, and
+serves the visible cached rows on the profile's Collections tab. The
+index is refetched at most once per hour; an incomplete refresh (a
+fetch failure, or more than five stale documents in one view) is
+retried after five minutes, and a profile view refreshes at most five
+documents, so anonymous profile views cannot drive unbounded outbound
+requests. Origins the instance suspends or does not federate with
+(including allowlist misses) are never contacted, and suspended owners
+are hidden. An unreachable or non-Yonder origin yields an empty tab
+rather than an error. Collections are also searchable:
+`type=collections` (and untyped text search) matches local
+`title`/`description` and cached remote `title`/`summary` under the
+same visibility rules as the collections API — the recorded hint for
+remote rows, plus the owner's state, suspended domains and the
+federation allowlist. Only collections this instance has already seen
+(profile discovery, a subscription or a push) are searchable.
+
+Serving rules: `public` collections are anonymous-readable (or
+signed-fetch when `federation.authorized_fetch` is on);
+`followers_only` collections require a verified HTTP signature whose
+signer is an accepted follower of the owner or a Tier-A subscriber —
+any other signer, including a remote instance actor, gets 404;
+`local` and `private` collections are always 404 on the AP route.
+Remote signers are never shown `followers_only`/`private`/`direct`
+items: they are filtered out of both `orderedItems` and `totalItems`.
+
+### `Add`/`Remove` outbound and the delivery ledger
+
+Adding a post to a federated (`public`/`followers_only`) collection
+sends `Add{actor: owner, object: status URI, target: collection id}`
+to the owner's remote follower inboxes plus the accepted Tier-A
+subscriber inboxes, deduplicated by shared inbox. Only
+`public`/`unlisted` posts are pushed — anything else goes to no remote
+recipient because receivers could not dereference it. The post
+author's inbox is added when the author is remote and in the
+collection's audience. Every recipient inbox is recorded in a delivery
+ledger whether or not the activity is sent, and `Remove` (same shape)
+goes to exactly the ledger inboxes of that item, after which those
+rows are cleared. `Add` is rate-limited: beyond 10 distinct posts per
+collection per minute the burst is folded into one debounced `Update`
+of the collection document 60 seconds later (ledger rows are still
+recorded, so a later narrowing is exact). That document carries the
+bounded inline item list described above, so Yonder receivers can
+materialize folded adds without needing to re-fetch a possibly
+followers-only document. `Remove` is never rate-limited.
+
+### Receive rules
+
+Inbound `Add`/`Remove` are only routed to the collection pipeline
+when the target is a known remote collection owned by the signer, or —
+for `Remove` — a local collection URL (the author-withdrawal path: the
+post's author may withdraw their post from someone else's collection,
+and only the author's `Remove` is honoured). Everything else,
+including `Add`s from non-owners or for unknown collections, falls
+through to the unhandled-interaction recording. Routed activities are
+processed asynchronously in a job, never inline in the inbox handler.
+
+### Lifecycle activities
+
+`Create`/`Update`/`Delete` of the collection document are sent to the
+same recipient set. `Create` is emitted the first time a collection
+reaches a federated visibility (and sets `published`); later
+transitions are `Update`s. `to` is the Public URI only for `public`
+collections, otherwise the owner's followers collection. `Delete`
+additionally goes to every ledger inbox and clears the ledger.
+Widening a collection never re-`Add`s existing items — peers learn
+them from the document; narrowing to `private`/`local` sends `Remove`
+for every ledger item, and narrowing `public` → `followers_only` sends
+`Remove` only to the ledger inboxes no longer in the audience. A post
+that is tombstoned or becomes too narrow for a collection is removed
+from it with the same ledger-exact `Remove`.
+
+### Follow tiers
+
+Two subscription transports federate:
+
+- **Tier A (`yonder`)** — a `Follow` whose object is the collection
+  document itself. Remote follows are accepted (`Accept`) for `public`
+  and `followers_only` collections without requiring a follow of the
+  owner actor; `local`/`private` collections, suspended actors and
+  blocked owner/signer pairs are answered with `Reject`. `Undo` of the
+  follow removes the subscription, and a block in either direction
+  severs existing collection subscriptions in both directions.
+  Outbound Tier-A follows settle when the remote `Accept` arrives.
+- **Tier B (`actor`)** — a plain actor `Follow` of the collection
+  owner, flagged internally as `collection_only`. Ordinary posts of
+  the owner stay out of the follower's home timeline and
+  notifications; only collection boosts (below) surface. A later
+  normal follow clears the flag, and unfollowing flips it back while
+  the subscription remains; removing the last subscription severs the
+  edge with the usual `Undo`.
+
+Account migration is deliberately not transitive for collections in v1:
+collection objects remain anchored to their original owner actor, and
+`collection_only` edges are not rewritten as ordinary follows. Once a verified
+move finishes migrating ordinary followers, any remaining collection-only edge
+to the origin is terminated instead: the derived actor-transport subscriptions
+are removed with it and therefore render as unsubscribed rather than silently
+inert. The subscriber can follow the collection again at its new owner or
+location once the remote server republishes it.
+
+### Boosts and the annotation
+
+A verified inbound `Add` creates a plain `Announce` boost for every
+local account with a matching accepted Tier-A or Tier-B subscription,
+provided the added target is `public`/`unlisted` and the subscriber
+can load it. A plain owner follow never auto-boosts. When a pushed
+collection `Create`/`Update` carries inline items, items that join the
+membership are boosted the same way — this is how adds folded by the
+burst limit catch up. An item boosts once its status is local, and only
+items that joined through a pushed document are eligible: items already
+cached (by a pull or an earlier push) are not boosted, and a retried or
+replayed revision does not rewrite membership, so an owner `Remove`
+made in between stays effective. Pull refreshes never create boosts. The boost
+status entity carries a `yonder.collections` annotation
+(`[{id|uri, title}]`) naming the source collection while the viewer
+may access it, and the item is cached against the remote collection.
+
+### `canCollect` (FEP-400e)
+
+Authors control whether their posts may be collected through the
+`can_collect` setting (`everyone`/`followers`/`nobody`, default
+`everyone`). The actor document advertises it as
+`interactionPolicy.canCollect.automaticApproval` (the Pixelfed
+`canCollect` term): the Public URI for `everyone`, the followers
+collection URL for `followers`, the actor id for `nobody`. Shared
+collections refuse adds that violate the author's policy; `private`
+collections and one's own posts are exempt. When the policy tightens —
+locally through the settings API, or because a remote actor document
+re-ingest reads a stricter value — a reconciliation sweep removes the
+author's items from every shared collection (with the ledger-exact
+`Remove`) and notifies the affected collection owners; a daily sweep
+covers the `followers` policy when the collection owner stops
+following the author. A remote `manualApproval`-only policy is stored
+as `nobody`. Inbound author `Remove`s against local collections are
+the withdrawal path; outbound withdrawals send `Remove` to the remote
+owner's inbox.
+
+### Visibility transitions
+
+Collection visibility is ordered `private` < `followers_only` <
+`local` < `public`, and a collection may never be wider than its
+posts: adding a too-narrow post is refused, widening a collection with
+non-conforming items is refused with the failing status ids, and a
+post whose visibility narrows (or that is tombstoned) is swept out of
+every collection that can no longer hold it.
+
+### Pixelfed interop
+
+Pull ingest understands both `OrderedCollection` and Pixelfed's
+`PostCollection` documents: a remote collection can be followed by URI
+(`pull` transport), is fetched with signed, SSRF-guarded GETs, walks
+`first`/`next` pages under hard caps (10 pages, 200 items, 100 items
+per author), and requires page links and redirects to stay on the
+collection's origin. Ingest materializes only verified statuses fetched
+from their origin, and is refreshed when older than 24 h with hash-based
+change detection (unchanged lists skip the item replacement). Pixelfed
+**push** ingest — inbound `Add`/`Remove`/`Update` for a collection
+whose stored type is `PostCollection` — is **off by default** (the
+`collections.pixelfed_push` flag) and those activities are left to the
+unhandled-interaction recording while it is off.
 
 ## FEP-8a8e: Events
 

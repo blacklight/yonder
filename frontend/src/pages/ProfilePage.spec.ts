@@ -1306,5 +1306,29 @@ describe("ProfilePage", () => {
       expect(card.text()).toContain("Recipes");
       expect(card.text()).toContain("Public");
     });
+
+    it("links remote collection cards to their detail page", async () => {
+      setCollectionsEnabled(true);
+      vi.mocked(accountCollections).mockResolvedValue([
+        collection({
+          id: "remote:99",
+          title: "Remote picks",
+          source: "pixelfed.example",
+        }),
+      ]);
+      vi.mocked(lookup).mockResolvedValue(account({ id: "1", acct: "alice" }));
+      const wrapper = await openProfile("/@alice");
+      await flushPromises();
+      const tab = wrapper
+        .findAll(".tabs button")
+        .find((b) => b.text() === "Collections")!;
+      await tab.trigger("click");
+      await flushPromises();
+      const link = wrapper.find(
+        "[data-testid='profile-collection-card'] a.profile__collection-title",
+      );
+      expect(link.exists()).toBe(true);
+      expect(link.attributes("href")).toBe("/collections/remote%3A99");
+    });
   });
 });

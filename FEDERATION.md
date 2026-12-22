@@ -284,8 +284,11 @@ requests. Origins the instance suspends or does not federate with
 are hidden. An unreachable or non-Yonder origin yields an empty tab
 rather than an error. Collections are also searchable:
 `type=collections` (and untyped text search) matches local
-`title`/`description` under the same visibility rule as the
-collections API, and a suspended owner's collections are excluded.
+`title`/`description` and cached remote `title`/`summary` under the
+same visibility rules as the collections API — the recorded hint for
+remote rows, plus the owner's state, suspended domains and the
+federation allowlist. Only collections this instance has already seen
+(profile discovery, a subscription or a push) are searchable.
 
 Serving rules: `public` collections are anonymous-readable (or
 signed-fetch when `federation.authorized_fetch` is on);

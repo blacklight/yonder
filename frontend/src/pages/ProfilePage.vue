@@ -1278,15 +1278,11 @@ watch([showReplies, showBoosts], () => {
                 data-testid="profile-collection-card"
               >
                 <router-link
-                  v-if="collection.source === 'local'"
                   :to="`/collections/${encodeURIComponent(collection.id)}`"
                   class="profile__collection-title"
                 >
                   {{ collection.title }}
                 </router-link>
-                <span v-else class="profile__collection-title">
-                  {{ collection.title }}
-                </span>
                 <span class="profile__collection-meta">
                   {{ t(`collections.visibility.${collection.visibility}`) }} ·
                   {{ t("collections.itemCount", collection.items_count) }} ·

@@ -1,5 +1,56 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- `collections`: Add federated post collections — collection CRUD, archive
+  transfer, and the web collections UI, plus federation of collection
+  documents, item Add/Remove activities, lifecycle updates, tiered
+  subscriptions, and Pixelfed-compatible pull ingest
+  ([`bd78ac2`](https://git.platypush.tech/blacklight/yonder/commit/bd78ac236f062d591db63958beffdfe1c5671690)).
+- `collections`: Make collections discoverable and searchable — remote
+  profiles discover collections through the actor-advertised collections
+  index, `type=collections` and text search match local collection titles
+  and descriptions, and new collections mint Snowflake ids
+  ([#4](https://git.platypush.tech/blacklight/yonder/issues/4)).
+  ([`9cd2a7c`](https://git.platypush.tech/blacklight/yonder/commit/9cd2a7c1aef1101472198561c672e753573961c5))
+- Strip tracking parameters (`utm_*` and friends) from post links, inbound
+  and outbound — local submits, stored remote content, and link-preview
+  fetches no longer carry campaign trackers or click IDs
+  ([`90a50ca`](https://git.platypush.tech/blacklight/yonder/commit/90a50cad32451393f8d7111368f077b72ead181d)).
+
+### Fixed
+
+- `db`: Replace the `OR`-based account lookup with indexed probes, fixing
+  pool-timeout 500s under federation load, and report an unreachable remote
+  outbox as 502 Upstream instead of a 500
+  ([`2d52c50`](https://git.platypush.tech/blacklight/yonder/commit/2d52c50ea7a89d3a5556b03549e3800eb0694584)).
+- `urls`: Match tracker parameters after form-style decoding of query keys,
+  so obfuscated tracker keys are still stripped while surviving query
+  segments are preserved byte-for-byte
+  ([`d4a97ac`](https://git.platypush.tech/blacklight/yonder/commit/d4a97ac2264c53aa19d9d32c9678d248580a989b)).
+- `posts`: Strip trackers from URL-shaped anchor text, so remote content
+  whose anchor text is the URL (Mastodon's invisible-span markup) no longer
+  displays `utm_*` next to a clean href, including rows stored before the
+  fix
+  ([`bcfb9fc`](https://git.platypush.tech/blacklight/yonder/commit/bcfb9fca3b701d00ed41f783602a69870556a1d9)).
+- `embed`: Strip Mastodon's leading "RE:" quote marker without consuming
+  the body or trailing hashtag links
+  ([`0a72472`](https://git.platypush.tech/blacklight/yonder/commit/0a72472a2735fbc4ea78a39c8e2b229433f33006)).
+- Avoid an extra allocation when stripping anchor-text trackers
+  ([`718b439`](https://git.platypush.tech/blacklight/yonder/commit/718b4390b9b4da20bce7fbbb1d3b67de2cd86d76)).
+- `collections`: Key collection boosts on membership instead of document
+  resolution, so pull-cached backlog never boosts, owner removals survive
+  redelivery, and pending boosts settle without replaying the snapshot
+  ([`707ae1a`](https://git.platypush.tech/blacklight/yonder/commit/707ae1a306f96361bf65e0e48143fe8066c60e77)).
+- `collections`: Make remote collections discoverable and counted — remote
+  profile cards render as links to their detail page, the items count no
+  longer reads as "no items" between document refreshes, and cached remote
+  collections are searchable under the recorded visibility hint
+  ([#4](https://git.platypush.tech/blacklight/yonder/issues/4)).
+  ([`d1287c9`](https://git.platypush.tech/blacklight/yonder/commit/d1287c982ee52df048ac1a94f9442bb36def2dbf))
+
 ## 1.1.2
 
 ### Added

@@ -2578,3 +2578,141 @@ async fn failed_remote_documents_are_retried_before_the_index_ttl() {
     let (retried, _) = index_fetch_row(&env.state.db, owner_id).await.unwrap();
     assert_ne!(retried, first_fetch, "the failed document was retried");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_collection_search_respects_visibility() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let (public_id, _, _) =
+        insert_cached_remote_collection(&env.state.db, "searchpub", "public").await;
+    let (followers_id, followers_owner, _) =
+        insert_cached_remote_collection(&env.state.db, "searchfol", "followers_only").await;
+
+    // Anonymous callers find the cached public collection; the
+    // followers_only hint keeps its collection out of the results.
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=searchpub&type=collections",
+        None,
+        None,
+    )
+    .await;
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["id"], json!(format!("remote:{public_id}")));
+    assert_eq!(hits[0]["title"], json!("searchpub"));
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=searchfol&type=collections",
+        None,
+        None,
+    )
+    .await;
+    assert!(body["collections"].as_array().unwrap().is_empty(), "{body}");
+
+    // A local follower of the remote owner passes the hint gate.
+    let viewer = register(&env.app, "searchviewer", "searchviewer@example.com").await;
+    let viewer_id = account_id(&env.state.db, "searchviewer").await;
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(viewer_id)
+        .bind(followers_owner)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=searchfol&type=collections",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    let hits = body["collections"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["id"], json!(format!("remote:{followers_id}")));
+
+    // Untyped text search populates the collections bucket too.
+    let (_, _, body) = request(&env.app, "GET", "/api/v2/search?q=searchpub", None, None).await;
+    assert_eq!(body["collections"].as_array().unwrap().len(), 1, "{body}");
+
+    // A suspended owner vanishes from search.
+    sqlx::query("UPDATE accounts SET suspended_at = now() WHERE id = $1")
+        .bind(followers_owner)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=searchfol&type=collections",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert!(body["collections"].as_array().unwrap().is_empty(), "{body}");
+
+    // A suspended origin domain vanishes from search.
+    sqlx::query(
+        "INSERT INTO domain_blocks (domain, severity) VALUES ('remote.example', 'suspend')",
+    )
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (_, _, body) = request(
+        &env.app,
+        "GET",
+        "/api/v2/search?q=searchpub&type=collections",
+        None,
+        None,
+    )
+    .await;
+    assert!(body["collections"].as_array().unwrap().is_empty(), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_items_count_prefers_materialized_rows() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(true).await else {
+        return;
+    };
+    let (remote_id, owner_id, _) =
+        insert_cached_remote_collection(&env.state.db, "countpush", "public").await;
+
+    // A pushed Add arrived after the document fetch: the materialized
+    // rows now exceed the stale document total, and the count must not
+    // go backwards.
+    let status_id: i64 = sqlx::query_scalar(
+        "INSERT INTO statuses (account_id, content, visibility, local, uri, url) \
+         VALUES ($1, 'second', 'public', false, $2, $2) RETURNING id",
+    )
+    .bind(owner_id)
+    .bind("https://remote.example/objects/countpush-second")
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(store::append_remote_item(
+        &env.state.db,
+        remote_id,
+        status_id,
+        owner_id,
+        "https://remote.example/statuses/countpush-second",
+        2,
+        10,
+    )
+    .await
+    .unwrap());
+    let (code, _, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/yonder/remote-collections/{remote_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["items_count"], json!(2), "{body}");
+}

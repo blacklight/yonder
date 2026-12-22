@@ -629,6 +629,63 @@ pub async fn list_remote_by_owner(
     Ok(rows.iter().map(remote_row).collect())
 }
 
+/// The viewer-dependent facts [`access::can_view`] needs for a cached
+/// remote collection. Remote visibility is only a hint, but for
+/// audience filtering it must fail closed exactly like a local
+/// collection. Shared by the collections API and search so both apply
+/// one visibility rule.
+pub async fn remote_viewer_facts(
+    db: &PgPool,
+    remote: &RemoteCollectionRow,
+    viewer: Option<i64>,
+) -> Result<access::Viewer> {
+    let revoked = access::Viewer {
+        access_revoked: true,
+        ..access::Viewer::default()
+    };
+    if !crate::social::visibility::visible(db, remote.owner_account_id).await? {
+        return Ok(revoked);
+    }
+    let Some(viewer) = viewer else {
+        return Ok(access::Viewer::default());
+    };
+    if !crate::social::visibility::visible(db, viewer).await?
+        || (viewer != remote.owner_account_id
+            && crate::social::visibility::pair_blocked(db, viewer, remote.owner_account_id).await?)
+    {
+        return Ok(revoked);
+    }
+    let is_local: bool = sqlx::query_scalar("SELECT domain IS NULL FROM accounts WHERE id = $1")
+        .bind(viewer)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false);
+    let follows_owner: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM follows \
+         WHERE account_id = $1 AND target_account_id = $2)",
+    )
+    .bind(viewer)
+    .bind(remote.owner_account_id)
+    .fetch_one(db)
+    .await?;
+    let is_tier_a_subscriber: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM collection_follows \
+         WHERE account_id = $1 AND remote_collection_id = $2 AND transport = 'yonder' \
+           AND accepted_at IS NOT NULL)",
+    )
+    .bind(viewer)
+    .bind(remote.id)
+    .fetch_one(db)
+    .await?;
+    Ok(access::Viewer {
+        is_owner: viewer == remote.owner_account_id,
+        is_local,
+        follows_owner,
+        is_tier_a_subscriber,
+        access_revoked: false,
+    })
+}
+
 /// Search candidates: local collections of a live owner whose title or
 /// description matches the ILIKE pattern, newest first, strictly older
 /// than `before_id` when given. Viewer visibility is the caller's
@@ -654,6 +711,50 @@ pub async fn search_local_collections(
     .fetch_all(db)
     .await?;
     Ok(rows.iter().map(collection_row).collect())
+}
+
+/// Search candidates: cached remote collections of a live owner whose
+/// title or summary matches the ILIKE pattern, newest first, strictly
+/// older than `before_id` when given. Owner-level moderation gates
+/// (suspension, suspended domain, allowlist) and the viewer's block
+/// exclusions are applied here; the visibility hint is the caller's
+/// filter, so the caller pages through candidates until it has enough
+/// visible rows.
+pub async fn search_remote_collections(
+    db: &PgPool,
+    pattern: &str,
+    allowed: Option<&[String]>,
+    viewer: Option<i64>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<RemoteCollectionRow>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {REMOTE_COLS} FROM remote_collections rc \
+         WHERE (rc.title ILIKE $1 OR rc.summary ILIKE $1) \
+           AND ($2::bigint IS NULL OR rc.id < $2) \
+           AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = rc.owner_account_id AND {} \
+               AND NOT EXISTS (SELECT 1 FROM domain_blocks idb \
+                   WHERE idb.domain = a.domain AND idb.severity = 'suspend')) \
+           AND ($4::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM blocks b \
+               WHERE (b.account_id = $4 AND b.target_account_id = rc.owner_account_id) \
+                  OR (b.account_id = rc.owner_account_id AND b.target_account_id = $4))) \
+           AND ($4::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM account_domain_blocks d \
+               JOIN accounts a2 ON a2.id = rc.owner_account_id \
+               WHERE d.account_id = $4 AND a2.domain IS NOT NULL AND d.domain = a2.domain)) \
+           AND ($5::text[] IS NULL OR EXISTS (SELECT 1 FROM accounts a3 \
+               WHERE a3.id = rc.owner_account_id \
+                 AND (a3.domain IS NULL OR a3.domain = ANY($5)))) \
+         ORDER BY rc.id DESC LIMIT $3",
+        crate::social::visibility::VISIBLE
+    ))
+    .bind(pattern)
+    .bind(before_id)
+    .bind(limit)
+    .bind(viewer)
+    .bind(allowed.map(|list| list.to_vec()))
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(remote_row).collect())
 }
 
 /// Collections owned by `owner_id` containing `status_id`.

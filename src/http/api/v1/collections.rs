@@ -156,10 +156,13 @@ async fn remote_entity(
     remote: &RemoteCollectionRow,
     viewer: Option<i64>,
 ) -> Result<Value> {
-    let items_count = match remote.total_items {
-        Some(total) => i64::from(total),
-        None => store::remote_items(&state.db, remote.id).await?.len() as i64,
-    };
+    // The document's totalItems is only as fresh as the last fetch;
+    // pushed Add/Remove update the materialized rows in between, so the
+    // count must not go backwards with a stale total.
+    let cached_items = store::remote_items(&state.db, remote.id).await?.len() as i64;
+    let items_count = remote
+        .total_items
+        .map_or(cached_items, |total| i64::from(total).max(cached_items));
     let account = owner_entity(state, remote.owner_account_id).await?;
     let subscribed = subscription(
         &state.db,
@@ -209,61 +212,6 @@ async fn load_viewable(state: &AppState, id: i64, viewer: Option<i64>) -> Result
     Ok(collection)
 }
 
-/// Load the facts [`access::can_view`] needs for a cached remote
-/// collection. Remote visibility is only a hint, but for audience
-/// filtering it must fail closed exactly like a local collection.
-async fn remote_viewer_facts(
-    db: &PgPool,
-    remote: &RemoteCollectionRow,
-    viewer: Option<i64>,
-) -> Result<access::Viewer> {
-    let revoked = access::Viewer {
-        access_revoked: true,
-        ..access::Viewer::default()
-    };
-    if !crate::social::visibility::visible(db, remote.owner_account_id).await? {
-        return Ok(revoked);
-    }
-    let Some(viewer) = viewer else {
-        return Ok(access::Viewer::default());
-    };
-    if !crate::social::visibility::visible(db, viewer).await?
-        || (viewer != remote.owner_account_id
-            && crate::social::visibility::pair_blocked(db, viewer, remote.owner_account_id).await?)
-    {
-        return Ok(revoked);
-    }
-    let is_local: bool = sqlx::query_scalar("SELECT domain IS NULL FROM accounts WHERE id = $1")
-        .bind(viewer)
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false);
-    let follows_owner: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM follows \
-         WHERE account_id = $1 AND target_account_id = $2)",
-    )
-    .bind(viewer)
-    .bind(remote.owner_account_id)
-    .fetch_one(db)
-    .await?;
-    let is_tier_a_subscriber: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM collection_follows \
-         WHERE account_id = $1 AND remote_collection_id = $2 AND transport = 'yonder' \
-           AND accepted_at IS NOT NULL)",
-    )
-    .bind(viewer)
-    .bind(remote.id)
-    .fetch_one(db)
-    .await?;
-    Ok(access::Viewer {
-        is_owner: viewer == remote.owner_account_id,
-        is_local,
-        follows_owner,
-        is_tier_a_subscriber,
-        access_revoked: false,
-    })
-}
-
 async fn load_remote_viewable(
     state: &AppState,
     id: i64,
@@ -272,7 +220,7 @@ async fn load_remote_viewable(
     let remote = store::get_remote(&state.db, id)
         .await?
         .ok_or_else(|| Error::NotFound("remote collection".into()))?;
-    let facts = remote_viewer_facts(&state.db, &remote, viewer).await?;
+    let facts = store::remote_viewer_facts(&state.db, &remote, viewer).await?;
     if !access::can_view(&remote.visibility_hint, facts) {
         return Err(Error::NotFound("remote collection".into()));
     }
@@ -353,9 +301,12 @@ pub async fn list(
                 } else if let Some(remote_id) = row.remote_collection_id {
                     match store::get_remote(&state.db, remote_id).await? {
                         Some(remote) => {
-                            let facts =
-                                remote_viewer_facts(&state.db, &remote, Some(auth.account_id))
-                                    .await?;
+                            let facts = store::remote_viewer_facts(
+                                &state.db,
+                                &remote,
+                                Some(auth.account_id),
+                            )
+                            .await?;
                             access::can_view(&remote.visibility_hint, facts)
                         }
                         None => false,
@@ -1247,7 +1198,7 @@ pub async fn account_collections(
         // not spend the page limit or yield cursors of their own.
         let mut visible = Vec::new();
         for row in ingest::discover_account_collections(ap, id, &actor_id).await? {
-            let facts = remote_viewer_facts(&state.db, &row, viewer).await?;
+            let facts = store::remote_viewer_facts(&state.db, &row, viewer).await?;
             if access::can_view(&row.visibility_hint, facts) {
                 visible.push(row);
             }

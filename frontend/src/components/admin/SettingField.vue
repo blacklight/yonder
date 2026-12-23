@@ -21,6 +21,13 @@ const ENUM_OPTIONS: Record<string, string[]> = {
   "email.smtp_tls": ["off", "starttls", "implicit"],
 };
 
+// String-valued keys holding long, multi-line text — rendered as a
+// large textarea instead of a single-line input. The value is the
+// textarea's row count.
+const TEXTAREA_KEYS: Record<string, number> = {
+  "instance.custom_css": 14,
+};
+
 function kindOf(value: unknown): Kind {
   if (typeof value === "boolean") return "bool";
   if (typeof value === "number") return "number";
@@ -43,6 +50,9 @@ const kind = computed<Kind>(() =>
 );
 const selectOptions = computed(() =>
   props.entry.sensitive ? undefined : ENUM_OPTIONS[props.entry.toml_path],
+);
+const textareaRows = computed(() =>
+  props.entry.sensitive ? undefined : TEXTAREA_KEYS[props.entry.toml_path],
 );
 const draft = ref(props.entry.sensitive ? "" : serialize(props.entry.value));
 const checked = ref(props.entry.value === true);
@@ -166,16 +176,16 @@ function flashSaved() {
           />
           {{ checked ? t("admin.settings.on") : t("admin.settings.off") }}
         </label>
-        <template v-else-if="kind === 'json'">
-          <textarea
-            v-model="draft"
-            class="setting__textarea"
-            rows="3"
-            :disabled="pending"
-            :aria-label="entry.toml_path"
-            spellcheck="false"
-          />
-        </template>
+        <textarea
+          v-else-if="kind === 'json' || textareaRows"
+          v-model="draft"
+          class="setting__textarea"
+          :class="{ 'setting__textarea--code': kind !== 'json' }"
+          :rows="textareaRows ?? 3"
+          :disabled="pending"
+          :aria-label="entry.toml_path"
+          spellcheck="false"
+        />
         <select
           v-else-if="selectOptions"
           v-model="draft"
@@ -283,6 +293,12 @@ function flashSaved() {
   font-family: monospace;
   font-size: var(--font-sm, 0.8125rem);
   resize: vertical;
+}
+/* Multi-line text settings (e.g. custom CSS) get the full row width. */
+.setting__textarea--code {
+  max-width: none;
+  min-height: 18rem;
+  white-space: pre;
 }
 .setting__check {
   display: inline-flex;

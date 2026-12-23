@@ -133,6 +133,14 @@ directory_local_enabled = false
 # or empty keeps the public landing feed. Signed-in users still get the
 # normal home timeline.
 # single_user = "alice"
+# Custom CSS injected into the built-in web app's <head> after the
+# factory stylesheets, so it wins the cascade. Multi-line TOML string
+# ("""…"""); empty or unset disables. Also editable in the admin panel
+# (Settings → General), where the value is stored as a config overlay.
+# custom_css = """
+# .status-card { border-radius: 12px; }
+# a { text-underline-offset: 3px; }
+# """
 
 [i18n]
 # Locale used when neither the user's stored preference nor the

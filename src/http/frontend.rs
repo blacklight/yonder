@@ -170,9 +170,19 @@ pub async fn fallback(
         });
     }
     let response = if rel.as_os_str().is_empty() {
-        serve_entry(&frontend, head_extra.as_deref())
+        serve_entry(
+            &frontend,
+            head_extra.as_deref(),
+            entry_custom_css(&frontend, &config),
+        )
     } else {
-        serve_file(&frontend, &rel).unwrap_or_else(|| serve_entry(&frontend, head_extra.as_deref()))
+        serve_file(&frontend, &rel).unwrap_or_else(|| {
+            serve_entry(
+                &frontend,
+                head_extra.as_deref(),
+                entry_custom_css(&frontend, &config),
+            )
+        })
     };
     tag(&frontend.name, response)
 }
@@ -265,8 +275,12 @@ fn serve_file(frontend: &Frontend, rel: &Path) -> Option<Response> {
 /// of the builtin SPA, so it always resolves the admin default rather
 /// than a user's alternative frontend.
 pub fn spa_index(state: &AppState) -> Response {
-    let frontend = frontends::resolve_active(&state.config(), None);
-    tag(&frontend.name, serve_entry(&frontend, None))
+    let config = state.config();
+    let frontend = frontends::resolve_active(&config, None);
+    tag(
+        &frontend.name,
+        serve_entry(&frontend, None, entry_custom_css(&frontend, &config)),
+    )
 }
 
 /// SPA entry for a request path — resolves the active frontend and
@@ -281,7 +295,11 @@ pub fn spa_entry(state: &AppState, path: &str, user_choice: Option<&str>) -> Res
     let head_extra = feed_discovery(&config.instance.domain, path);
     tag(
         &frontend.name,
-        serve_entry(&frontend, head_extra.as_deref()),
+        serve_entry(
+            &frontend,
+            head_extra.as_deref(),
+            entry_custom_css(&frontend, &config),
+        ),
     )
 }
 
@@ -495,11 +513,41 @@ fn inject_head(bytes: &[u8], extra: &str) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// The instance custom CSS for `frontend` — the built-in SPA only;
+/// alternative frontends ship their own theming. `None` when unset.
+fn entry_custom_css<'a>(frontend: &Frontend, config: &'a crate::config::Config) -> Option<&'a str> {
+    (frontend.name == frontends::BUILTIN && !config.instance.custom_css.trim().is_empty())
+        .then_some(config.instance.custom_css.as_str())
+}
+
+/// Wrap admin CSS into a `<style>` element — `None` when unset/blank.
+/// The element is raw text, so a literal `</style>` in the value would
+/// close it early and let the rest surface as markup: every `<` is
+/// rewritten to the CSS escape `\3c ` (identical inside strings and
+/// comments, and `<` is not valid in selectors), which cannot end the
+/// element.
+fn custom_css_style(css: &str) -> Option<String> {
+    let css = css.trim();
+    if css.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<style id=\"yonder-custom-css\">\n{}\n</style>",
+        css.replace('<', "\\3c ")
+    ))
+}
+
 /// SPA entry: the frontend's `index.html` for any unmatched path, or
 /// the embedded placeholder when the builtin hasn't been built.
 /// `head_extra` is extra `<head>` markup (feed discovery links)
-/// spliced in for feed-backed routes.
-fn serve_entry(frontend: &Frontend, head_extra: Option<&str>) -> Response {
+/// spliced in for feed-backed routes; `custom_css` (raw CSS) is
+/// injected after it, so it lands last in `<head>` — after the
+/// factory stylesheets — and wins the cascade.
+fn serve_entry(
+    frontend: &Frontend,
+    head_extra: Option<&str>,
+    custom_css: Option<&str>,
+) -> Response {
     let entry = frontend
         .manifest
         .entry
@@ -512,11 +560,16 @@ fn serve_entry(frontend: &Frontend, head_extra: Option<&str>) -> Response {
     };
     let bytes = std::fs::read(&path).ok();
     let body = match bytes {
-        Some(bytes) => Body::from(
-            head_extra
+        Some(bytes) => {
+            let with_extra = head_extra
                 .and_then(|extra| inject_head(&bytes, extra))
-                .unwrap_or(bytes),
-        ),
+                .unwrap_or(bytes);
+            let with_css = match custom_css.and_then(custom_css_style) {
+                Some(style) => inject_head(&with_extra, &style).unwrap_or(with_extra),
+                None => with_extra,
+            };
+            Body::from(with_css)
+        }
         None if frontend.name == frontends::BUILTIN => Body::from(PLACEHOLDER),
         None => return (StatusCode::NOT_FOUND, "frontend entry not found").into_response(),
     };
@@ -707,6 +760,77 @@ mod tests {
         // No head → untouched (None), never guessed.
         assert!(inject_head(b"<html><body/></html>", "x").is_none());
         assert!(inject_head(&[0xff, 0xfe], "x").is_none());
+    }
+
+    #[test]
+    fn custom_css_style_wraps_and_escapes() {
+        let style = custom_css_style(".a { color: red }").unwrap();
+        assert!(style.starts_with("<style id=\"yonder-custom-css\">"));
+        assert!(style.ends_with("</style>"));
+        assert!(style.contains(".a { color: red }"));
+
+        // A `</style>` in the value cannot break out of the element.
+        let hostile = custom_css_style("</STYLE><script>alert(1)</script>").unwrap();
+        assert!(!hostile.contains("</STYLE"));
+        assert!(!hostile.contains("<script>"));
+        assert!(hostile.contains("\\3c "));
+        // Blank values inject nothing.
+        assert!(custom_css_style("").is_none());
+        assert!(custom_css_style("  \n\t").is_none());
+    }
+
+    #[test]
+    fn entry_custom_css_targets_builtin_only() {
+        let dir = frontends::testutil::temp_dir();
+        let mut config = frontends::testutil::config_in(&dir);
+        config.instance.custom_css = "body { color: red }".to_string();
+        let builtin = frontends::builtin(&config);
+        assert_eq!(
+            entry_custom_css(&builtin, &config),
+            Some("body { color: red }")
+        );
+        config.instance.custom_css = "  ".to_string();
+        assert_eq!(entry_custom_css(&builtin, &config), None);
+
+        // Alternative frontends keep their own theming.
+        config.instance.custom_css = "body { color: red }".to_string();
+        let alt = Frontend {
+            name: "alt".to_string(),
+            root: dir.clone(),
+            manifest: frontends::Manifest {
+                name: "alt".to_string(),
+                version: None,
+                source: None,
+                entry: "index.html".to_string(),
+            },
+        };
+        assert_eq!(entry_custom_css(&alt, &config), None);
+    }
+
+    #[tokio::test]
+    async fn serve_entry_injects_custom_css_last_in_head() {
+        let dir = frontends::testutil::temp_dir();
+        std::fs::write(dir.join("index.html"), "<html><head></head></html>").unwrap();
+        let frontend = Frontend {
+            name: frontends::BUILTIN.to_string(),
+            root: dir,
+            manifest: frontends::Manifest {
+                name: frontends::BUILTIN.to_string(),
+                version: None,
+                source: None,
+                entry: "index.html".to_string(),
+            },
+        };
+        let response = serve_entry(&frontend, Some("<link />"), Some("</style>x"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let html = String::from_utf8(body).unwrap();
+        // Feed-discovery markup first, the escaped style last — after
+        // every factory stylesheet in `<head>`.
+        assert!(html.contains("<head><link />\n<style id=\"yonder-custom-css\">"));
+        assert!(html.contains("\\3c /style>x\n</style>\n</head>"));
     }
 
     #[test]

@@ -121,6 +121,33 @@ describe("SettingField", () => {
     expect(JSON.parse(init.body as string)).toEqual({ value: "implicit" });
   });
 
+  it("renders multi-line text keys as a large textarea and saves verbatim", async () => {
+    const updated = entry({
+      toml_path: "instance.custom_css",
+      source: "overlay",
+      value: ".a { color: red }",
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() => json(updated));
+    const { wrapper } = mountWith(SettingField, {
+      props: {
+        entry: entry({ toml_path: "instance.custom_css", value: "" }),
+      },
+    });
+
+    const area = wrapper.get("textarea.setting__textarea--code");
+    expect(area.attributes("rows")).toBe("14");
+    await area.setValue(".a { color: red }\n");
+    await wrapper.get("button.btn").trigger("click");
+    await flushPromises();
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      value: ".a { color: red }\n",
+    });
+  });
+
   it("hides Reset when the value is not an overlay", () => {
     const { wrapper } = mountWith(SettingField, {
       props: { entry: entry() },

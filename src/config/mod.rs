@@ -467,6 +467,10 @@ pub struct InstanceConfig {
     /// landing feed. Must be a valid local username — validated in
     /// [`Config::validate`].
     pub single_user: Option<String>,
+    /// Admin-provided CSS injected into the built-in SPA's `<head>`
+    /// after the factory stylesheets (highest cascade priority).
+    /// Empty disables. Multi-line TOML: `custom_css = """…"""`.
+    pub custom_css: String,
 }
 
 impl InstanceConfig {
@@ -502,6 +506,7 @@ impl Default for InstanceConfig {
             directory_local_enabled: false,
             directory_excluded_domains: Vec::new(),
             single_user: None,
+            custom_css: String::new(),
         }
     }
 }

@@ -10,7 +10,18 @@ const props = withDefaults(
   { autoplay: false },
 );
 
+const emit = defineEmits<{
+  /** Intrinsic pixel size, once the video metadata is known. */
+  dimensions: [width: number, height: number];
+}>();
+
 const video = useTemplateRef<HTMLVideoElement>("video");
+
+function emitDimensions() {
+  const el = video.value;
+  if (el && el.videoWidth > 0 && el.videoHeight > 0)
+    emit("dimensions", el.videoWidth, el.videoHeight);
+}
 
 const poster = computed(() =>
   props.media.preview_url && props.media.preview_url !== props.media.url
@@ -34,6 +45,8 @@ const isHls = computed(() => {
 let hls: import("hls.js").default | null = null;
 
 onMounted(async () => {
+  // A cached video can have its metadata before the listener attaches.
+  emitDimensions();
   const el = video.value;
   if (!el || !isHls.value) return;
   if (el.canPlayType("application/vnd.apple.mpegurl")) return;
@@ -59,6 +72,7 @@ onBeforeUnmount(() => {
     playsinline
     :autoplay="autoplay || undefined"
     class="video-attachment"
+    @loadedmetadata="emitDimensions"
   />
 </template>
 

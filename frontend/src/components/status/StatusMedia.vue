@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, type CSSProperties } from "vue";
 import { useI18n } from "vue-i18n";
 import Modal from "@/components/ui/Modal.vue";
 import { safeHttpUrl } from "@/utils/sanitize";
@@ -24,6 +24,42 @@ const gallery = computed(() =>
 const revealed = ref(false);
 const altModal = ref<MediaAttachment | null>(null);
 const viewerIndex = ref<number | null>(null);
+
+// Width / height ratios, learned at runtime for media the backend has no
+// dimensions for (videos ship `meta: {}`; remote images may lack `meta`
+// too). `meta.original` wins when present.
+const runtimeRatios = ref<Record<string, number>>({});
+
+function setRatio(id: string, width: number, height: number) {
+  if (width > 0 && height > 0)
+    runtimeRatios.value = { ...runtimeRatios.value, [id]: width / height };
+}
+
+function onImgLoad(id: string, event: Event) {
+  const img = event.target as HTMLImageElement;
+  setRatio(id, img.naturalWidth, img.naturalHeight);
+}
+
+// Portrait media must not be stretched to the column width — the
+// `max-height` cap would crop it top/bottom (`object-fit: cover`).
+// With the ratio known, the box keeps the media's own aspect ratio.
+function ratioOf(m: MediaAttachment): number | null {
+  const o = m.meta?.original;
+  const meta =
+    o?.width && o?.height ? o.width / o.height : (o?.aspect ?? undefined);
+  const ratio = meta ?? runtimeRatios.value[m.id];
+  return ratio && Number.isFinite(ratio) ? ratio : null;
+}
+
+function isPortrait(m: MediaAttachment): boolean {
+  const ratio = ratioOf(m);
+  return ratio !== null && ratio < 1;
+}
+
+function ratioStyle(m: MediaAttachment): CSSProperties | undefined {
+  const ratio = ratioOf(m);
+  return isPortrait(m) ? { "--media-ratio": String(ratio) } : undefined;
+}
 
 // The badge sits over the media's bottom-right corner, which is where native
 // <video controls> renders its fullscreen button. Move it out of the way for
@@ -67,12 +103,18 @@ function altPlacement(type: MediaAttachment["type"]): string {
             :src="m.preview_url ?? m.url"
             :alt="m.description ?? ''"
             class="status-media__img"
+            :class="{ 'status-media__img--portrait': isPortrait(m) }"
+            :style="ratioStyle(m)"
+            @load="onImgLoad(m.id, $event)"
           />
         </button>
         <VideoAttachment
           v-else-if="m.type === 'video'"
           :media="m"
           class="status-media__img"
+          :class="{ 'status-media__img--portrait': isPortrait(m) }"
+          :style="ratioStyle(m)"
+          @dimensions="(w, h) => setRatio(m.id, w, h)"
         />
         <AudioPlayer v-else-if="m.type === 'audio'" :media="m" />
         <a
@@ -152,6 +194,19 @@ function altPlacement(type: MediaAttachment["type"]): string {
   object-fit: cover;
   border-radius: var(--radius-md);
   display: block;
+}
+/* Portrait media keeps its own aspect ratio: stretching it to the
+   column width would hit the height cap and crop it top/bottom. The
+   ratio comes from `meta.original`, or at runtime from the loaded
+   media (`--media-ratio` is set by the template). */
+.status-media__img--portrait {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 30rem;
+  aspect-ratio: var(--media-ratio);
+  object-fit: contain;
+  margin-inline: auto;
 }
 .status-media__alt {
   position: absolute;

@@ -156,4 +156,50 @@ describe("StatusMedia", () => {
     expect(wrapper.find(".status-media__img-btn").exists()).toBe(false);
     expect(wrapper.find("[data-testid='sensitive-cover']").exists()).toBe(true);
   });
+
+  it("sizes portrait media by its own aspect ratio", () => {
+    const { wrapper } = mountWith(StatusMedia, {
+      props: {
+        media: [
+          attachment({
+            meta: { original: { width: 1080, height: 1920, aspect: 0.5625 } },
+          }),
+          attachment({
+            id: "2",
+            meta: { original: { width: 1920, height: 1080, aspect: 1.7778 } },
+          }),
+        ],
+        sensitive: false,
+      },
+    });
+    const imgs = wrapper.findAll(".status-media__img");
+    expect(imgs[0].classes()).toContain("status-media__img--portrait");
+    expect(imgs[0].attributes("style")).toContain("--media-ratio");
+    expect(imgs[1].classes()).not.toContain("status-media__img--portrait");
+  });
+
+  it("learns the ratio of meta-less images when they load", async () => {
+    const { wrapper } = mountWith(StatusMedia, {
+      props: { media: [attachment({ preview_url: null })], sensitive: false },
+    });
+    const img = wrapper.get("img");
+    expect(img.classes()).not.toContain("status-media__img--portrait");
+    Object.defineProperty(img.element, "naturalWidth", { value: 720 });
+    Object.defineProperty(img.element, "naturalHeight", { value: 1280 });
+    await img.trigger("load");
+    expect(img.classes()).toContain("status-media__img--portrait");
+  });
+
+  it("applies the portrait ratio once the video metadata loads", async () => {
+    const { wrapper } = mountWith(StatusMedia, {
+      props: { media: [attachment({ type: "video" })], sensitive: false },
+    });
+    const video = wrapper.get("video");
+    expect(video.classes()).not.toContain("status-media__img--portrait");
+    Object.defineProperty(video.element, "videoWidth", { value: 1080 });
+    Object.defineProperty(video.element, "videoHeight", { value: 1920 });
+    await video.trigger("loadedmetadata");
+    expect(video.classes()).toContain("status-media__img--portrait");
+    expect(video.attributes("style")).toContain("--media-ratio");
+  });
 });

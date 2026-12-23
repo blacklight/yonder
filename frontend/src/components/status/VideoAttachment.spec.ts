@@ -38,4 +38,23 @@ describe("VideoAttachment", () => {
     });
     expect(wrapper.get("video").attributes("poster")).toBeUndefined();
   });
+
+  it("reports its intrinsic dimensions once metadata is loaded", async () => {
+    const { wrapper } = mountWith(VideoAttachment, {
+      props: { media: attachment() },
+    });
+    const video = wrapper.get<HTMLVideoElement>("video");
+    Object.defineProperty(video.element, "videoWidth", { value: 1080 });
+    Object.defineProperty(video.element, "videoHeight", { value: 1920 });
+    await video.trigger("loadedmetadata");
+    expect(wrapper.emitted("dimensions")).toEqual([[1080, 1920]]);
+  });
+
+  it("does not report dimensions without video tracks", async () => {
+    const { wrapper } = mountWith(VideoAttachment, {
+      props: { media: attachment() },
+    });
+    await wrapper.get("video").trigger("loadedmetadata");
+    expect(wrapper.emitted("dimensions")).toBeUndefined();
+  });
 });

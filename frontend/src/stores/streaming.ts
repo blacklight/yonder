@@ -129,6 +129,7 @@ export const useStreamingStore = defineStore("streaming", () => {
   }
 
   function connect() {
+    if (typeof window === "undefined") return;
     if (
       socket &&
       (socket.readyState === WebSocket.OPEN ||

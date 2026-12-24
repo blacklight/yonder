@@ -173,4 +173,25 @@ describe("streaming store", () => {
     vi.advanceTimersByTime(60_000);
     expect(FakeSocket.instances).toHaveLength(1);
   });
+
+  it("does not throw when the environment is torn down mid-reconnect", () => {
+    const s = store();
+    s.subscribe("public", () => {});
+    latest().open();
+    latest().close();
+    const win = globalThis.window;
+    // Vitest deletes `window` when it tears the jsdom environment
+    // down; a pending reconnect timer must not blow up on it.
+    Reflect.deleteProperty(globalThis, "window");
+    try {
+      expect(() => vi.advanceTimersByTime(60_000)).not.toThrow();
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: win,
+        writable: true,
+        configurable: true,
+      });
+    }
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
 });

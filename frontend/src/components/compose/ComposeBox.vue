@@ -1480,11 +1480,19 @@ async function submit() {
       </div>
 
       <div class="compose__options">
-        <span v-if="isDirect" class="compose__private">
-          <FontAwesomeIcon icon="lock" />
-          {{ t("compose.vis_direct") }}
+        <span v-if="isDirect" class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.visibility")
+          }}</span>
+          <span class="compose__private">
+            <FontAwesomeIcon icon="lock" />
+            {{ t("compose.vis_direct") }}
+          </span>
         </span>
         <label v-else class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.visibility")
+          }}</span>
           <span class="compose__select">
             <select
               :value="d.visibility"
@@ -1509,6 +1517,9 @@ async function submit() {
           </span>
         </label>
         <label v-if="!isDirect" class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.quotePolicy")
+          }}</span>
           <span class="compose__select">
             <select
               :value="selectedQuotePolicy"
@@ -1537,6 +1548,9 @@ async function submit() {
           </span>
         </label>
         <label v-if="groupAudienceVisible" class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.groupAudience")
+          }}</span>
           <span class="compose__select">
             <select
               :value="d.groupAudience ?? 'community'"
@@ -1561,6 +1575,7 @@ async function submit() {
           </span>
         </label>
         <label class="compose__field">
+          <span class="compose__field-text">{{ t("compose.language") }}</span>
           <span class="compose__select">
             <select
               :value="d.language ?? ''"
@@ -1583,6 +1598,7 @@ async function submit() {
           </span>
         </label>
         <label class="compose__field">
+          <span class="compose__field-text">{{ t("compose.postType") }}</span>
           <span class="compose__select">
             <select
               :value="d.postType"
@@ -1632,6 +1648,9 @@ async function submit() {
           </span>
         </label>
         <label class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.contentType")
+          }}</span>
           <span class="compose__select">
             <select
               :value="d.contentType"
@@ -1970,11 +1989,13 @@ async function submit() {
   color: var(--text-muted);
 }
 /* Caption-over-select field. Stacking keeps each control narrow, so
-   the caption stays readable even on narrow viewports. */
+   the caption stays readable even on narrow viewports — and unlike a
+   hover title, the caption is always visible (mobile has no hover). */
 .compose__field {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-start;
+  gap: 2px;
   min-width: 0;
 }
 .compose__field-icon {

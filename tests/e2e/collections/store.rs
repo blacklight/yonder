@@ -545,7 +545,7 @@ async fn pushed_remote_item_appends_are_serialized_and_capped() {
     for (index, status_id) in status_ids.into_iter().enumerate() {
         let pool = pool.clone();
         tasks.push(tokio::spawn(async move {
-            store::append_remote_item(
+            let accepted = store::append_remote_item(
                 &pool,
                 remote.id,
                 status_id,
@@ -555,14 +555,21 @@ async fn pushed_remote_item_appends_are_serialized_and_capped() {
                 10,
             )
             .await
-            .unwrap()
+            .unwrap();
+            (index, accepted)
         }));
     }
     let mut accepted = 0;
+    let mut existing_uri = None;
     for task in tasks {
-        accepted += usize::from(task.await.unwrap());
+        let (index, was_accepted) = task.await.unwrap();
+        accepted += usize::from(was_accepted);
+        if was_accepted && existing_uri.is_none() {
+            existing_uri = Some(format!("https://remote.example/statuses/{index}"));
+        }
     }
     assert_eq!(accepted, 10);
+    let existing_uri = existing_uri.expect("ten items were accepted");
 
     let counts: (i64, i64, Option<i64>) = sqlx::query_as(
         "SELECT count(*), count(DISTINCT position), max(position)::bigint \
@@ -582,7 +589,7 @@ async fn pushed_remote_item_appends_are_serialized_and_capped() {
             remote.id,
             insert_status(&pool, owner, "public").await,
             owner,
-            "https://remote.example/statuses/0",
+            &existing_uri,
             10,
             10,
         )

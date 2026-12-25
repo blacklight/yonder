@@ -752,7 +752,11 @@ async fn scheduled_status_crud_and_due_guard() {
         "POST",
         "/api/v1/statuses",
         Some(&token),
-        Some(json!({"status": "later", "scheduled_at": when.to_rfc3339()})),
+        Some(json!({
+            "status": "later",
+            "scheduled_at": when.to_rfc3339(),
+            "quote_policy": "nobody",
+        })),
         &[],
     )
     .await;
@@ -760,6 +764,7 @@ async fn scheduled_status_crud_and_due_guard() {
     let sid = body["id"].as_str().unwrap();
     assert!(body["scheduled_at"].is_string());
     assert_eq!(body["params"]["status"], "later");
+    assert_eq!(body["params"]["quote_policy"], "nobody");
 
     // Due-time guard: running the publish job now must NOT publish.
     let c = ctx(&env.state);
@@ -802,11 +807,16 @@ async fn scheduled_status_crud_and_due_guard() {
         )
         .await
         .unwrap();
-    let row: Option<i64> = sqlx::query_scalar("SELECT id FROM statuses WHERE content = 'later'")
-        .fetch_optional(&env.state.db)
-        .await
-        .unwrap();
-    assert!(row.is_some(), "due scheduled status must publish");
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, quote_policy FROM statuses WHERE content = 'later'")
+            .fetch_optional(&env.state.db)
+            .await
+            .unwrap();
+    let (_, policy) = row.expect("due scheduled status must publish");
+    assert_eq!(
+        policy, "nobody",
+        "the scheduled params must carry the concrete quote policy"
+    );
 
     // Cancel path: a fresh scheduled status deletes cleanly.
     let (_, b) = request(
@@ -828,6 +838,145 @@ async fn scheduled_status_crud_and_due_guard() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_policy_create_edit_and_validation() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let token = register(&env.app, "quote_policy", "qp@example.com").await;
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&token),
+        Some(json!({"status": "policy post", "quote_policy": "FOLLOWERS"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["quote_policy"], "followers");
+    assert_eq!(body["yonder"]["effective_quote_policy"], "followers");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // The emitted object advertises the author's followers collection as
+    // the automatic-approval set.
+    let ctx = PostContext::new(&env.state);
+    let row = posts::load(&ctx.db, id.parse::<i64>().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let obj = activitypub::posts::build_object(&ctx, &row).await.unwrap();
+    assert_eq!(
+        obj["interactionPolicy"]["canQuote"]["automaticApproval"],
+        json!(["http://127.0.0.1:4000/ap/users/quote_policy/followers"]),
+        "{obj}"
+    );
+
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&token),
+        Some(json!({"status": "policy post, edited", "quote_policy": "mentioned"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["quote_policy"], "mentioned");
+    assert_eq!(body["yonder"]["effective_quote_policy"], "mentioned");
+
+    // A policy-only edit is a valid partial edit: the source text is
+    // preserved and the federated Update carries the new policy.
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&token),
+        Some(json!({"quote_policy": "anyone"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["source"], "policy post, edited");
+    assert_eq!(body["yonder"]["quote_policy"], "anyone");
+    let update: Value = sqlx::query_scalar(
+        "SELECT object FROM activities WHERE local AND object->>'type' = 'Update'          ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        update["object"]["interactionPolicy"]["canQuote"]["automaticApproval"],
+        json!(["https://www.w3.org/ns/activitystreams#Public"]),
+        "{update}"
+    );
+
+    // An omitted edit parameter preserves the concrete consent choice
+    // rather than falling back to a later account default.
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&token),
+        Some(json!({"status": "policy post, edited again"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["quote_policy"], "anyone");
+
+    for payload in [
+        json!({"status": "bad", "quote_policy": "everyone"}),
+        json!({"status": "bad", "quote_policy": "direct"}),
+        json!({"status": "bad", "quote_policy": 1}),
+    ] {
+        let (status, body) = request(
+            &env.app,
+            "POST",
+            "/api/v1/statuses",
+            Some(&token),
+            Some(payload),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_policy_create_uses_the_account_default() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let token = register(&env.app, "quote_default", "qd@example.com").await;
+    let (status, body) = request(
+        &env.app,
+        "PATCH",
+        "/api/v1/yonder/settings",
+        Some(&token),
+        Some(json!({"quote_policy": "local"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&token),
+        Some(json!({"status": "defaulted policy"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["quote_policy"], "local");
+    assert_eq!(body["yonder"]["effective_quote_policy"], "local");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -32,6 +32,18 @@ use crate::Result;
 
 use super::{is_blocked, object_uri};
 
+/// Whether two absolute URLs share an authority (host and port).
+fn same_authority(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(a), Ok(b)) => {
+            a.host_str().is_some()
+                && a.host_str() == b.host_str()
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
 /// Entry point from `on_activity_fn`. Errors log and pass through —
 /// a broken side-effect must not drop the activity.
 pub fn handle(
@@ -509,11 +521,10 @@ async fn accept_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDispositio
     if !is_quote_accept {
         return Ok(ActivityDisposition::PassThrough);
     }
-    let Some(result_id) = raw
-        .get("result")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-    else {
+    // Interoperable servers may carry the authorization as a bare URI
+    // or embed its document; either way the stored stamp is keyed by
+    // the document id.
+    let Some(result_id) = object_uri(raw.get("result")) else {
         return Ok(ActivityDisposition::Handled);
     };
     let instrument_uri = object_uri(object.get("instrument"));
@@ -521,6 +532,7 @@ async fn accept_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDispositio
     let mut doc = json!({
         "id": result_id,
         "type": "QuoteAuthorization",
+        "attributedTo": raw.get("actor").and_then(|v| v.as_str()),
         "seen_in_accept": raw.get("id").and_then(|v| v.as_str()),
     });
     if let Some(uri) = &instrument_uri {
@@ -529,29 +541,53 @@ async fn accept_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDispositio
     if let Some(uri) = &quoted_uri {
         doc["interactionTarget"] = json!(uri);
     }
-    core.storage
-        .store_quote_authorization(&result_id, &doc)
-        .map_err(crate::Error::Federation)?;
-
     // The reply to our outbound QuoteRequest: match the instrument back
     // to the local quoting status and queue the approval stamp + Update.
+    // Only the quoted object's author may issue that approval — Pubby's
+    // host check alone would let any actor on the same instance approve
+    // somebody else's post.
     if let (Some(instrument), Some(quoted)) = (instrument_uri, quoted_uri) {
         if let Some(status) = local_target(core, &instrument).await? {
             let target = crate::posts::quote_target_uri(&core.db, &status).await?;
-            if target.as_deref() == Some(quoted.as_str()) {
-                if let Err(e) = core
-                    .dispatcher
-                    .enqueue(
-                        JobKind::QuoteAuthorization,
-                        json!({
-                            "status_id": status.id,
-                            "authorization_uri": result_id,
-                            "quoted_uri": quoted,
-                        }),
-                    )
-                    .await
-                {
-                    tracing::warn!(status_id = status.id, error = %e, "quote authorization enqueue failed");
+            let accepter = raw.get("actor").and_then(Value::as_str);
+            let quoted_author =
+                crate::activitypub::quote_policy::quoted_author_actor(core, &status).await?;
+            // The authorization id belongs to the accepter's server as
+            // well as to the accepter: without the authority check a
+            // remote author could mint or tombstone ids inside this
+            // server's own deterministic authorization namespace.
+            let authorization_on_accepter_host =
+                accepter.is_some_and(|actor| same_authority(actor, &result_id));
+            if target.as_deref() == Some(quoted.as_str())
+                && quoted_author.as_deref() == accepter
+                && authorization_on_accepter_host
+            {
+                core.storage
+                    .store_quote_authorization(&result_id, &doc)
+                    .map_err(crate::Error::Federation)?;
+                // A tombstoned authorization stays unserved when an old
+                // Accept is redelivered; don't let that replay re-stamp
+                // the local quote either.
+                let stored = core
+                    .storage
+                    .get_quote_authorization(&result_id)
+                    .map_err(crate::Error::Federation)?
+                    .is_some();
+                if stored {
+                    if let Err(e) = core
+                        .dispatcher
+                        .enqueue(
+                            JobKind::QuoteAuthorization,
+                            json!({
+                                "status_id": status.id,
+                                "authorization_uri": result_id,
+                                "quoted_uri": quoted,
+                            }),
+                        )
+                        .await
+                    {
+                        tracing::warn!(status_id = status.id, error = %e, "quote authorization enqueue failed");
+                    }
                 }
             }
         }

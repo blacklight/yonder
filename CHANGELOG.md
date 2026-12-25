@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- `quotes`: Add consent-respecting quote policies (FEP-044f) — a default
+  policy in settings, a per-post composer override editable after posting,
+  policy advertisement on federated objects, accept/reject decisions for
+  inbound quote requests, and revocation of issued quote authorizations from
+  the settings page.
+
 ## 1.1.3
 
 ### Added

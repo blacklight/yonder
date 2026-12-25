@@ -214,6 +214,11 @@ pub fn on_activity_fn(core: &Arc<ApCore>) -> OnActivityReceived {
                 {
                     tracing::warn!(error = %e, "group Delete handling failed");
                 }
+                if let Err(e) = sync_block(super::quote_policy::forward_revocation(
+                    &core, activity, raw,
+                )) {
+                    tracing::warn!(error = %e, "quote revocation forwarding failed");
+                }
             }
             // Catodon-style `inviteTo` DMs — self-guards on the
             // extension property; logs and swallows its own errors.

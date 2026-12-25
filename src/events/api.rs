@@ -539,6 +539,7 @@ pub async fn dm_invites(
     let text = dm_invite_text(ctx, &status, &row, status_id, &invitees).await?;
     let params = posts::create::StatusParams {
         status: text,
+        status_present: true,
         content_type: None,
         visibility: Some("direct".to_string()),
         language: None,
@@ -548,6 +549,7 @@ pub async fn dm_invites(
         media_ids: None,
         poll: None,
         quote_id: None,
+        quote_policy: None,
         scheduled_at: None,
         group_id: None,
         group_audience: None,

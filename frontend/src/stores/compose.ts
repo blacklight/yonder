@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import type { Status, StatusVisibility } from "@/api/entities";
+import type { QuotePolicy, Status, StatusVisibility } from "@/api/entities";
 import { storageGet, storageRemove, storageSet } from "@/utils/storage";
 import { browserTimeZone } from "@/utils/timezone";
 import { useAuthStore } from "./auth";
@@ -92,6 +92,8 @@ export interface ComposeDraft {
   /** Representative image attachment id (AS2 `image`). */
   coverMediaId: string | null;
   visibility: StatusVisibility;
+  /** FEP-044f quote policy; `null` follows the account default. */
+  quotePolicy: QuotePolicy | null;
   language: string | null;
   sensitive: boolean;
   spoilerText: string;
@@ -143,6 +145,7 @@ function emptyDraft(): ComposeDraft {
     summary: "",
     coverMediaId: null,
     visibility: "public",
+    quotePolicy: null,
     language: null,
     sensitive: false,
     spoilerText: "",

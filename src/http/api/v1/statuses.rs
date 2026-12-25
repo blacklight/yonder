@@ -845,6 +845,8 @@ pub struct StatusCreateSchema {
     pub poll: Option<PollSchema>,
     /// Quoted status id (epic 13).
     pub quote_id: Option<String>,
+    /// FEP-044f quote-consent policy (yonder extension).
+    pub quote_policy: Option<String>,
     /// Future RFC-3339 time → scheduled post.
     pub scheduled_at: Option<String>,
     /// `note`/`article` — FEP-b2b8 long-form text (yonder extension).
@@ -929,6 +931,7 @@ fn params_from_json(body: &Value) -> Result<StatusParams> {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
+        status_present: body.get("status").is_some(),
         content_type: body
             .get("content_type")
             .and_then(|v| v.as_str())
@@ -958,6 +961,11 @@ fn params_from_json(body: &Value) -> Result<StatusParams> {
         }),
         poll: poll_from_json(body.get("poll"))?,
         quote_id: opt_i64(body.get("quote_id"), "quote_id")?,
+        quote_policy: match body.get("quote_policy") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err(Error::Validation("quote_policy must be a string".into())),
+        },
         group_id: opt_i64(body.get("group_id"), "group_id")?,
         group_audience: body
             .get("group_audience")
@@ -1018,6 +1026,7 @@ fn params_from_pairs(pairs: &[(String, String)]) -> Result<StatusParams> {
     }
     Ok(StatusParams {
         status: get("status").unwrap_or_default().to_string(),
+        status_present: get("status").is_some(),
         content_type: get("content_type").map(str::to_string),
         visibility: get("visibility").map(str::to_string),
         language: get("language").map(str::to_string),
@@ -1046,6 +1055,7 @@ fn params_from_pairs(pairs: &[(String, String)]) -> Result<StatusParams> {
                     .map_err(|_| Error::Validation("quote_id must be an integer".into()))
             })
             .transpose()?,
+        quote_policy: get("quote_policy").map(str::to_string),
         group_id: get("group_id")
             .map(|s| {
                 s.parse()

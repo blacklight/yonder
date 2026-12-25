@@ -1680,6 +1680,8 @@ impl StatusBatch {
         } else {
             Value::Null
         };
+        let effective_quote_policy =
+            super::effective_quote_policy(status.quote_policy.as_deref(), &account.quote_policy);
         let mut entity = json!({
             "id": status.id.to_string(),
             "uri": crate::urls::safe_opt_url_json(status.uri.as_deref()),
@@ -1767,6 +1769,8 @@ impl StatusBatch {
         // status is not group/thread content.
         entity["yonder"]["group"] = group_block;
         entity["yonder"]["thread"] = thread_block;
+        entity["yonder"]["quote_policy"] = json!(status.quote_policy);
+        entity["yonder"]["effective_quote_policy"] = json!(effective_quote_policy);
         if let Some(votes) = self.votes.get(&status.id) {
             entity["yonder"]["votes"] = votes.clone();
         }

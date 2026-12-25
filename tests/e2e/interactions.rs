@@ -14,6 +14,7 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
+use pubby_sdk::ActivityPubStorage;
 use redis::AsyncCommands;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -237,6 +238,120 @@ fn activity(ty: &str, actor: &str, object: Value) -> (pubby_sdk::Activity, Value
         "object": object,
     });
     (a, raw)
+}
+
+/// Create a status with an explicit quote policy and return (id, uri).
+async fn post_with_policy(
+    app: &Router,
+    token: &str,
+    status: &str,
+    quote_policy: &str,
+) -> (String, String) {
+    let (code, body) = request(
+        app,
+        "POST",
+        "/api/v1/statuses",
+        Some(token),
+        Some(json!({
+            "status": status,
+            "visibility": "public",
+            "quote_policy": quote_policy,
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    (
+        body["id"].as_str().unwrap().to_string(),
+        body["uri"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Cache the minimum remote actor document Pubby needs to answer or
+/// address the actor. The inbox is a closed loopback port: quote Accepts
+/// and Rejects are synchronous Pubby responses whose transport result is
+/// intentionally ignored, while revocation Deletes use Yonder's queue.
+async fn cache_quote_actor(env: &Env, actor_id: &str) {
+    let username = actor_id.rsplit('/').next().unwrap_or("remote");
+    env.state
+        .ap
+        .as_ref()
+        .unwrap()
+        .core
+        .storage
+        .cache_remote_actor(
+            actor_id,
+            &json!({
+                "id": actor_id,
+                "type": "Person",
+                "preferredUsername": username,
+                "inbox": "http://127.0.0.1:9/inbox",
+            }),
+            None,
+        )
+        .unwrap();
+}
+
+fn quote_request_activity(actor: &str, quoted_uri: &str, quoting_uri: &str) -> Value {
+    json!({
+        "@context": [
+            "https://www.w3.org/ns/activitystreams",
+            {
+                "QuoteRequest": "https://w3id.org/fep/044f#QuoteRequest",
+                "gts": "https://gotosocial.org/ns#",
+                "interactingObject": {"@id": "gts:interactingObject", "@type": "@id"},
+                "interactionTarget": {"@id": "gts:interactionTarget", "@type": "@id"},
+            }
+        ],
+        "id": format!("{actor}/activities/{}", uuid::Uuid::new_v4()),
+        "type": "QuoteRequest",
+        "actor": actor,
+        "object": quoted_uri,
+        "instrument": {
+            "id": quoting_uri,
+            "type": "Note",
+            "attributedTo": actor,
+            "content": "<p>quoting</p>",
+            "quoteUri": quoted_uri,
+            "to": [PUBLIC],
+        },
+        "to": [PUBLIC],
+    })
+}
+
+/// Run one inbound activity through the local actor's real Pubby inbox
+/// pipeline with signature verification already satisfied (the same
+/// fast-path the worker uses for edge-verified jobs).
+fn process_inbox(env: &Env, username: &str, raw: &Value) -> Option<Value> {
+    let handler = activitypub::handler_for_username(env.state.ap.as_ref().unwrap(), username)
+        .unwrap()
+        .expect("local handler");
+    let headers = std::collections::HashMap::new();
+    let body = serde_json::to_vec(raw).unwrap();
+    handler
+        .process_inbox_activity(raw, "POST", "/ap/inbox", Some(&headers), Some(&body), true)
+        .unwrap()
+}
+
+async fn quote_response(
+    env: &Env,
+    username: &str,
+    requester: &str,
+    quoted_uri: &str,
+    quoting_uri: &str,
+) -> Value {
+    cache_quote_actor(env, requester).await;
+    let raw = quote_request_activity(requester, quoted_uri, quoting_uri);
+    process_inbox(env, username, &raw).expect("quote request should be answered")
+}
+
+async fn stored_quote_authorizations(db: &sqlx::PgPool, quoting_uri: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM quote_authorizations WHERE data->>'interactingObject' = $1",
+    )
+    .bind(quoting_uri)
+    .fetch_one(db)
+    .await
+    .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,6 +1397,786 @@ async fn inbound_quote_materializes() {
     assert_eq!(q1_count, 0);
 }
 
+/// The policy decision matrix runs through Pubby's real inbox dispatch:
+/// approvals return an `Accept` and store the deterministic authorization;
+/// refusals return a `Reject` and store nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_policy_decision_matrix() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+
+    // anyone — a remote stranger is approved and stamped.
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "anyone post", "anyone").await;
+    let requester = "https://remote.test/users/anyone-requester";
+    let quoting_uri = "https://remote.test/objects/anyone-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, quoting_uri).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    assert!(answer["result"]
+        .as_str()
+        .unwrap()
+        .contains("/quote_authorizations/"));
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, quoting_uri).await,
+        1
+    );
+
+    // followers — a stranger is rejected, then approved once the
+    // requester's actor row follows the author.
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "followers post", "followers").await;
+    let requester = "https://remote.test/users/follower-requester";
+    let stranger_quote = "https://remote.test/objects/follower-stranger-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, stranger_quote).await;
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, stranger_quote).await,
+        0
+    );
+
+    let (author_id, requester_id): (i64, i64) = sqlx::query_as(
+        "SELECT \
+             (SELECT id FROM accounts WHERE username = 'alice' AND domain IS NULL), \
+             (SELECT id FROM accounts WHERE actor_id = $1)",
+    )
+    .bind(requester)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(requester_id)
+        .bind(author_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let follower_quote = "https://remote.test/objects/follower-accepted-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, follower_quote).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, follower_quote).await,
+        1
+    );
+
+    // local — only an actor whose URL host is this server's host passes.
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "local post", "local").await;
+    let remote = "https://remote.test/users/local-policy-remote";
+    let remote_quote = "https://remote.test/objects/local-policy-remote-quote";
+    let answer = quote_response(&env, "alice", remote, &quoted_uri, remote_quote).await;
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, remote_quote).await,
+        0
+    );
+
+    let local_actor = "http://127.0.0.1:4000/users/local-policy-local";
+    let local_quote = "http://127.0.0.1:4000/objects/local-policy-local-quote";
+    let answer = quote_response(&env, "alice", local_actor, &quoted_uri, local_quote).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, local_quote).await,
+        1
+    );
+
+    // Same host but another port is another instance, not a local actor.
+    let other_port = "http://127.0.0.1:9999/users/local-policy-other-port";
+    let other_port_quote = "http://127.0.0.1:9999/objects/local-policy-other-port-quote";
+    let answer = quote_response(&env, "alice", other_port, &quoted_uri, other_port_quote).await;
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, other_port_quote).await,
+        0
+    );
+
+    // mentioned — the requester must be in the quoted post's mention set.
+    let (status_id, quoted_uri) =
+        post_with_policy(&env.app, &alice, "mentioned post", "mentioned").await;
+    let mentioned = "https://remote.test/users/mentioned-requester";
+    cache_quote_actor(&env, mentioned).await;
+    let mentioned_account: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE actor_id = $1")
+        .bind(mentioned)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO status_mentions (status_id, account_id) VALUES ($1, $2)")
+        .bind(status_id.parse::<i64>().unwrap())
+        .bind(mentioned_account)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let mentioned_quote = "https://remote.test/objects/mentioned-accepted-quote";
+    let answer = quote_response(&env, "alice", mentioned, &quoted_uri, mentioned_quote).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, mentioned_quote).await,
+        1
+    );
+
+    let stranger = "https://remote.test/users/mentioned-stranger";
+    let stranger_quote = "https://remote.test/objects/mentioned-stranger-quote";
+    let answer = quote_response(&env, "alice", stranger, &quoted_uri, stranger_quote).await;
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, stranger_quote).await,
+        0
+    );
+
+    // nobody — every request is rejected.
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "nobody post", "nobody").await;
+    let requester = "https://remote.test/users/nobody-requester";
+    let quoting_uri = "https://remote.test/objects/nobody-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, quoting_uri).await;
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert_eq!(
+        stored_quote_authorizations(&env.state.db, quoting_uri).await,
+        0
+    );
+}
+
+/// Revoking an issued stamp hides it, queues the revoking `Delete`,
+/// resends that `Delete` on retry, and makes a repeated `QuoteRequest`
+/// for the same quote fail closed instead of resurrecting the stamp.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_authorization_revocation_lifecycle() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "revocable", "anyone").await;
+    let requester = "https://remote.test/users/revocation-requester";
+    let quoting_uri = "https://remote.test/objects/revocation-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, quoting_uri).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    let authorization_id = answer["result"].as_str().unwrap().to_string();
+
+    let handler = activitypub::handler_for_username(env.state.ap.as_ref().unwrap(), "alice")
+        .unwrap()
+        .unwrap();
+    assert!(handler
+        .revoke_quote_authorization(&authorization_id, requester, None)
+        .unwrap());
+    let core = &env.state.ap.as_ref().unwrap().core;
+    assert!(core
+        .storage
+        .get_quote_authorization(&authorization_id)
+        .unwrap()
+        .is_none());
+    assert!(core.storage.is_quote_revoked(&authorization_id).unwrap());
+
+    // A repeat is a success and queues another copy of the Delete — the
+    // retry path for a lost or failed delivery.
+    assert!(handler
+        .revoke_quote_authorization(&authorization_id, requester, None)
+        .unwrap());
+    let delivery_jobs: Vec<JobEnvelope> = queued_jobs(&env)
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::FederationDelivery)
+        .collect();
+    assert!(
+        delivery_jobs.len() >= 2,
+        "two revocation Deletes should be queued, got {delivery_jobs:?}"
+    );
+
+    let raw = quote_request_activity(requester, &quoted_uri, quoting_uri);
+    let answer = process_inbox(&env, "alice", &raw).expect("revoked request answered");
+    assert_eq!(answer["type"], "Reject", "{answer}");
+    assert!(core
+        .storage
+        .get_quote_authorization(&authorization_id)
+        .unwrap()
+        .is_none());
+}
+
+/// The revocation API lists only stamps issued by the caller and revokes
+/// every stamp for the same quote pair — including pre-deterministic or
+/// redelivered duplicates — through the durable delivery queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_authorization_endpoint_revokes_every_stamp_for_the_quote() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "quoted", "anyone").await;
+    let requester = "https://remote.test/users/revoke-api-requester";
+    let quoting_uri = "https://remote.test/objects/revoke-api-quote";
+    let answer = quote_response(&env, "alice", requester, &quoted_uri, quoting_uri).await;
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    let deterministic_id = answer["result"].as_str().unwrap().to_string();
+
+    // The endpoint can resolve the quoting author locally when the
+    // quoting object has materialized.
+    let (act, raw) = activity(
+        "Create",
+        requester,
+        json!({
+            "id": quoting_uri,
+            "type": "Note",
+            "attributedTo": requester,
+            "content": "<p>quoting</p>",
+            "quoteUri": quoted_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    remote::handle(&env.state.ap.as_ref().unwrap().core, &act, &raw).await;
+
+    // The quote post's plausible audience receives the revocation too:
+    // one remote follower of its author and one remote mentioned actor,
+    // each behind a distinct inbox.
+    let follower_actor = "https://followers.test/users/revoke-api-follower";
+    let follower_inbox = "https://followers.test/revoke-api-inbox";
+    let mentioned_actor = "https://mentions.test/users/revoke-api-mention";
+    let mentioned_inbox = "https://mentions.test/revoke-api-inbox";
+    for (actor, inbox, username) in [
+        (follower_actor, follower_inbox, "revoke-api-follower"),
+        (mentioned_actor, mentioned_inbox, "revoke-api-mention"),
+    ] {
+        env.state
+            .ap
+            .as_ref()
+            .unwrap()
+            .core
+            .storage
+            .cache_remote_actor(
+                actor,
+                &json!({
+                    "id": actor,
+                    "type": "Person",
+                    "preferredUsername": username,
+                    "inbox": inbox,
+                }),
+                None,
+            )
+            .unwrap();
+    }
+    let (quote_status_id, requester_id, follower_id, mentioned_id): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT \
+                 (SELECT id FROM statuses WHERE uri = $1), \
+                 (SELECT id FROM accounts WHERE actor_id = $2), \
+                 (SELECT id FROM accounts WHERE actor_id = $3), \
+                 (SELECT id FROM accounts WHERE actor_id = $4)",
+        )
+        .bind(quoting_uri)
+        .bind(requester)
+        .bind(follower_actor)
+        .bind(mentioned_actor)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(follower_id)
+        .bind(requester_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO status_mentions (status_id, account_id) VALUES ($1, $2)")
+        .bind(quote_status_id)
+        .bind(mentioned_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // A second stamp for the same pair models pre-deterministic IDs and
+    // implementations that minted another authorization on redelivery.
+    let core = &env.state.ap.as_ref().unwrap().core;
+    let mut duplicate = core
+        .storage
+        .get_quote_authorization(&deterministic_id)
+        .unwrap()
+        .unwrap();
+    let duplicate_id = format!(
+        "{}/quote_authorizations/manual-duplicate",
+        duplicate["attributedTo"].as_str().unwrap()
+    );
+    duplicate["id"] = json!(duplicate_id);
+    core.storage
+        .store_quote_authorization(&duplicate_id, &duplicate)
+        .unwrap();
+
+    let (code, listed) = request(
+        &env.app,
+        "GET",
+        "/api/v1/yonder/quote_authorizations",
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{listed}");
+    let listed_ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(listed_ids.contains(&deterministic_id.as_str()));
+    assert!(listed_ids.contains(&duplicate_id.as_str()));
+
+    let baseline_delivery_jobs = queued_jobs(&env)
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::FederationDelivery)
+        .count();
+    let (code, revoked) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/quote_authorizations/revoke",
+        Some(&alice),
+        Some(json!({"authorization_id": duplicate_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["revoked"], 2);
+    let mut ids: Vec<&str> = revoked["authorization_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    ids.sort_unstable();
+    let mut expected = vec![deterministic_id.as_str(), duplicate_id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+
+    for id in [&deterministic_id, &duplicate_id] {
+        assert!(core.storage.get_quote_authorization(id).unwrap().is_none());
+        assert!(core.storage.is_quote_revoked(id).unwrap());
+    }
+    let delete_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id \
+         WHERE a.type = 'Delete' AND a.object_id = ANY($1)",
+    )
+    .bind(vec![deterministic_id.clone(), duplicate_id.clone()])
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    // Two stamps × (quoting author + follower + mention) deliveries.
+    assert_eq!(delete_deliveries, 6);
+    let delivery_jobs = queued_jobs(&env)
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::FederationDelivery)
+        .count();
+    assert_eq!(
+        delivery_jobs,
+        baseline_delivery_jobs + 6,
+        "both revocation Deletes should be queued for the quote audience"
+    );
+
+    // Another user's stamp on the same table is neither listed nor
+    // revocable through alice's token.
+    let bob = register(&env.app, "bob", "b@x.com").await;
+    let (code, foreign_listed) = request(
+        &env.app,
+        "GET",
+        "/api/v1/yonder/quote_authorizations",
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{foreign_listed}");
+    assert_eq!(foreign_listed.as_array().unwrap().len(), 0);
+    let (code, foreign_revoke) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/quote_authorizations/revoke",
+        Some(&bob),
+        Some(json!({"authorization_id": duplicate_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{foreign_revoke}");
+}
+
+/// The revocation endpoint can still address the quote author when the
+/// quote object never materialized locally and cannot be dereferenced:
+/// the original inbound QuoteRequest is retained in the activity ledger
+/// and carries both the requester and the instrument preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quote_revocation_falls_back_to_the_original_quote_request() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let (_, quoted_uri) = post_with_policy(&env.app, &alice, "quoted", "anyone").await;
+    let requester = "https://remote.test/users/unfetchable-quote-author";
+    let quoting_uri = "https://remote.test/objects/unfetchable-quote";
+    cache_quote_actor(&env, requester).await;
+    let raw = quote_request_activity(requester, &quoted_uri, quoting_uri);
+    let answer = process_inbox(&env, "alice", &raw).expect("quote request should be answered");
+    assert_eq!(answer["type"], "Accept", "{answer}");
+    let authorization_id = answer["result"].as_str().unwrap().to_string();
+
+    // The direct Pubby processor used by these tests bypasses the HTTP
+    // edge's dedupe insert. Production stores the verified inbound
+    // activity there; seed that ledger row explicitly.
+    sqlx::query(
+        "INSERT INTO activities (activity_id, type, actor_id, object, local)          VALUES ($1, 'QuoteRequest', $2, $3, false)",
+    )
+    .bind(raw["id"].as_str().unwrap())
+    .bind(requester)
+    .bind(&raw)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let materialized: i64 = sqlx::query_scalar("SELECT count(*) FROM statuses WHERE uri = $1")
+        .bind(quoting_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(materialized, 0);
+
+    let (code, revoked) = request(
+        &env.app,
+        "POST",
+        "/api/v1/yonder/quote_authorizations/revoke",
+        Some(&alice),
+        Some(json!({"authorization_id": authorization_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["revoked"], 1);
+    let delete_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id          WHERE a.type = 'Delete' AND a.object_id = $1",
+    )
+    .bind(&authorization_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(delete_deliveries, 1);
+}
+
+/// Inbound `Reject(QuoteRequest)` and `Delete(QuoteAuthorization)` both
+/// drop the stored stamp and queue the local quote's stamp removal —
+/// but only when the responder is the quoted author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_quote_reject_and_revoke_update_local_records() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let remote_actor = "https://remote.test/users/eve";
+    let quoted_uri = "https://remote.test/objects/rejected-quoted";
+
+    // Materialize the remote target, quote it locally and seed the stamp
+    // the remote author would have issued.
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": quoted_uri,
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>quoted</p>",
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    remote::handle(&env.state.ap.as_ref().unwrap().core, &act, &raw).await;
+    let quoted_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri = $1")
+        .bind(quoted_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&alice),
+        Some(json!({"status": "quoting", "visibility": "public", "quote_id": quoted_id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let quote_uri = body["uri"].as_str().unwrap().to_string();
+    let quote_status_id = body["id"].as_str().unwrap().parse::<i64>().unwrap();
+    let local_actor: String = sqlx::query_scalar(
+        "SELECT actor_id FROM accounts WHERE username = 'alice' AND domain IS NULL",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+
+    let authorization_id = "https://remote.test/users/eve/quote_authorizations/reject-me";
+    let auth_doc = json!({
+        "id": authorization_id,
+        "type": "QuoteAuthorization",
+        "attributedTo": remote_actor,
+        "interactingObject": quote_uri,
+        "interactionTarget": quoted_uri,
+    });
+    let core = &env.state.ap.as_ref().unwrap().core;
+    core.storage
+        .store_quote_authorization(authorization_id, &auth_doc)
+        .unwrap();
+    sqlx::query("UPDATE statuses SET quote_authorization_uri = $1 WHERE id = $2")
+        .bind(authorization_id)
+        .bind(quote_status_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let impostor_reject = json!({
+        "@context": PUBLIC,
+        "id": "https://remote.test/users/mallory/activities/reject-quote",
+        "type": "Reject",
+        "actor": "https://remote.test/users/mallory",
+        "object": {
+            "type": "QuoteRequest",
+            "actor": local_actor,
+            "object": quoted_uri,
+            "instrument": quote_uri,
+        },
+    });
+    assert!(process_inbox(&env, "alice", &impostor_reject).is_none());
+    assert!(core
+        .storage
+        .get_quote_authorization(authorization_id)
+        .unwrap()
+        .is_some());
+
+    let reject = json!({
+        "@context": PUBLIC,
+        "id": format!("{remote_actor}/activities/reject-quote"),
+        "type": "Reject",
+        "actor": remote_actor,
+        "object": {
+            "type": "QuoteRequest",
+            "actor": local_actor,
+            "object": quoted_uri,
+            "instrument": quote_uri,
+        },
+    });
+    assert!(process_inbox(&env, "alice", &reject).is_none());
+    assert!(core
+        .storage
+        .get_quote_authorization(authorization_id)
+        .unwrap()
+        .is_none());
+    let removal_jobs: Vec<JobEnvelope> = queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::QuoteAuthorization && j.payload["remove"] == json!(true))
+        .collect();
+    assert_eq!(removal_jobs.len(), 1, "{removal_jobs:?}");
+    interactions::quote::QuoteAuthorizationJob::new(env.state.ap.as_ref().unwrap().clone())
+        .run(&job_ctx(&env.state), &removal_jobs[0].payload)
+        .await
+        .unwrap();
+    let stamped: Option<String> =
+        sqlx::query_scalar("SELECT quote_authorization_uri FROM statuses WHERE id = $1")
+            .bind(quote_status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stamped, None);
+
+    // The same lifecycle applies to a Delete naming a stored authorization.
+    let delete_auth = "https://remote.test/users/eve/quote_authorizations/delete-me";
+    let delete_doc = json!({
+        "id": delete_auth,
+        "type": "QuoteAuthorization",
+        "attributedTo": remote_actor,
+        // Embedded object references are legal JSON-LD; the revocation
+        // path must resolve their ids exactly like the bare-URI shape.
+        "interactingObject": {"id": quote_uri, "type": "Note"},
+        "interactionTarget": quoted_uri,
+    });
+    core.storage
+        .store_quote_authorization(delete_auth, &delete_doc)
+        .unwrap();
+    sqlx::query("UPDATE statuses SET quote_authorization_uri = $1 WHERE id = $2")
+        .bind(delete_auth)
+        .bind(quote_status_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // FEP-044f: because the quote post is local, Yonder forwards the
+    // revocation to the audience that plausibly received the quote. Seed
+    // one remote follower and one remote mention with distinct inboxes.
+    let follower_actor = "https://followers.test/users/fred";
+    let follower_inbox = "https://followers.test/inbox";
+    core.storage
+        .cache_remote_actor(
+            follower_actor,
+            &json!({
+                "id": follower_actor,
+                "type": "Person",
+                "preferredUsername": "fred",
+                "inbox": follower_inbox,
+            }),
+            None,
+        )
+        .unwrap();
+    let mentioned_actor = "https://mentions.test/users/maria";
+    let mentioned_inbox = "https://mentions.test/inbox";
+    core.storage
+        .cache_remote_actor(
+            mentioned_actor,
+            &json!({
+                "id": mentioned_actor,
+                "type": "Person",
+                "preferredUsername": "maria",
+                "inbox": mentioned_inbox,
+            }),
+            None,
+        )
+        .unwrap();
+    let (alice_id, follower_id, mentioned_id): (i64, i64, i64) = sqlx::query_as(
+        "SELECT              (SELECT id FROM accounts WHERE username = 'alice' AND domain IS NULL),              (SELECT id FROM accounts WHERE actor_id = $1),              (SELECT id FROM accounts WHERE actor_id = $2)",
+    )
+    .bind(follower_actor)
+    .bind(mentioned_actor)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(follower_id)
+        .bind(alice_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO status_mentions (status_id, account_id) VALUES ($1, $2)")
+        .bind(quote_status_id)
+        .bind(mentioned_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    let delete_id = format!("{remote_actor}/activities/delete-auth");
+    let delete = json!({
+        "@context": PUBLIC,
+        "id": delete_id,
+        "type": "Delete",
+        "actor": remote_actor,
+        "object": delete_auth,
+    });
+    // The HTTP inbox route records inbound activities before pubby's
+    // processing; the direct helper bypasses that route, so seed the
+    // dedupe row exactly as the route would.
+    sqlx::query(
+        "INSERT INTO activities (activity_id, type, actor_id, object, local) \
+         VALUES ($1, 'Delete', $2, $3, false) ON CONFLICT (activity_id) DO NOTHING",
+    )
+    .bind(&delete_id)
+    .bind(remote_actor)
+    .bind(&delete)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    assert!(process_inbox(&env, "alice", &delete).is_none());
+    assert!(core
+        .storage
+        .get_quote_authorization(delete_auth)
+        .unwrap()
+        .is_none());
+    let removal_jobs: Vec<JobEnvelope> = queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::QuoteAuthorization && j.payload["remove"] == json!(true))
+        .collect();
+    assert_eq!(removal_jobs.len(), 2, "{removal_jobs:?}");
+
+    // The verbatim remote Delete is queued for the quote's follower and
+    // mention audiences, signed by the local quote author rather than by
+    // the remote revocation actor (whose key Yonder does not own).
+    let forwards: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT d.inbox_url, d.signer_actor_id          FROM deliveries d JOIN activities a ON a.id = d.activity_id          WHERE a.activity_id = $1 ORDER BY d.inbox_url",
+    )
+    .bind(&delete_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        forwards,
+        vec![
+            (follower_inbox.to_string(), Some(local_actor.clone())),
+            (mentioned_inbox.to_string(), Some(local_actor.clone())),
+        ]
+    );
+    let (stored_local, stored_actor): (bool, String) =
+        sqlx::query_as("SELECT local, actor_id FROM activities WHERE activity_id = $1")
+            .bind(&delete_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        !stored_local,
+        "the forwarded payload remains an inbound activity"
+    );
+    assert_eq!(stored_actor, remote_actor);
+
+    // Replaying the original Accept after the revocation must not
+    // resurrect either the stored authorization or the status stamp.
+    let approval_jobs_before = queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::QuoteAuthorization && j.payload["remove"] != json!(true))
+        .count();
+    let replayed_accept = json!({
+        "@context": PUBLIC,
+        "id": format!("{remote_actor}/activities/replayed-accept"),
+        "type": "Accept",
+        "actor": remote_actor,
+        "object": {
+            "type": "QuoteRequest",
+            "actor": local_actor,
+            "object": quoted_uri,
+            "instrument": quote_uri,
+        },
+        "result": delete_auth,
+    });
+    assert!(process_inbox(&env, "alice", &replayed_accept).is_none());
+    assert!(core
+        .storage
+        .get_quote_authorization(delete_auth)
+        .unwrap()
+        .is_none());
+    let approval_jobs_after = queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .filter(|j| j.kind == JobKind::QuoteAuthorization && j.payload["remove"] != json!(true))
+        .count();
+    assert_eq!(approval_jobs_after, approval_jobs_before);
+
+    // The queued withdrawal removes the current stamp first. Queue order
+    // normally does this on its own; running it explicitly puts the test
+    // in the raced state the next paragraph exercises.
+    let removal = removal_jobs
+        .iter()
+        .find(|j| j.payload["authorization_uri"] == json!(delete_auth))
+        .expect("withdrawal job for the deleted authorization");
+    interactions::quote::QuoteAuthorizationJob::new(env.state.ap.as_ref().unwrap().clone())
+        .run(&job_ctx(&env.state), &removal.payload)
+        .await
+        .unwrap();
+
+    // Even if an approval job was already queued when the revocation
+    // landed, running it late must not re-stamp the missing authorization.
+    interactions::quote::QuoteAuthorizationJob::new(env.state.ap.as_ref().unwrap().clone())
+        .run(
+            &job_ctx(&env.state),
+            &json!({
+                "status_id": quote_status_id,
+                "authorization_uri": delete_auth,
+                "quoted_uri": quoted_uri,
+            }),
+        )
+        .await
+        .unwrap();
+    let stamped: Option<String> =
+        sqlx::query_scalar("SELECT quote_authorization_uri FROM statuses WHERE id = $1")
+            .bind(quote_status_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(stamped, None);
+}
+
 /// FEP-044f approval round-trip: an `Accept(QuoteRequest)` carrying a
 /// `QuoteAuthorization` result stamps the local quoting status and the
 /// queued job publishes an `Update` with `quoteAuthorization` — the
@@ -1338,6 +2233,60 @@ async fn quote_authorization_accept_stamps_and_publishes_update() {
     .fetch_one(&env.state.db)
     .await
     .unwrap();
+    // Another actor on the quoted object's host cannot approve the
+    // author's post — the accepter must be the quoted author itself.
+    let (evil_act, mut evil_raw) = activity(
+        "Accept",
+        "https://remote.test/users/mallory",
+        json!({
+            "id": format!("{remote_actor}#accepts/quote_requests/evil"),
+            "type": "QuoteRequest",
+            "actor": local_actor,
+            "object": quoted_uri,
+            "instrument": quote_uri,
+        }),
+    );
+    evil_raw["result"] = json!("https://remote.test/users/mallory/quote_authorizations/evil");
+    let disp = interactions::inbound::handle(&core, &evil_act, &evil_raw).unwrap();
+    assert!(matches!(disp, pubby_sdk::ActivityDisposition::Handled));
+    assert!(core
+        .storage
+        .get_quote_authorization("https://remote.test/users/mallory/quote_authorizations/evil")
+        .unwrap()
+        .is_none());
+    assert!(queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .all(|j| j.kind != JobKind::QuoteAuthorization));
+
+    // Even the genuine quoted author cannot choose an authorization id
+    // inside Yonder's own namespace: accepting it would let a remote
+    // server poison or tombstone this server's deterministic ids.
+    let poisoned_id = format!("{local_actor}/quote_authorizations/poisoned");
+    let (poison_act, mut poison_raw) = activity(
+        "Accept",
+        remote_actor,
+        json!({
+            "id": format!("{remote_actor}#accepts/quote_requests/poisoned"),
+            "type": "QuoteRequest",
+            "actor": local_actor,
+            "object": quoted_uri,
+            "instrument": quote_uri,
+        }),
+    );
+    poison_raw["result"] = json!(poisoned_id);
+    let disp = interactions::inbound::handle(&core, &poison_act, &poison_raw).unwrap();
+    assert!(matches!(disp, pubby_sdk::ActivityDisposition::Handled));
+    assert!(core
+        .storage
+        .get_quote_authorization(&poisoned_id)
+        .unwrap()
+        .is_none());
+    assert!(queued_jobs_on(&env, "publish")
+        .await
+        .into_iter()
+        .all(|j| j.kind != JobKind::QuoteAuthorization));
+
     let authorization_uri = "https://remote.test/users/eve/quote_authorizations/1";
     let (act, mut raw) = activity(
         "Accept",
@@ -1350,9 +2299,19 @@ async fn quote_authorization_accept_stamps_and_publishes_update() {
             "instrument": quote_uri,
         }),
     );
-    raw["result"] = json!(authorization_uri);
+    raw["result"] = json!({
+        "id": authorization_uri,
+        "type": "QuoteAuthorization",
+        "attributedTo": remote_actor,
+    });
     let disp = interactions::inbound::handle(&core, &act, &raw).unwrap();
     assert!(matches!(disp, pubby_sdk::ActivityDisposition::Handled));
+    let stored_authorization = core
+        .storage
+        .get_quote_authorization(authorization_uri)
+        .unwrap()
+        .expect("valid authorization stored");
+    assert_eq!(stored_authorization["attributedTo"], json!(remote_actor));
 
     // The Accept only queues the stamp+Update job — nothing is stamped
     // until the federation worker runs it.

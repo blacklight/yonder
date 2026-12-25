@@ -57,14 +57,19 @@ pub fn invalidate_object(ap: &ApContext, status_id: i64) {
 
 /// Load the author's `actor_id` and the `username`/`followers` bits
 /// object building needs.
-async fn author_parts(ctx: &PostContext, account_id: i64) -> Result<(String, String)> {
-    let row =
-        sqlx::query("SELECT username, actor_id FROM accounts WHERE id = $1 AND deleted_at IS NULL")
-            .bind(account_id)
-            .fetch_optional(&ctx.db)
-            .await?
-            .ok_or_else(|| Error::NotFound("account".into()))?;
-    Ok((row.get("username"), row.get("actor_id")))
+async fn author_parts(ctx: &PostContext, account_id: i64) -> Result<(String, String, String)> {
+    let row = sqlx::query(
+        "SELECT username, actor_id, quote_policy FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(account_id)
+    .fetch_optional(&ctx.db)
+    .await?
+    .ok_or_else(|| Error::NotFound("account".into()))?;
+    Ok((
+        row.get("username"),
+        row.get("actor_id"),
+        row.get("quote_policy"),
+    ))
 }
 
 /// The `status_mentions` actor URLs (audience + Mention tags).
@@ -361,7 +366,7 @@ async fn status_addressing(
 /// status — served verbatim by the object GET and embedded in
 /// Create/Update.
 pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value> {
-    let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
+    let (_username, actor_id, account_quote_policy) = author_parts(ctx, status.account_id).await?;
     let group = object_group(ctx, status.id).await?;
     // Private group posts are addressed to the community's followers
     // collection, not the author's: membership in a locked/private
@@ -580,7 +585,21 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
             "name": "Yonder",
         });
     }
-    pubby_sdk::quotes::allow_public_quotes(&mut doc);
+    // FEP-044f consent advertisement. `anyone` is the exact pre-feature
+    // public stamp; the other levels are author-scoped approvals,
+    // follower-collection approvals, or the mentioned-audience list.
+    let effective_policy =
+        posts::effective_quote_policy(status.quote_policy.as_deref(), &account_quote_policy);
+    let policy = pubby_sdk::quotes::QuotePolicy::from_raw(effective_policy)
+        .unwrap_or(pubby_sdk::quotes::QuotePolicy::Anyone);
+    let followers_uri = format!("{actor_id}/followers");
+    let mentioned_ids: Vec<&str> = mentions.iter().map(|m| m.actor_url.as_str()).collect();
+    doc["interactionPolicy"] = pubby_sdk::quotes::interaction_policy(
+        policy,
+        &actor_id,
+        Some(&followers_uri),
+        &mentioned_ids,
+    );
     // Quotes (epic 13): stamp every FEP-0449 spelling. `quote_of_id`
     // resolves through the target row; `quote_uri` covers remote
     // targets not materialized yet.
@@ -1084,7 +1103,7 @@ pub(crate) async fn delete_activity_document(
     };
     let handler = crate::activitypub::handler_for_username(ap, &username)?
         .ok_or_else(|| Error::NotFound(format!("actor {username}")))?;
-    let (_username, actor_id) = author_parts(ctx, status.account_id).await?;
+    let (_username, actor_id, _account_quote_policy) = author_parts(ctx, status.account_id).await?;
     let group = object_group(ctx, status.id).await?;
     let addressing = status_addressing(ctx, status, &actor_id, group.as_ref()).await?;
     Ok(sync_call(move || {

@@ -71,6 +71,18 @@ pub(crate) async fn enqueue_delivery(
     inbox_url: &str,
     activity: &Value,
 ) -> Result<()> {
+    enqueue_delivery_with_signer(ctx, inbox_url, activity, None).await
+}
+
+/// [`enqueue_delivery`] with an optional local signer override. Forwarded
+/// remote activities keep their original author in the payload, but the
+/// HTTP signature comes from the local actor forwarding them.
+pub(crate) async fn enqueue_delivery_with_signer(
+    ctx: &super::ApCore,
+    inbox_url: &str,
+    activity: &Value,
+    signer_actor_id: Option<&str>,
+) -> Result<()> {
     // Own inboxes never get an HTTP delivery — pubby's recipient
     // collection resolves every `to`/`cc` actor URL, local ones
     // included (mentioning a local user, or a self-mention). The
@@ -90,8 +102,8 @@ pub(crate) async fn enqueue_delivery(
         ));
     }
     let delivery_id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at) \
-         SELECT id, $2, now() + $3::int * interval '1 minute' \
+        "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at, signer_actor_id) \
+         SELECT id, $2, now() + $3::int * interval '1 minute', $4 \
          FROM activities WHERE activity_id = $1 \
          ON CONFLICT ON CONSTRAINT uq_deliveries_activity_inbox DO NOTHING \
          RETURNING id",
@@ -99,16 +111,47 @@ pub(crate) async fn enqueue_delivery(
     .bind(activity_uri)
     .bind(inbox_url)
     .bind(STALE_GRACE_MINUTES)
+    .bind(signer_actor_id)
     .fetch_optional(&ctx.db)
     .await?;
+
+    // Pubby's `deliver_addressed` — the transport quote-revocation
+    // `Delete`s use — deliberately does not store protocol messages in
+    // the outbox. The ledger references `activities`, so backfill that
+    // row once and retry the insert. A `None` caused by the ordinary
+    // dedupe constraint leaves the existing row untouched.
+    let mut delivery_id = delivery_id;
+    if delivery_id.is_none() {
+        let activity_stored: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM activities WHERE activity_id = $1)")
+                .bind(activity_uri)
+                .fetch_one(&ctx.db)
+                .await?;
+        if !activity_stored {
+            super::storage::store_activity_sql(&ctx.db, activity_uri, activity).await?;
+            delivery_id = sqlx::query_scalar(
+                "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at, signer_actor_id) \
+                 SELECT id, $2, now() + $3::int * interval '1 minute', $4 \
+                 FROM activities WHERE activity_id = $1 \
+                 ON CONFLICT ON CONSTRAINT uq_deliveries_activity_inbox DO NOTHING \
+                 RETURNING id",
+            )
+            .bind(activity_uri)
+            .bind(inbox_url)
+            .bind(STALE_GRACE_MINUTES)
+            .bind(signer_actor_id)
+            .fetch_optional(&ctx.db)
+            .await?;
+        }
+    }
 
     // Relay fan-out rides the first per-inbox call: public activities
     // also get one ledger row per accepted relay. Idempotent via the
     // same unique constraint.
     if ctx.config.federation.allow_relays && audience::is_public(activity) {
         let relay_rows = sqlx::query(
-            "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at) \
-             SELECT a.id, r.inbox_url, now() + $3::int * interval '1 minute' \
+            "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at, signer_actor_id) \
+             SELECT a.id, r.inbox_url, now() + $3::int * interval '1 minute', $4 \
              FROM activities a, relays r \
              WHERE a.activity_id = $1 AND r.state = 'accepted' AND r.inbox_url <> $2 \
              ON CONFLICT ON CONSTRAINT uq_deliveries_activity_inbox DO NOTHING \
@@ -117,6 +160,7 @@ pub(crate) async fn enqueue_delivery(
         .bind(activity_uri)
         .bind(inbox_url)
         .bind(STALE_GRACE_MINUTES)
+        .bind(signer_actor_id)
         .fetch_all(&ctx.db)
         .await?;
         for row in relay_rows {
@@ -283,7 +327,7 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
                 crate::Error::Validation("delivery job lacks delivery_id".to_string())
             })?;
         let row = sqlx::query(
-            "SELECT d.id, d.inbox_url, d.attempts, a.object, a.actor_id \
+            "SELECT d.id, d.inbox_url, d.attempts, d.signer_actor_id, a.object, a.actor_id \
              FROM deliveries d JOIN activities a ON a.id = d.activity_id \
              WHERE d.id = $1 AND d.state = 'pending'",
         )
@@ -308,6 +352,9 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         let attempts: i32 = row.get("attempts");
         let activity: Value = row.get("object");
         let actor_id: String = row.get("actor_id");
+        let signer_actor_id: String = row
+            .get::<Option<String>, _>("signer_actor_id")
+            .unwrap_or(actor_id);
         // Delivery-time moderation check: a domain suspended (or, under
         // an allowlist, not allowed) after the ledger row landed must
         // not receive traffic. `failed`, not retried — a suspension
@@ -328,12 +375,14 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         // in Redis, so retries don't refetch.
         let activity = document_for_inbox(&self.ctx, &inbox_url, activity).await;
 
-        // The instance actor's activity.actor is its canonical handler
-        // URI (`{base}/ap/actor`), which matches no `accounts.actor_id` —
-        // resolve its key by username and sign with the handler's keyId
-        // (the URI WebFinger advertises). Per-user activities keep the
-        // `{actor_id}#main-key` shape, which already matches their handler.
-        let (pem, ed25519_pem, key_id) = if actor_id == self.ctx.multi.instance.actor_id {
+        // The instance actor's canonical handler URI (`{base}/ap/actor`)
+        // matches no `accounts.actor_id` — resolve its key by username and
+        // sign with the handler's keyId (the URI WebFinger advertises).
+        // Per-user activities keep the `{actor_id}#main-key` shape. A
+        // forwarded remote activity instead uses the local forwarding
+        // actor recorded on the ledger row; the payload's `actor` remains
+        // the original remote author.
+        let (pem, ed25519_pem, key_id) = if signer_actor_id == self.ctx.multi.instance.actor_id {
             let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
                 "SELECT private_key_pem, ed25519_private_key_pem FROM accounts \
                  WHERE username = $1 AND domain IS NULL",
@@ -348,11 +397,11 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
                 "SELECT private_key_pem, ed25519_private_key_pem FROM accounts \
                  WHERE actor_id = $1 AND domain IS NULL",
             )
-            .bind(&actor_id)
+            .bind(&signer_actor_id)
             .fetch_optional(&ctx.db)
             .await?;
             let (pem, ed25519_pem) = row.unwrap_or_default();
-            (pem, ed25519_pem, format!("{actor_id}#main-key"))
+            (pem, ed25519_pem, format!("{signer_actor_id}#main-key"))
         };
         let Some(pem) = pem else {
             // The instance actor signs its own deliveries; a missing key

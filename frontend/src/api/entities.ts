@@ -84,6 +84,8 @@ export interface YonderSettings {
   interface_language: string | null;
   default_posting_language: string | null;
   default_visibility: string | null;
+  /** Default quote-consent policy for newly authored posts. */
+  quote_policy?: QuotePolicy;
   default_sensitive: boolean;
   /** `text/plain`/`text/markdown` — `null` = instance default. */
   default_content_type: string | null;
@@ -206,6 +208,24 @@ export interface EmojiReaction {
 export type StatusVisibility =
   "public" | "unlisted" | "private" | "direct" | "local";
 
+/** FEP-044f quote-consent policy values. */
+export type QuotePolicy =
+  "anyone" | "followers" | "local" | "mentioned" | "nobody";
+
+/** FEP-044f authorization issued by the local user for a quote post. */
+export interface QuoteAuthorization {
+  id: string;
+  interacting_object: unknown;
+  interaction_target: unknown;
+  created_at: string;
+}
+
+/** Response of the quote-authorization revocation endpoint. */
+export interface QuoteAuthorizationRevocation {
+  revoked: number;
+  authorization_ids: string[];
+}
+
 export type CollectionVisibility =
   "private" | "local" | "followers_only" | "public";
 
@@ -281,6 +301,10 @@ export interface Status {
     source?: string;
     content_type?: string;
     quote?: { id: string | null; uri: string | null } | null;
+    /** Stored per-post FEP-044f override (`null` = account default). */
+    quote_policy?: QuotePolicy | null;
+    /** Effective FEP-044f policy after the account-default fallback. */
+    effective_quote_policy?: QuotePolicy;
     /** FEP-b2b8 long-form metadata — present (non-null) on `Article`/
      * `Page` statuses. `cover` is a full MediaAttachment entity. */
     article?: {

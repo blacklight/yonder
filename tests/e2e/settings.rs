@@ -231,6 +231,7 @@ async fn fresh_account_reports_bootstrap_defaults() {
     assert_eq!(s["interface_language"], Value::Null);
     assert_eq!(s["default_posting_language"], Value::Null);
     assert_eq!(s["default_visibility"], "public");
+    assert_eq!(s["quote_policy"], "anyone");
     assert_eq!(s["default_sensitive"], false);
     assert_eq!(s["default_content_type"], Value::Null);
     assert_eq!(s["effective_content_type"], "text/plain");
@@ -378,6 +379,7 @@ async fn yonder_settings_set_read_unset() {
             "interface_language": "ES",
             "default_posting_language": "ar",
             "default_visibility": "followers_only",
+            "quote_policy": "MENTIONED",
             "default_sensitive": true,
             "default_content_type": "text/markdown",
             "theme": "dark",
@@ -398,6 +400,7 @@ async fn yonder_settings_set_read_unset() {
     assert_eq!(body["default_posting_language"], "ar");
     // Stored `followers_only` renders as Mastodon's `private` on the wire.
     assert_eq!(body["default_visibility"], "private");
+    assert_eq!(body["quote_policy"], "mentioned");
     assert_eq!(body["default_sensitive"], true);
     assert_eq!(body["default_content_type"], "text/markdown");
     assert_eq!(body["effective_content_type"], "text/markdown");
@@ -439,6 +442,7 @@ async fn yonder_settings_set_read_unset() {
             "interface_language": null,
             "default_posting_language": null,
             "default_visibility": null,
+            "quote_policy": null,
             "default_sensitive": null,
             "default_content_type": null,
             "theme": null,
@@ -458,6 +462,7 @@ async fn yonder_settings_set_read_unset() {
     assert_eq!(body["interface_language"], Value::Null);
     assert_eq!(body["default_posting_language"], Value::Null);
     assert_eq!(body["default_visibility"], "public");
+    assert_eq!(body["quote_policy"], "anyone");
     assert_eq!(body["default_sensitive"], false);
     assert_eq!(body["default_content_type"], Value::Null);
     assert_eq!(body["effective_content_type"], "text/plain");
@@ -494,6 +499,9 @@ async fn settings_validation_errors() {
         json!({"accent": "#12345"}),
         json!({"default_visibility": "direct"}),
         json!({"default_visibility": "everyone"}),
+        json!({"quote_policy": "everyone"}),
+        json!({"quote_policy": "direct"}),
+        json!({"quote_policy": 1}),
         json!({"interface_language": "fr"}),
         json!({"default_posting_language": "english"}),
         json!({"default_content_type": "text/html"}),

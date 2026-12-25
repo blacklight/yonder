@@ -1123,4 +1123,119 @@ describe("ComposeBox", () => {
     expect(body.group_audience).toBe("combined");
     expect(body.post_type).toBe("note");
   });
+
+  it("uses the account default quote policy when the draft is untouched", async () => {
+    useSettingsStore().settings = { quote_policy: "followers" } as never;
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    const select = wrapper.get<HTMLSelectElement>(
+      "[data-testid='quote-policy']",
+    );
+    expect(select.element.value).toBe("followers");
+    await wrapper.get("[data-testid='compose-text']").setValue("hello");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.quote_policy).toBe("followers");
+  });
+
+  it("submits the explicitly selected quote policy", async () => {
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    await wrapper.get("[data-testid='quote-policy']").setValue("nobody");
+    await wrapper.get("[data-testid='compose-text']").setValue("hello");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.quote_policy).toBe("nobody");
+  });
+
+  it("hides and omits the quote policy for direct messages", async () => {
+    useSettingsStore().settings = { quote_policy: "local" } as never;
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox, { props: { direct: true } });
+    await flushPromises();
+
+    expect(wrapper.find("[data-testid='quote-policy']").exists()).toBe(false);
+    await wrapper.get("[data-testid='compose-text']").setValue("hello dm");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.visibility).toBe("direct");
+    expect(body.quote_policy).toBeUndefined();
+  });
+
+  it("prefills the stored quote policy when editing a status", async () => {
+    const status = {
+      id: "9",
+      content: "<p>edited body</p>",
+      media_attachments: [],
+      spoiler_text: "",
+      sensitive: false,
+      language: "en",
+      visibility: "public",
+      tags: [],
+      yonder: { quote_policy: "local" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify(status), { status: 200 })),
+    );
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/compose", component: ComposeBox }],
+    });
+    await router.push("/compose?edit=9");
+    await router.isReady();
+    const wrapper = mount(ComposeBox, {
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(
+      wrapper.get<HTMLSelectElement>("[data-testid='quote-policy']").element
+        .value,
+    ).toBe("local");
+  });
+
+  it("falls back to the effective quote policy when editing", async () => {
+    const status = {
+      id: "10",
+      content: "<p>edited body</p>",
+      media_attachments: [],
+      spoiler_text: "",
+      sensitive: false,
+      language: "en",
+      visibility: "public",
+      tags: [],
+      yonder: { effective_quote_policy: "mentioned" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify(status), { status: 200 })),
+    );
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/compose", component: ComposeBox }],
+    });
+    await router.push("/compose?edit=10");
+    await router.isReady();
+    const wrapper = mount(ComposeBox, {
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(
+      wrapper.get<HTMLSelectElement>("[data-testid='quote-policy']").element
+        .value,
+    ).toBe("mentioned");
+  });
 });

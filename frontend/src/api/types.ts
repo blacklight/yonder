@@ -3411,6 +3411,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/yonder/accounts/{id}/collections": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/accounts/{id}/collections` — the account's
+     *     collections the viewer may view; anonymous callers see `public`
+     *     ones only.
+     */
+    get: operations["account_collections"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/yonder/admin/email/test": {
     parameters: {
       query?: never;
@@ -3624,6 +3645,151 @@ export interface paths {
     post: operations["calendar_token_create"];
     /** `DELETE /api/v1/yonder/calendar/token` — revoke the subscription. */
     delete: operations["calendar_token_revoke"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/collections` — the caller's own collections, or
+     *     (`?following=true`) the local and remote collections the caller
+     *     subscribes to.
+     */
+    get: operations["list_15"];
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/collections` — `{title, description?,
+     *     visibility, sensitive?, curation?}`.
+     */
+    post: operations["create_11"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/collections/{id}` — anonymous reads are allowed
+     *     for `public` collections; anything narrower needs a token that may
+     *     view it.
+     */
+    get: operations["show_14"];
+    /**
+     * `PUT /api/v1/yonder/collections/{id}` — owner-only partial update.
+     *     Widening the visibility validates every item against `post_fits`
+     *     and the author's `canCollect` consent; failures are a 409 carrying
+     *     the offending status ids.
+     */
+    put: operations["update_9"];
+    post?: never;
+    /**
+     * `DELETE /api/v1/yonder/collections/{id}` — owner-only delete. A
+     *     federated collection publishes `Delete` first (which also reaches
+     *     the item ledger's inboxes).
+     */
+    delete: operations["delete_collection"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections/{id}/follow": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/collections/{id}/follow` — Tier A (Yonder
+     *     collection follow).
+     */
+    post: operations["follow_3"];
+    /** `DELETE /api/v1/yonder/collections/{id}/follow`. */
+    delete: operations["unfollow_3"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections/{id}/owner-follow": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/collections/{id}/owner-follow` — Tier B
+     *     (follow the owner actor, collection posts only).
+     */
+    post: operations["owner_follow"];
+    /** `DELETE /api/v1/yonder/collections/{id}/owner-follow`. */
+    delete: operations["owner_unfollow"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections/{id}/statuses": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/collections/{id}/statuses` — approved items the
+     *     caller may see, newest first, cursor-paginated.
+     */
+    get: operations["statuses"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/collections/{id}/statuses/{status_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/collections/{id}/statuses/{status_id}` — add a
+     *     visible status to an owned collection. Idempotent: a repeat add is
+     *     a 200 replay without re-federation.
+     */
+    post: operations["add_status"];
+    /**
+     * `DELETE /api/v1/yonder/collections/{id}/statuses/{status_id}` — the
+     *     owner removes an item; the post's author withdraws their post.
+     *     Anyone else gets 404.
+     */
+    delete: operations["remove_status"];
     options?: never;
     head?: never;
     patch?: never;
@@ -4313,6 +4479,130 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/yonder/quote_authorizations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/quote_authorizations` — stamps issued by the
+     *     caller, newest first.
+     */
+    get: operations["list_16"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/quote_authorizations/revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/quote_authorizations/revoke` — revoke every
+     *     stamp the caller issued for the quote pair named by one stamp.
+     */
+    post: operations["revoke"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/remote-collections/follow": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/remote-collections/follow` — `{uri,
+     *     transport}` where transport is `pull`, `actor` or `yonder`. The
+     *     document is fetched (and cached) before the subscription is
+     *     recorded. `DELETE` with the same body unsubscribes.
+     */
+    post: operations["remote_follow"];
+    /** `DELETE /api/v1/yonder/remote-collections/follow` — `{uri}`. */
+    delete: operations["remote_unfollow"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/remote-collections/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * `POST /api/v1/yonder/remote-collections/refresh` — `{uri}`; re-runs
+     *     the pull fetch ("Check for updates").
+     */
+    post: operations["remote_refresh"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/remote-collections/{id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/remote-collections/{id}` — one cached remote
+     *     collection. Public hints are anonymous-readable; narrower hints use
+     *     the same audience rule as local collections.
+     */
+    get: operations["remote_show"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/yonder/remote-collections/{id}/statuses": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/remote-collections/{id}/statuses` — materialized
+     *     items in remote document order, cursor-paginated by item position.
+     */
+    get: operations["remote_statuses"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/v1/yonder/restricted/logout": {
     parameters: {
       query?: never;
@@ -4377,6 +4667,26 @@ export interface paths {
      *     object as the GET. Unknown keys and invalid values are 422.
      */
     patch: operations["patch_settings"];
+    trace?: never;
+  };
+  "/api/v1/yonder/statuses/{id}/collections": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * `GET /api/v1/yonder/statuses/{id}/collections` — the caller's own
+     *     collections containing the status.
+     */
+    get: operations["status_collections"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/api/v1/yonder/statuses/{id}/downvote": {
@@ -4479,13 +4789,13 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/filters` — the caller's filters, newest-first. */
-    get: operations["list_15"];
+    get: operations["list_17"];
     put?: never;
     /**
      * `POST /api/v2/filters` — create a filter with optional nested
      *     `keywords_attributes`.
      */
-    post: operations["create_11"];
+    post: operations["create_12"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4536,9 +4846,9 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/filters/{id}` — a single owned filter. */
-    get: operations["show_14"];
+    get: operations["show_15"];
     /** `PUT /api/v2/filters/{id}` — partial update. */
-    put: operations["update_9"];
+    put: operations["update_10"];
     post?: never;
     /** `DELETE /api/v2/filters/{id}` — empty response body. */
     delete: operations["delete_filter_2"];
@@ -4573,10 +4883,10 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/filters/{id}/statuses` — a filter's pinned statuses. */
-    get: operations["statuses"];
+    get: operations["statuses_2"];
     put?: never;
     /** `POST /api/v2/filters/{id}/statuses` — pin a status to a filter. */
-    post: operations["add_status"];
+    post: operations["add_status_2"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4625,7 +4935,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/media/{id}` — processing status (owner only). */
-    get: operations["show_15"];
+    get: operations["show_16"];
     put?: never;
     post?: never;
     delete?: never;
@@ -4662,7 +4972,7 @@ export interface paths {
       cookie?: never;
     };
     /** `GET /api/v2/suggestions` — empty page. */
-    get: operations["list_16"];
+    get: operations["list_18"];
     put?: never;
     post?: never;
     delete?: never;
@@ -4944,6 +5254,8 @@ export interface components {
       accent?: string | null;
       /** @description Drop notifications from strangers. */
       block_stranger_notifications?: boolean | null;
+      /** @description FEP-400e collection consent (`everyone`/`followers`/`nobody`). */
+      can_collect?: string | null;
       /** @description Always expand CW'd content (`false` = show warning). */
       cw_always_expand?: boolean | null;
       /**
@@ -4969,6 +5281,8 @@ export interface components {
       include_public_posts_in_search?: boolean | null;
       /** @description UI language (`en`/`es`/`it`/`de`/`ar`; `null` = follow system). */
       interface_language?: string | null;
+      /** @description FEP-044f quote consent (`anyone`/`followers`/`local`/`mentioned`/`nobody`). */
+      quote_policy?: string | null;
       /**
        * Format: int32
        * @description Auto-delete posts after N days (`0`/`null` = never).
@@ -5018,6 +5332,8 @@ export interface components {
       post_type?: string | null;
       /** @description Quoted status id (epic 13). */
       quote_id?: string | null;
+      /** @description FEP-044f quote-consent policy (yonder extension). */
+      quote_policy?: string | null;
       /** @description Future RFC-3339 time → scheduled post. */
       scheduled_at?: string | null;
       /** @description Mark sensitive. */
@@ -12841,6 +13157,36 @@ export interface operations {
       };
     };
   };
+  account_collections: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Account id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Visible collections (Link-header paginated) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Account not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
   send_test: {
     parameters: {
       query?: never;
@@ -13502,6 +13848,427 @@ export interface operations {
       };
       /** @description Missing token */
       401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  list_15: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Collections (Link-header paginated) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Feature disabled */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  create_11: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The created collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid title, visibility or curation */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  show_14: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  update_9: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The updated collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Collection not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Items block the widening */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid input */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  delete_collection: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Collection deleted */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Collection not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  follow_3: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The collection, flagged subscribed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Collection not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  unfollow_3: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Subscription removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  owner_follow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The collection, flagged subscribed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Collection not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  owner_unfollow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Subscription removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  statuses: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Statuses (Link-header paginated) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  add_status: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+        /** @description Status id */
+        status_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description The author refuses collection */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Collection or status not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description The post does not fit this visibility */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remove_status: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Collection id */
+        id: string;
+        /** @description Status id */
+        status_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Item removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found, or neither owner nor author */
+      404: {
         headers: {
           [name: string]: unknown;
         };
@@ -15127,6 +15894,237 @@ export interface operations {
       };
     };
   };
+  list_16: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Quote authorizations issued by the caller */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  revoke: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The quote authorization was revoked */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Authorization not found */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Federation disabled or quoting author unresolved */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remote_follow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The remote collection, flagged subscribed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid uri or transport */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remote_unfollow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Subscription removed */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remote_refresh: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The refreshed remote collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+      /** @description Invalid uri */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remote_show: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Remote collection cache id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The remote collection */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  remote_statuses: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Remote collection cache id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Statuses (Link-header paginated) */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Not found or not visible */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
   restricted_logout: {
     parameters: {
       query?: never;
@@ -15275,6 +16273,36 @@ export interface operations {
       };
       /** @description Validation failure */
       422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorBody"];
+        };
+      };
+    };
+  };
+  status_collections: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Status id */
+        id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Collections containing the status */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Missing or invalid token */
+      401: {
         headers: {
           [name: string]: unknown;
         };
@@ -15573,7 +16601,7 @@ export interface operations {
       };
     };
   };
-  list_15: {
+  list_17: {
     parameters: {
       query?: never;
       header?: never;
@@ -15600,7 +16628,7 @@ export interface operations {
       };
     };
   };
-  create_11: {
+  create_12: {
     parameters: {
       query?: never;
       header?: never;
@@ -15764,7 +16792,7 @@ export interface operations {
       };
     };
   };
-  show_14: {
+  show_15: {
     parameters: {
       query?: never;
       header?: never;
@@ -15803,7 +16831,7 @@ export interface operations {
       };
     };
   };
-  update_9: {
+  update_10: {
     parameters: {
       query?: never;
       header?: never;
@@ -15940,7 +16968,7 @@ export interface operations {
       };
     };
   };
-  statuses: {
+  statuses_2: {
     parameters: {
       query?: never;
       header?: never;
@@ -15970,7 +16998,7 @@ export interface operations {
       };
     };
   };
-  add_status: {
+  add_status_2: {
     parameters: {
       query?: never;
       header?: never;
@@ -16071,7 +17099,7 @@ export interface operations {
       };
     };
   };
-  show_15: {
+  show_16: {
     parameters: {
       query?: never;
       header?: never;
@@ -16174,7 +17202,7 @@ export interface operations {
       };
     };
   };
-  list_16: {
+  list_18: {
     parameters: {
       query?: never;
       header?: never;

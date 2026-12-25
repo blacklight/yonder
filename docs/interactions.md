@@ -13,7 +13,12 @@ semantics); the boost row's `uri` *is* the Announce activity id.
 followed by a re-boost mints a fresh row (fresh id and Announce
 uri) instead of resurrecting a dead one.
 Quotes use `quote_of_id` (+ `quotes_count`) with a `quote_uri`
-fallback for remote targets not materialized yet. Pending targets
+fallback for remote targets not materialized yet. Quote consent is
+account- and post-scoped: `accounts.quote_policy` stores the default
+(`anyone` unless changed), `statuses.quote_policy` stores the concrete
+policy chosen when a local post is authored or edited, and
+`quote_revocations` stores tombstones for revoked authorizations so a
+redelivered request cannot resurrect them. Pending targets
 are resolved *actively*: ingest (and reads of a still-pending status)
 enqueue a `RemoteStatusFetch` job that signed-GETs the URI and
 materializes the object through the same pipeline as an inbound
@@ -46,11 +51,25 @@ a Redis marker — repeat ingests and re-reads don't pile up fetches.
 - `POST /api/v1/statuses` with `quote_id` — appends the Pleroma `RE:`
   link to the rendered HTML, stamps all FEP-0449 quote fields on the
   object and sends a FEP-044f `QuoteRequest` to remote quoted authors
-  (never blocking on the answer; Yonder's `auto_approve_quotes`
-  accepts inbound requests). When the quoted author accepts, the
+  (never blocking on the answer). When the quoted author accepts, the
   `QuoteAuthorization` URI is stored on the status and an `Update`
   carrying `quoteAuthorization` is published so Mastodon-family
   instances can leave the quote pending.
+- `quote_policy` on status create/edit — the per-post FEP-044f consent
+  policy (`anyone`, `followers`, `local`, `mentioned` or `nobody`). A
+  policy-only edit is a valid partial edit and re-publishes the object
+  `Update` because the advertised `interactionPolicy` changed. The
+  status entity exposes both `yonder.quote_policy` and
+  `yonder.effective_quote_policy`.
+- `GET /api/v1/yonder/quote_authorizations` and
+  `POST /api/v1/yonder/quote_authorizations/revoke` — list and revoke
+  the stamps issued by the caller. Revocation applies to every stored
+  stamp for the same quoting/quoted pair (pre-deterministic ids and
+  redeliveries can duplicate them) and queues the FEP-044f `Delete`
+  through the durable federation ledger. When the quote post is not
+  materialized locally, the original inbound `QuoteRequest` is used to
+  recover its author/audience before falling back to a signed remote
+  object fetch.
 - `PUT|POST /api/v1/pleroma/statuses/{id}/reactions/{emoji}`,
   `DELETE` same, `GET …/reactions` — unicode emoji or `:shortcode:`
   resolved through `custom_emojis` (unknown → 422).
@@ -78,6 +97,20 @@ signature verification, before pubby's dispatch):
 | `EmojiReact` / `Undo(EmojiReact)` | `emoji_reactions` rows | `Handled` (pubby ignores the type) |
 | `Accept(QuoteRequest)` | `QuoteAuthorization` recorded; matching local quote enqueues the approval stamp + `Update` | `Handled` |
 
+Inbound `QuoteRequest`s are decided inside pubby's `quote_policy`
+hook rather than this table: `anyone` approves, `followers` requires a
+follower of the quoted author, `local` requires an actor on the same instance authority,
+`mentioned` requires a mention in the quoted post, and `nobody`
+rejects. The author always approves their own request; resolution or
+database failures fail closed. Pubby's `on_quote_rejected` and
+`on_quote_revoked` callbacks remove matching local stamps and enqueue
+the stamp-removal `Update` only when the responder is the quoted
+author itself. When the revoked quote post is local, the inbound
+`Delete(QuoteAuthorization)` is also forwarded verbatim to the remote
+followers and mentioned actors that plausibly received the quote (the
+revoking actor excluded); the delivery ledger's signer override makes
+the local quote author sign those forwarded copies.
+
 Guards: only *local* statuses are touched; actors blocked by the
 target's author drop silently. `Undo` arms inspect the inner type —
 `Undo(Follow)` and friends stay with pubby.
@@ -98,5 +131,6 @@ explicitly. Epic 16 owns the job. Bookmarks emit nothing.
 
 `reblogged`/`favourited`/`bookmarked`/`pinned` viewer flags, `reblog`
 nesting (boost rows render the original, one level), `quote_id` +
-`quote: {state, quoted_status}` (Mastodon 4.4), and
+`quote: {state, quoted_status}` (Mastodon 4.4),
+`yonder.quote_policy`/`yonder.effective_quote_policy`, and
 `pleroma.emoji_reactions` (`{name, count, me, url}`).

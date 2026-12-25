@@ -859,6 +859,88 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Project one outbound activity into the `activities` table.
+///
+/// Shared by the storage trait and the delivery seam: Pubby's
+/// `deliver_addressed` (used for quote-revocation `Delete`s) deliberately
+/// does not store protocol messages in the outbox, while Yonder's durable
+/// delivery ledger references `activities` by foreign key.
+pub(crate) async fn store_activity_sql(
+    pool: &PgPool,
+    activity_id: &str,
+    activity_data: &Value,
+) -> Result<()> {
+    let actor = doc_str(activity_data, "actor").unwrap_or_default();
+    let (object_id, object_type) = match activity_data.get("object") {
+        Some(Value::String(s)) => (s.clone(), String::new()),
+        Some(Value::Object(m)) => (
+            m.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            m.get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    let to_recipients = str_list(activity_data.get("to"));
+    let cc_recipients = str_list(activity_data.get("cc"));
+    let audience: HashSet<String> = to_recipients
+        .iter()
+        .chain(&cc_recipients)
+        .chain(str_list(activity_data.get("audience")).iter())
+        .cloned()
+        .collect();
+    let audience: Vec<String> = audience.into_iter().collect();
+    let published = activity_data
+        .get("published")
+        .and_then(pubby_sdk::model::parse_dt);
+
+    sqlx::query(
+        r#"
+        INSERT INTO activities (
+            activity_id, type, actor_id, object_id, object_type,
+            object, to_recipients, cc_recipients, audience, local,
+            published_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10)
+        -- NB: `local` is deliberately NOT in the UPDATE list —
+        -- an inbound row deduped by the inbox route (`local=false`)
+        -- keeps its flag when pubby re-stores the same activity.
+        ON CONFLICT (activity_id) DO UPDATE SET
+            type = EXCLUDED.type,
+            actor_id = EXCLUDED.actor_id,
+            object_id = EXCLUDED.object_id,
+            object_type = EXCLUDED.object_type,
+            object = EXCLUDED.object,
+            to_recipients = EXCLUDED.to_recipients,
+            cc_recipients = EXCLUDED.cc_recipients,
+            audience = EXCLUDED.audience,
+            published_at = EXCLUDED.published_at
+        "#,
+    )
+    .bind(activity_id)
+    .bind(
+        activity_data
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    )
+    .bind(actor)
+    .bind(object_id)
+    .bind(object_type)
+    .bind(activity_data)
+    .bind(&to_recipients)
+    .bind(&cc_recipients)
+    .bind(&audience)
+    .bind(published)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 impl ActivityPubStorage for PgActivityPubStorage {
     // ---------- Followers ----------
 
@@ -1318,77 +1400,7 @@ impl ActivityPubStorage for PgActivityPubStorage {
     // ---------- Activities ----------
 
     fn store_activity(&self, activity_id: &str, activity_data: &Value) -> Result<()> {
-        sync_block(async {
-            let actor = doc_str(activity_data, "actor").unwrap_or_default();
-            let (object_id, object_type) = match activity_data.get("object") {
-                Some(Value::String(s)) => (s.clone(), String::new()),
-                Some(Value::Object(m)) => (
-                    m.get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    m.get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                _ => (String::new(), String::new()),
-            };
-            let to_recipients = str_list(activity_data.get("to"));
-            let cc_recipients = str_list(activity_data.get("cc"));
-            let audience: HashSet<String> = to_recipients
-                .iter()
-                .chain(&cc_recipients)
-                .chain(str_list(activity_data.get("audience")).iter())
-                .cloned()
-                .collect();
-            let audience: Vec<String> = audience.into_iter().collect();
-            let published = activity_data
-                .get("published")
-                .and_then(pubby_sdk::model::parse_dt);
-
-            sqlx::query(
-                r#"
-                INSERT INTO activities (
-                    activity_id, type, actor_id, object_id, object_type,
-                    object, to_recipients, cc_recipients, audience, local,
-                    published_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10)
-                -- NB: `local` is deliberately NOT in the UPDATE list —
-                -- an inbound row deduped by the inbox route (`local=false`)
-                -- keeps its flag when pubby re-stores the same activity.
-                ON CONFLICT (activity_id) DO UPDATE SET
-                    type = EXCLUDED.type,
-                    actor_id = EXCLUDED.actor_id,
-                    object_id = EXCLUDED.object_id,
-                    object_type = EXCLUDED.object_type,
-                    object = EXCLUDED.object,
-                    to_recipients = EXCLUDED.to_recipients,
-                    cc_recipients = EXCLUDED.cc_recipients,
-                    audience = EXCLUDED.audience,
-                    published_at = EXCLUDED.published_at
-                "#,
-            )
-            .bind(activity_id)
-            .bind(
-                activity_data
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-            )
-            .bind(actor)
-            .bind(object_id)
-            .bind(object_type)
-            .bind(activity_data)
-            .bind(&to_recipients)
-            .bind(&cc_recipients)
-            .bind(&audience)
-            .bind(published)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-            Ok(())
-        })
+        sync_block(store_activity_sql(&self.pool, activity_id, activity_data))
     }
 
     fn get_activities(&self, limit: usize, offset: usize) -> Result<Vec<Value>> {
@@ -1487,16 +1499,28 @@ impl ActivityPubStorage for PgActivityPubStorage {
         authorization_data: &Value,
     ) -> Result<()> {
         sync_block(async {
+            // Store and revoke serialize on the authorization id. Without
+            // the advisory lock a redelivered request could pass the
+            // tombstone check just before `mark_quote_revoked` commits and
+            // resurrect the stamp afterwards.
+            let mut tx = self.pool.begin().await.map_err(db_err)?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(authorization_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
             sqlx::query(
                 "INSERT INTO quote_authorizations (authorization_id, data) \
-                 VALUES ($1,$2) \
+                 SELECT $1,$2 \
+                 WHERE NOT EXISTS (SELECT 1 FROM quote_revocations WHERE authorization_id = $1) \
                  ON CONFLICT (authorization_id) DO UPDATE SET data = EXCLUDED.data",
             )
             .bind(authorization_id)
             .bind(authorization_data)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
             Ok(())
         })
     }
@@ -1510,6 +1534,92 @@ impl ActivityPubStorage for PgActivityPubStorage {
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)
+        })
+    }
+
+    fn delete_quote_authorization(&self, authorization_id: &str) -> Result<bool> {
+        sync_block(async {
+            let rows = sqlx::query("DELETE FROM quote_authorizations WHERE authorization_id = $1")
+                .bind(authorization_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+            Ok(rows > 0)
+        })
+    }
+
+    fn mark_quote_revoked(&self, authorization_id: &str) -> Result<bool> {
+        sync_block(async {
+            let mut tx = self.pool.begin().await.map_err(db_err)?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(authorization_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            let stored = sqlx::query_scalar::<_, Value>(
+                "SELECT data FROM quote_authorizations WHERE authorization_id = $1 FOR UPDATE",
+            )
+            .bind(authorization_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let already_revoked = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM quote_revocations WHERE authorization_id = $1)",
+            )
+            .bind(authorization_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if stored.is_none() && !already_revoked {
+                return Ok(false);
+            }
+            let marker = pubby_sdk::quotes::quote_revocation_marker(authorization_id);
+            sqlx::query(
+                "INSERT INTO quote_revocations (authorization_id, authorization_data) \
+                 VALUES ($1,$2) \
+                 ON CONFLICT (authorization_id) DO UPDATE \
+                 SET authorization_data = EXCLUDED.authorization_data",
+            )
+            .bind(authorization_id)
+            .bind(&marker)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("DELETE FROM quote_authorizations WHERE authorization_id = $1")
+                .bind(authorization_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            // One transaction: the stamp is never deleted without the
+            // tombstone that prevents a redelivered QuoteRequest from
+            // silently approving the same quote again.
+            tx.commit().await.map_err(db_err)?;
+            Ok(true)
+        })
+    }
+
+    fn is_quote_revoked(&self, authorization_id: &str) -> Result<bool> {
+        sync_block(async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM quote_revocations WHERE authorization_id = $1)",
+            )
+            .bind(authorization_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)
+        })
+    }
+
+    fn clear_quote_revoked(&self, authorization_id: &str) -> Result<bool> {
+        sync_block(async {
+            let rows = sqlx::query("DELETE FROM quote_revocations WHERE authorization_id = $1")
+                .bind(authorization_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+            Ok(rows > 0)
         })
     }
 }

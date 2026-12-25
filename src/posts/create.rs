@@ -28,6 +28,11 @@ use super::{entity, mentions, polls, render, scheduled, PostContext, StatusRow};
 pub struct StatusParams {
     /// Raw source text.
     pub status: String,
+    /// Whether the request carried the `status` key at all. JSON/form
+    /// parsing synthesizes `""` for an absent key, so the edit path uses
+    /// this marker to distinguish "keep the stored text" from an
+    /// explicit empty body.
+    pub status_present: bool,
     /// `text/plain` / `text/markdown`; `None` = the account's default
     /// (`accounts.default_content_type`, else the instance default).
     pub content_type: Option<String>,
@@ -49,6 +54,10 @@ pub struct StatusParams {
     pub poll: Option<polls::PollParams>,
     /// Quoted status id (epic 13) — exclusive with `in_reply_to_id`.
     pub quote_id: Option<i64>,
+    /// FEP-044f quote-consent policy (`anyone`/`followers`/`local`/
+    /// `mentioned`/`nobody`); `None` uses the account default on create
+    /// and keeps the stored value on edit.
+    pub quote_policy: Option<String>,
     /// Group/community target. Explicit API parameter; mention and
     /// reply carry-over are resolved during validation.
     pub group_id: Option<i64>,
@@ -106,6 +115,11 @@ pub struct ValidatedStatus {
     /// rows normalized to the original).
     #[serde(default)]
     pub quote_of_id: Option<i64>,
+    /// Concrete FEP-044f quote-consent policy stamped on the post.
+    /// Scheduled rows predating the field deserialize as `anyone`, the
+    /// pre-feature behaviour.
+    #[serde(default = "default_quote_policy")]
+    pub quote_policy: String,
     /// Resolved group/community target (`accounts.id`).
     #[serde(default)]
     pub group_id: Option<i64>,
@@ -143,6 +157,10 @@ pub struct ValidatedStatus {
 
 fn default_post_type() -> String {
     "note".to_string()
+}
+
+fn default_quote_policy() -> String {
+    "anyone".to_string()
 }
 
 /// What a create produced.
@@ -290,6 +308,7 @@ async fn thread_verified_group(ctx: &PostContext, parent_id: i64) -> Result<Opti
 async fn explicit_or_parent_group(
     ctx: &PostContext,
     params: &StatusParams,
+    status_text: &str,
     parent_id: Option<i64>,
 ) -> Result<(Option<i64>, Option<ThreadGroup>)> {
     if let Some(group_id) = params.group_id {
@@ -329,7 +348,7 @@ async fn explicit_or_parent_group(
         // remote mentions are deliberately not resolved here — validation
         // stays free of WebFinger side effects; the explicit picker is the
         // reliable path for a never-seen remote group.
-        for token in mentions::extract(&params.status) {
+        for token in mentions::extract(status_text) {
             // `group@<this-instance>` names a local community — its row
             // carries `domain IS NULL`, so the FQN folds into the bare
             // `group` form exactly like mention resolution does.
@@ -567,17 +586,30 @@ pub async fn validate(
     // The stored object type on edit — an `Event` status keeps its
     // post type (edits can't convert it to a note/article, which
     // would orphan the `events` side-table row).
-    let (existing_object_type, stored_visibility): (Option<String>, Option<String>) =
-        match editing_status_id {
-            Some(id) => {
-                sqlx::query_as("SELECT object_type, visibility FROM statuses WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&ctx.db)
-                    .await?
-                    .unwrap_or_default()
-            }
-            None => (None, None),
-        };
+    let (existing_object_type, stored_visibility, stored_quote_policy, stored_content): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = match editing_status_id {
+        Some(id) => sqlx::query_as(
+            "SELECT object_type, visibility, quote_policy, content FROM statuses WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&ctx.db)
+        .await?
+        .unwrap_or_default(),
+        None => (None, None, None, None),
+    };
+    // Mastodon accepts partial edits: an omitted `status` key keeps the
+    // stored source. Parsing normalizes absence to `""`, so
+    // `status_present` is the only reliable distinction from an explicit
+    // empty body.
+    let status_text = if editing_status_id.is_some() && !params.status_present {
+        stored_content.clone().unwrap_or_default()
+    } else {
+        params.status.clone()
+    };
     let editing_is_event = existing_object_type.as_deref() == Some("Event");
     // An event intent relaxes the empty-body rule — the event name
     // lives in `title`, the description may legitimately be empty.
@@ -597,7 +629,7 @@ pub async fn validate(
             "content_type must be text/plain or text/markdown (got {content_type:?})"
         )));
     }
-    if params.status.chars().count() > config.content.max_post_length as usize {
+    if status_text.chars().count() > config.content.max_post_length as usize {
         return Err(Error::Validation(format!(
             "status is too long (at most {} characters)",
             config.content.max_post_length
@@ -618,6 +650,21 @@ pub async fn validate(
                 super::default_visibility(&user_settings.default_visibility).to_string()
             }),
             None => super::default_visibility(&user_settings.default_visibility).to_string(),
+        },
+    };
+    // Unlike visibility, the policy chosen at creation is concrete:
+    // later account-default changes do not silently rewrite the consent
+    // already advertised for an existing post. On edit an omitted value
+    // keeps the stored one.
+    let quote_policy = match params.quote_policy.as_deref() {
+        Some(raw) => {
+            let value = raw.trim().to_ascii_lowercase();
+            settings::validate_quote_policy(&value)?;
+            value
+        }
+        None => match editing_status_id {
+            Some(_) => stored_quote_policy.unwrap_or_else(|| user_settings.quote_policy.clone()),
+            None => user_settings.quote_policy.clone(),
         },
     };
     let language = match &params.language {
@@ -736,7 +783,7 @@ pub async fn validate(
     }
     let quote_of_id = quote_target.map(|t| t.id);
     let (mut group_id, thread_group) =
-        explicit_or_parent_group(ctx, params, effective_parent).await?;
+        explicit_or_parent_group(ctx, params, &status_text, effective_parent).await?;
     // Edits preserve the stored association when the client does not
     // resubmit targeting information; otherwise every ordinary edit of
     // a top-level group post would silently revert it to a Note. The
@@ -944,7 +991,7 @@ pub async fn validate(
                     .await?
             }
             None => {
-                let t = params.status.trim();
+                let t = status_text.trim();
                 (!t.is_empty()).then(|| t.to_string())
             }
         };
@@ -1102,7 +1149,7 @@ pub async fn validate(
         if let Some(cw) = spoiler_text.take() {
             title = Some(cw);
         } else {
-            title = rendered_first_line_title(ctx, &params.status, &content_type);
+            title = rendered_first_line_title(ctx, &status_text, &content_type);
         }
     }
     // The empty-body rule is evaluated only after implicit/explicit
@@ -1110,7 +1157,7 @@ pub async fn validate(
     // empty body, while an ordinary titled-looking post may not use
     // that exception unless it really targets a group.
     let titled_group_post = group_top_level && title.as_ref().is_some_and(|t| !t.is_empty());
-    if params.status.trim().is_empty()
+    if status_text.trim().is_empty()
         && !has_media
         && params.poll.is_none()
         && !event_intent
@@ -1149,7 +1196,7 @@ pub async fn validate(
         None
     };
     Ok(ValidatedStatus {
-        status: params.status.clone(),
+        status: status_text,
         content_type,
         visibility,
         language,
@@ -1163,6 +1210,7 @@ pub async fn validate(
         media_ids,
         poll: params.poll.clone(),
         quote_of_id,
+        quote_policy,
         group_id,
         group_audience,
         group_object_type,
@@ -1313,6 +1361,7 @@ fn fingerprint(validated: &ValidatedStatus, scheduled: bool) -> String {
         "media_ids": validated.media_ids.as_deref().unwrap_or_default(),
         "poll": validated.poll,
         "quote_of_id": validated.quote_of_id,
+        "quote_policy": validated.quote_policy,
         "group_id": validated.group_id,
         "group_audience": validated.group_audience,
         "post_type": validated.post_type,
@@ -1521,10 +1570,10 @@ pub async fn insert_status_tx(
         "INSERT INTO statuses (account_id, content, content_html, content_type, language, \
              visibility, spoiler_text, sensitive, local, in_reply_to_id, \
              in_reply_to_account_id, scheduled_deletion_at, quote_of_id, \
-             object_type, title, summary, cover_media_id) \
+             quote_policy, object_type, title, summary, cover_media_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true,$9,$10, \
                  CASE WHEN $11::int > 0 THEN now() + $11::int * interval '1 day' ELSE NULL END, $12, \
-                 $13,$14,$15,$16) \
+                 $13,$14,$15,$16,$17) \
          RETURNING id",
     )
     .bind(account_id)
@@ -1539,6 +1588,7 @@ pub async fn insert_status_tx(
     .bind(parent_account)
     .bind(scheduled_deletion_days)
     .bind(v.quote_of_id)
+    .bind(&v.quote_policy)
     .bind(object_type)
     .bind(if titled { v.title.as_deref() } else { None })
     .bind(if article { v.summary.as_deref() } else { None })
@@ -2139,7 +2189,7 @@ pub async fn edit_status(
         "UPDATE statuses SET content = $2, content_html = $3, content_type = $4, \
              language = $5, sensitive = $6, spoiler_text = $7, visibility = $8, \
              object_type = $9, title = $10, summary = $11, cover_media_id = $12, \
-             edited_at = now(), updated_at = now() WHERE id = $1",
+             quote_policy = $13, edited_at = now(), updated_at = now() WHERE id = $1",
     )
     .bind(status_id)
     .bind(&validated.status)
@@ -2165,6 +2215,7 @@ pub async fn edit_status(
     } else {
         None
     })
+    .bind(&validated.quote_policy)
     .execute(&mut *tx)
     .await?;
     // Re-sync group targeting. Omitting targeting input preserves the

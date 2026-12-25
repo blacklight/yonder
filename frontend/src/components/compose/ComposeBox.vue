@@ -42,6 +42,7 @@ import type {
   Account,
   CustomEmoji,
   MediaAttachment,
+  QuotePolicy,
   ScheduledStatus,
   Status,
   StatusVisibility,
@@ -237,6 +238,13 @@ const VISIBILITIES: StatusVisibility[] = [
   "local",
   "direct",
 ];
+const QUOTE_POLICIES: QuotePolicy[] = [
+  "anyone",
+  "followers",
+  "local",
+  "mentioned",
+  "nobody",
+];
 const CONTENT_TYPES = ["text/plain", "text/markdown"];
 const POST_TYPES = ["note", "article", "event"];
 const isGroup = computed(() => Boolean(d.value.groupId || d.value.groupAcct));
@@ -276,6 +284,12 @@ const groupAudienceVisible = computed(
   () =>
     isGroup.value &&
     (d.value.visibility === "private" || d.value.visibility === "local"),
+);
+// `null` in the draft means "still following the account default" —
+// settings landing after the composer mounted can still initialize the
+// select, while an explicit user pick is preserved verbatim.
+const selectedQuotePolicy = computed<QuotePolicy>(
+  () => d.value.quotePolicy ?? settings.settings?.quote_policy ?? "anyone",
 );
 // `<option>` can't carry SVG icons — emoji glyphs stand in so the
 // choices are still visually distinguished inside the native picker.
@@ -348,6 +362,8 @@ onMounted(async () => {
         coverMediaId: group ? null : (s.yonder?.article?.cover?.id ?? null),
         event: s.yonder?.event ? eventDraftFromStatus(s) : null,
         visibility: s.visibility,
+        quotePolicy:
+          s.yonder?.quote_policy ?? s.yonder?.effective_quote_policy ?? null,
         language: s.language,
         sensitive: s.sensitive,
         cwEnabled: Boolean(s.spoiler_text),
@@ -1021,6 +1037,7 @@ async function submit() {
           }
         : undefined,
       quote_id: d.value.quoteId ?? undefined,
+      quote_policy: isDirect.value ? undefined : selectedQuotePolicy.value,
       // The draft invariant already drops the channel target when the
       // visibility becomes `direct`; the `isDirect` guard also covers a
       // thread composer pinned to DM (`props.direct`), where the draft
@@ -1483,6 +1500,34 @@ async function submit() {
             >
               <option v-for="v in visibilityOptions" :key="v" :value="v">
                 {{ VISIBILITY_OPTION_ICONS[v] }} {{ t(`compose.vis_${v}`) }}
+              </option>
+            </select>
+            <FontAwesomeIcon
+              icon="chevron-down"
+              class="compose__select-caret"
+            />
+          </span>
+        </label>
+        <label v-if="!isDirect" class="compose__field">
+          <span class="compose__select">
+            <select
+              :value="selectedQuotePolicy"
+              :aria-label="t('compose.quotePolicy')"
+              :title="t('compose.quotePolicy')"
+              data-testid="quote-policy"
+              @change="
+                compose.update({
+                  quotePolicy: ($event.target as HTMLSelectElement)
+                    .value as QuotePolicy,
+                })
+              "
+            >
+              <option
+                v-for="policy in QUOTE_POLICIES"
+                :key="policy"
+                :value="policy"
+              >
+                {{ t(`compose.quote_${policy}`) }}
               </option>
             </select>
             <FontAwesomeIcon

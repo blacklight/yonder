@@ -36,6 +36,10 @@ pub struct AccountRow {
     /// `users.indexable` for local accounts (`None` for remote rows,
     /// which have no `users` row).
     pub indexable: Option<bool>,
+    /// FEP-044f quote-consent default (`anyone` for rows predating the
+    /// column). Meaningful as an author default only on local accounts;
+    /// remote rows carry the column too because it is NOT NULL.
+    pub quote_policy: String,
     /// Staff role (`user`/`moderator`/`admin`) — surfaced on local
     /// accounts only so the profile badge cannot mark remote rows.
     pub role: String,
@@ -55,7 +59,7 @@ const ACCOUNT_COLS: &str = "a.id, a.username, a.domain, a.actor_id, a.url, a.dis
         a.banner_path, a.avatar_remote_url, a.banner_remote_url, \
         a.avatar_blurhash, a.header_blurhash, \
         a.profile_fields, a.followers_count, a.following_count, \
-        a.statuses_count, a.created_at, u.indexable, a.moved_to_account_id, a.suspended_at, \
+        a.statuses_count, a.created_at, u.indexable, a.quote_policy, a.moved_to_account_id, a.suspended_at, \
         a.role, a.limited_at";
 
 /// Load an `accounts` row by primary key. The `users` LEFT JOIN is how
@@ -232,6 +236,7 @@ fn account_row(r: &sqlx::postgres::PgRow) -> AccountRow {
         following_count: r.get("following_count"),
         statuses_count: r.get("statuses_count"),
         indexable: r.get("indexable"),
+        quote_policy: r.get("quote_policy"),
         moved_to_account_id: r.get("moved_to_account_id"),
         suspended_at: r.get("suspended_at"),
         role: r.get("role"),

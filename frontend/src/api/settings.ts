@@ -9,6 +9,8 @@ import type {
   ImportConnection,
   Invite,
   MoveState,
+  QuoteAuthorization,
+  QuoteAuthorizationRevocation,
   Preferences,
   RestrictedSession,
   SessionEntity,
@@ -40,6 +42,31 @@ export function patchYonderSettings(
     path: "/yonder/settings",
     method: "PATCH",
     body: patch,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// FEP-044f quote authorizations
+// ---------------------------------------------------------------------------
+
+/** `GET /api/v1/yonder/quote_authorizations` — stamps issued by the user. */
+export function listQuoteAuthorizations(): Promise<QuoteAuthorization[]> {
+  return request<QuoteAuthorization[]>({
+    path: "/yonder/quote_authorizations",
+  });
+}
+
+/**
+ * `POST /api/v1/yonder/quote_authorizations/revoke` — revoke every stamp
+ * for the quote pair named by one authorization.
+ */
+export function revokeQuoteAuthorization(
+  id: string,
+): Promise<QuoteAuthorizationRevocation> {
+  return request<QuoteAuthorizationRevocation>({
+    path: "/yonder/quote_authorizations/revoke",
+    method: "POST",
+    body: { authorization_id: id },
   });
 }
 

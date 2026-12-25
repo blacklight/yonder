@@ -30,6 +30,7 @@ pub mod nodeinfo;
 pub mod outbox;
 pub mod permalinks;
 pub mod posts;
+pub mod quote_policy;
 pub(crate) mod remote_lists;
 pub mod storage;
 pub mod thread;
@@ -182,6 +183,9 @@ pub fn per_user_handler_options(core: &Arc<ApCore>) -> HandlerOptions {
     options.on_activity = Some(incoming::on_activity_fn(core));
     options.on_interaction_received = Some(incoming::on_interaction_fn(core));
     options.follow_policy = Some(crate::moderation::blocks::silenced_follow_policy(core));
+    options.quote_policy = Some(quote_policy::quote_policy_fn(core));
+    options.on_quote_rejected = Some(quote_policy::on_quote_rejected_fn(core));
+    options.on_quote_revoked = Some(quote_policy::on_quote_revoked_fn(core));
     options
 }
 
@@ -203,6 +207,11 @@ fn instance_handler_options(core: &Arc<ApCore>) -> HandlerOptions {
     options.nodeinfo_stats = Some(actors::nodeinfo_stats_fn(core.clone()));
     options.follow_policy = Some(Arc::new(|_: &str, _: &str| {
         Some(pubby_sdk::FollowPolicy::Accept)
+    }));
+    // The instance actor authors no statuses; keeping the shared policy
+    // callback there would reject every request as unresolvable.
+    options.quote_policy = Some(Arc::new(|_: &str, _: &str, _: &str| {
+        Some(pubby_sdk::handlers::QuotePolicyDecision::Approve)
     }));
     options
 }

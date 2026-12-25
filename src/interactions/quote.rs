@@ -1,13 +1,13 @@
 //! Quotes — `quote_id` create integration, the Pleroma `RE:` link
 //! convention and the FEP-044f consent-aware `QuoteRequest` outbound.
 //!
-//! Yonder's quote policy is public-quotes-always: emitted objects
-//! stamp `allow_public_quotes` (`activitypub::posts::build_object`)
-//! and inbound `QuoteRequest`s are auto-accepted by pubby
-//! (`auto_approve_quotes`). Outbound quotes publish a normal `Create`
-//! carrying every FEP-0449 field spelling ([`set_quote_target`]) and
-//! *also* send `QuoteRequest` to the remote quoted author —
-//! consent-aware without blocking on the answer.
+//! Emitted objects advertise the author's effective FEP-044f quote
+//! policy (`activitypub::posts::build_object`) and inbound
+//! `QuoteRequest`s are decided through pubby's `quote_policy` hook.
+//! Outbound quotes publish a normal `Create` carrying every FEP-0449
+//! field spelling ([`set_quote_target`]) and *also* send
+//! `QuoteRequest` to the remote quoted author — consent-aware without
+//! blocking on the answer.
 
 use serde_json::Value;
 
@@ -143,15 +143,44 @@ impl JobHandler for QuoteAuthorizationJob {
         if posts::quote_target_uri(&ctx.db, &status).await?.as_deref() != Some(expected) {
             return Ok(());
         }
-        sqlx::query(
-            "UPDATE statuses SET quote_authorization_uri = $2, updated_at = now() \
-             WHERE id = $1 \
-               AND (quote_authorization_uri IS NULL OR quote_authorization_uri <> $2)",
-        )
-        .bind(status_id)
-        .bind(authorization_uri)
-        .execute(&ctx.db)
-        .await?;
+        let remove = payload
+            .get("remove")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if remove {
+            // A rejection/revocation only clears the stamp it names; a stale
+            // callback must not erase a newer authorization for the same quote.
+            sqlx::query(
+                "UPDATE statuses SET quote_authorization_uri = NULL, updated_at = now() \
+                 WHERE id = $1 AND quote_authorization_uri = $2",
+            )
+            .bind(status_id)
+            .bind(authorization_uri)
+            .execute(&ctx.db)
+            .await?;
+        } else {
+            // The Accept may have raced a revocation while this job was
+            // queued. Never stamp an authorization that is no longer
+            // served (or that a replay could not store over its tombstone).
+            let authorization_stored: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM quote_authorizations WHERE authorization_id = $1)",
+            )
+            .bind(authorization_uri)
+            .fetch_one(&ctx.db)
+            .await?;
+            if !authorization_stored {
+                return Ok(());
+            }
+            sqlx::query(
+                "UPDATE statuses SET quote_authorization_uri = $2, updated_at = now() \
+                 WHERE id = $1 \
+                   AND (quote_authorization_uri IS NULL OR quote_authorization_uri <> $2)",
+            )
+            .bind(status_id)
+            .bind(authorization_uri)
+            .execute(&ctx.db)
+            .await?;
+        }
         ap_posts::invalidate_object(&self.ap, status_id);
         let Some(status) = posts::load(&ctx.db, status_id).await? else {
             return Ok(());

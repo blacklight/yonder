@@ -2,6 +2,11 @@
 import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { request } from "@/api/client";
+import type { QuoteAuthorization } from "@/api/entities";
+import {
+  listQuoteAuthorizations,
+  revokeQuoteAuthorization,
+} from "@/api/settings";
 import { useAuthStore } from "@/stores/auth";
 import { useSettingsStore } from "@/stores/settings";
 import { useTheme } from "@/composables/useTheme";
@@ -23,6 +28,10 @@ const accentInput = ref(theme.accent.value ?? "");
 const accentInvalid = ref(false);
 const filterLanguagesInput = ref("");
 const scheduledDaysInput = ref("0");
+const quoteAuthorizations = ref<QuoteAuthorization[]>([]);
+const quoteAuthorizationError = ref("");
+const confirmingQuoteRevocation = ref<string | null>(null);
+const revokingQuoteAuthorization = ref(false);
 
 // One-click swatches — all survive both themes: --accent-fg/-soft/-link
 // are derived from whatever is picked.
@@ -54,6 +63,56 @@ async function setVisibility(value: string) {
   if (!auth.isLoggedIn) return;
   await settings.patch({ default_visibility: value });
   notifySaved();
+}
+
+async function setQuotePolicy(value: string) {
+  if (!auth.isLoggedIn) return;
+  await settings.patch({ quote_policy: value });
+  notifySaved();
+}
+
+function quoteAuthorizationUri(value: unknown): string | null {
+  if (typeof value === "string" && value) return value;
+  if (value && typeof value === "object" && "id" in value) {
+    const id = (value as { id?: unknown }).id;
+    if (typeof id === "string" && id) return id;
+  }
+  return null;
+}
+
+function quoteAuthorizationDate(row: QuoteAuthorization): string {
+  const date = new Date(row.created_at);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+}
+
+async function loadQuoteAuthorizations() {
+  quoteAuthorizationError.value = "";
+  try {
+    const rows = await listQuoteAuthorizations();
+    quoteAuthorizations.value = Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    quoteAuthorizationError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function revokeIssuedQuoteAuthorization(row: QuoteAuthorization) {
+  revokingQuoteAuthorization.value = true;
+  quoteAuthorizationError.value = "";
+  try {
+    const result = await revokeQuoteAuthorization(row.id);
+    const revokedIds = result.authorization_ids?.length
+      ? result.authorization_ids
+      : [row.id];
+    quoteAuthorizations.value = quoteAuthorizations.value.filter(
+      (item) => !revokedIds.includes(item.id),
+    );
+    notifySaved();
+  } catch (e) {
+    quoteAuthorizationError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    revokingQuoteAuthorization.value = false;
+    confirmingQuoteRevocation.value = null;
+  }
 }
 
 async function setPostingLanguage(code: string) {
@@ -181,6 +240,7 @@ onMounted(async () => {
     scheduledDaysInput.value = String(
       settings.settings?.scheduled_deletion_days ?? 0,
     );
+    await loadQuoteAuthorizations();
   } catch {
     // Listing is best-effort while auth lands fully in epic 25.
   }
@@ -327,6 +387,26 @@ onMounted(async () => {
               </select>
             </label>
             <label class="settings__row">
+              <span>{{ t("settings.quotePolicy") }}</span>
+              <select
+                :value="settings.settings.quote_policy ?? 'anyone'"
+                data-testid="quote-policy"
+                @change="
+                  setQuotePolicy(($event.target as HTMLSelectElement).value)
+                "
+              >
+                <option value="anyone">{{ t("settings.quote_anyone") }}</option>
+                <option value="followers">
+                  {{ t("settings.quote_followers") }}
+                </option>
+                <option value="local">{{ t("settings.quote_local") }}</option>
+                <option value="mentioned">
+                  {{ t("settings.quote_mentioned") }}
+                </option>
+                <option value="nobody">{{ t("settings.quote_nobody") }}</option>
+              </select>
+            </label>
+            <label class="settings__row">
               <span>{{ t("settings.postingLanguage") }}</span>
               <select
                 :value="settings.settings.default_posting_language ?? ''"
@@ -392,6 +472,86 @@ onMounted(async () => {
               />
               <span>{{ t("settings.defaultSensitive") }}</span>
             </label>
+            <div
+              class="settings__row settings__row--top"
+              data-testid="quote-authorizations"
+            >
+              <span>{{ t("settings.quoteAuthorizations") }}</span>
+              <div class="settings__quote-auths">
+                <small class="settings__hint">
+                  {{ t("settings.quoteAuthorizationsHint") }}
+                </small>
+                <p
+                  v-if="quoteAuthorizationError"
+                  class="settings__quote-auth-error"
+                >
+                  {{ quoteAuthorizationError }}
+                </p>
+                <ul v-if="quoteAuthorizations.length">
+                  <li
+                    v-for="row in quoteAuthorizations"
+                    :key="row.id"
+                    class="settings__quote-auth"
+                  >
+                    <div class="settings__quote-auth-links">
+                      <a
+                        v-if="quoteAuthorizationUri(row.interacting_object)"
+                        :href="
+                          quoteAuthorizationUri(row.interacting_object) ??
+                          undefined
+                        "
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        >{{ t("settings.quoteAuthorizationPost") }}</a
+                      >
+                      <a
+                        v-if="quoteAuthorizationUri(row.interaction_target)"
+                        :href="
+                          quoteAuthorizationUri(row.interaction_target) ??
+                          undefined
+                        "
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        >{{ t("settings.quoteAuthorizationTarget") }}</a
+                      >
+                      <small v-if="quoteAuthorizationDate(row)">
+                        {{ quoteAuthorizationDate(row) }}
+                      </small>
+                    </div>
+                    <div class="settings__quote-auth-actions">
+                      <template v-if="confirmingQuoteRevocation === row.id">
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          :loading="revokingQuoteAuthorization"
+                          @click="revokeIssuedQuoteAuthorization(row)"
+                        >
+                          {{ t("settings.quoteAuthorizationRevokeConfirm") }}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          @click="confirmingQuoteRevocation = null"
+                        >
+                          {{ t("common.cancel") }}
+                        </Button>
+                      </template>
+                      <Button
+                        v-else
+                        variant="secondary"
+                        size="sm"
+                        @click="confirmingQuoteRevocation = row.id"
+                      >
+                        {{ t("settings.quoteAuthorizationRevoke") }}
+                      </Button>
+                    </div>
+                  </li>
+                </ul>
+                <small v-else class="settings__hint">
+                  {{ t("settings.quoteAuthorizationsEmpty") }}
+                </small>
+              </div>
+            </div>
           </section>
           <section class="settings__group">
             <h3 class="settings__group-title">
@@ -770,6 +930,54 @@ onMounted(async () => {
 }
 .settings__hint {
   color: var(--text-muted);
+}
+.settings__quote-auths {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-width: 34rem;
+}
+.settings__quote-auths ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.settings__quote-auth {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.settings__quote-auth-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.settings__quote-auth-links small {
+  color: var(--text-muted);
+}
+.settings__quote-auth-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--space-2);
+}
+.settings__quote-auth-error {
+  margin: 0;
+  color: var(--danger);
+}
+@media (max-width: 768px) {
+  .settings__quote-auth {
+    align-items: flex-start;
+    flex-direction: column;
+  }
 }
 .settings__sr-label :deep(.field__label) {
   position: absolute;

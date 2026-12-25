@@ -37,6 +37,7 @@ pub mod media;
 pub mod notifications;
 pub mod polls;
 pub mod push;
+pub mod quote_authorizations;
 pub mod relationships;
 pub mod reports;
 pub mod restricted;
@@ -333,6 +334,14 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/v1/yonder/settings",
             get(settings::get_settings).patch(settings::patch_settings),
+        )
+        .route(
+            "/api/v1/yonder/quote_authorizations",
+            get(quote_authorizations::list),
+        )
+        .route(
+            "/api/v1/yonder/quote_authorizations/revoke",
+            post(quote_authorizations::revoke),
         )
         // Epic 22 — Yonder-specific admin surfaces: config overlays,
         // frontend selection, VAPID keys, mail templates.
@@ -1231,6 +1240,8 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     settings::preferences,
     settings::get_settings,
     settings::patch_settings,
+    quote_authorizations::list,
+    quote_authorizations::revoke,
     account_management::list_aliases,
     account_management::add_alias,
     account_management::remove_alias,

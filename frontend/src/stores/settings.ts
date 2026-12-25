@@ -10,6 +10,7 @@ interface YonderSettings {
   accent: string | null;
   frontend: string | null;
   default_visibility?: string | null;
+  quote_policy?: import("@/api/entities").QuotePolicy;
   default_posting_language?: string | null;
   default_sensitive?: boolean;
   /** Stored pick — `null` follows the instance default. */

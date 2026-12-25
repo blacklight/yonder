@@ -374,8 +374,8 @@ third-party storage blocking every `localStorage` access throws a
 
 Outbound `Create`/`Update`/`Delete` are built through pubby's
 `OutboxProcessor`; `source` (markdown round-trip), poll fields
-(`oneOf`/`anyOf`/`endTime`) and the public-quote interaction policy
-are injected into the emitted object. `GET
+(`oneOf`/`anyOf`/`endTime`) and the effective FEP-044f quote
+interaction policy are injected into the emitted object. `GET
 /ap/users/{u}/statuses/{id}` is visibility-scoped: public/unlisted use
 the shared doc-cache under `authorized_fetch`; followers-only/direct
 require a verified signer passing `can_see`; `local` additionally

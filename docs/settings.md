@@ -14,6 +14,7 @@ lives under the `yonder` extension object.
 | Default posting language (`source.language`) | `accounts.default_language` | `update_credentials` (`source[language]`) |
 | Default sensitive (`source.sensitive`) | `accounts.default_sensitive` | `update_credentials` (`source[sensitive]`) |
 | Default post content type (`source.content_type`) | `accounts.default_content_type` | `update_credentials` (`source[content_type]`), yonder settings (`default_content_type`) |
+| Default quote policy | `accounts.quote_policy` | yonder settings (`quote_policy`) |
 | Search-engine indexing (`indexable`) | `users.indexable` | `update_credentials` |
 | Interface language | `users.locale` | `PATCH /api/v1/yonder/settings` (`interface_language`) |
 | Theme | `users.theme` | yonder settings (`theme`) |
@@ -34,10 +35,13 @@ event notification types too: `pleroma:participation_request`,
 [events.md](events.md).
 
 `PATCH /api/v1/yonder/settings` also accepts `default_visibility`,
-`default_posting_language`, `default_sensitive` and
+`default_posting_language`, `default_sensitive`, `quote_policy` and
 `default_content_type` so the endpoint is a complete writable settings
 surface for the SPA — same columns and validation as the
-Mastodon-native `source.*` params.
+Mastodon-native `source.*` params. The posting settings page also lists
+the quote authorizations issued by the signed-in author and can revoke
+them; the backing endpoints are documented in
+[interactions.md](interactions.md).
 
 ## Reads
 
@@ -81,6 +85,10 @@ numbers are 422. Highlights:
 - `default_content_type` / `source.content_type`: `text/plain` or
   `text/markdown` (lowercased; NULL resolves to the instance
   `content.default_post_content_type`).
+- `quote_policy`: `anyone`, `followers`, `local`, `mentioned` or
+  `nobody` (lowercased). New posts copy this account default into
+  `statuses.quote_policy` at creation, so later default changes do not
+  silently rewrite consent already advertised by existing posts.
 - `theme`: `light`/`dark`/`system` (NULL resolves to `system`).
 - `accent`: `#rrggbb` or `null`.
 - `email_notifications`: `follow` (default false), `follow_request`

@@ -195,8 +195,12 @@ to these services, which are the same functions the CLI subcommands call.
   counters, plus the inbound ActivityPub hook arms for `Follow`/`Block`.
   See [social-graph.md](social-graph.md).
 - **`interactions`** — favourites, boosts, bookmarks, quotes, emoji
-  reactions and pins, with the inbound ActivityPub activities routed
-  through a single `on_activity` hook. See [interactions.md](interactions.md).
+  reactions and pins. Quotes carry FEP-044f consent state: emitted
+  objects advertise the effective policy, inbound requests are decided
+  through pubby's policy hook, and revocations are tombstoned before
+  their `Delete` enters the durable delivery ledger. Other inbound
+  ActivityPub activities route through a single `on_activity` hook.
+  See [interactions.md](interactions.md).
 - **`notifications`** — two-stage generation: emit sites enqueue a typed
   fan-out payload, and the job handler re-checks every suppression rule
   (blocks, mutes, domain blocks, stranger-notification opt-outs) before

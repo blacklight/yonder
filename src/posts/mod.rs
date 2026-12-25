@@ -272,6 +272,10 @@ pub struct StatusRow {
     /// FEP-044f approval stamp — the quoted author's `QuoteAuthorization`
     /// URI, emitted as `quoteAuthorization` once their `Accept` lands.
     pub quote_authorization_uri: Option<String>,
+    /// FEP-044f consent policy chosen for this post. NULL means the
+    /// author's current account default (remote rows and rows predating
+    /// the column); newly authored local posts store the concrete value.
+    pub quote_policy: Option<String>,
     /// Imported-copy provenance: the source platform's object URI —
     /// dedupe key and the `yonder.imported` marker (epic 31).
     pub original_id: Option<String>,
@@ -331,7 +335,7 @@ pub(crate) const STATUS_COLS: &str =
     "id, account_id, content, content_html, content_type, language, \
      visibility, spoiler_text, sensitive, local, uri, url, in_reply_to_id, \
      in_reply_to_account_id, in_reply_to_uri, reblog_of_id, quote_of_id, quote_uri, \
-     quote_authorization_uri, original_id, original_created_at, object_type, title, summary, \
+     quote_authorization_uri, quote_policy, original_id, original_created_at, object_type, title, summary, \
      cover_media_id, poll_id, replies_count, \
      reblogs_count, favourites_count, quotes_count, downvotes_count, edited_at, \
      remote_likes_count, remote_shares_count, remote_quotes_count, \
@@ -361,6 +365,7 @@ pub(crate) fn row_to_status(r: &sqlx::postgres::PgRow) -> StatusRow {
         quote_of_id: r.get("quote_of_id"),
         quote_uri: r.get("quote_uri"),
         quote_authorization_uri: r.get("quote_authorization_uri"),
+        quote_policy: r.get("quote_policy"),
         original_id: r.get("original_id"),
         original_created_at: r.get("original_created_at"),
         object_type: r.get("object_type"),
@@ -386,6 +391,22 @@ pub(crate) fn row_to_status(r: &sqlx::postgres::PgRow) -> StatusRow {
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }
+}
+
+/// The effective FEP-044f quote policy for a post: the concrete
+/// per-post value wins, falling back to the author's account default.
+/// Unknown/legacy values resolve to `anyone`, the pre-feature
+/// behaviour.
+pub fn effective_quote_policy<'a>(
+    row_override: Option<&'a str>,
+    account_default: &'a str,
+) -> &'a str {
+    for value in [row_override, Some(account_default)].into_iter().flatten() {
+        if crate::users::settings::QUOTE_POLICIES.contains(&value) {
+            return value;
+        }
+    }
+    "anyone"
 }
 
 /// Load a status by primary key (`None` for tombstones unless

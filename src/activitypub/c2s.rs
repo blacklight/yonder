@@ -381,6 +381,7 @@ async fn create_note(
 
     let params = create::StatusParams {
         status: content_text(obj),
+        status_present: true,
         content_type: Some("text/plain".to_string()),
         visibility: Some(visibility.to_string()),
         language: None,
@@ -394,6 +395,7 @@ async fn create_note(
         media_ids: None,
         poll: None,
         quote_id: None,
+        quote_policy: None,
         scheduled_at: None,
         group_id: None,
         group_audience: None,

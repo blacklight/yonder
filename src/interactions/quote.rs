@@ -31,6 +31,69 @@ pub async fn validate_target(ctx: &PostContext, quote_id: i64, viewer: i64) -> R
     }
 }
 
+/// C2S consent enforcement for quoting a **local** post. This server is
+/// the quoted author's authority, so the FEP-044f decision matrix is
+/// applied synchronously at submission — a local quote never takes the
+/// federated `QuoteRequest` round-trip (`send_quote_request` skips
+/// local targets), so without this check the policy hook would never
+/// run and any local user could quote past `followers`/`nobody`.
+/// Remote targets stay best-effort: their consent flow is the outbound
+/// `QuoteRequest` answered by the remote author's server.
+pub async fn ensure_c2s_policy(
+    ctx: &PostContext,
+    requester_account_id: i64,
+    target: &StatusRow,
+) -> Result<()> {
+    if !target.local || target.account_id == requester_account_id {
+        return Ok(());
+    }
+    let (post_override, account_default): (Option<String>, String) = sqlx::query_as(
+        "SELECT s.quote_policy, a.quote_policy \
+         FROM statuses s JOIN accounts a ON a.id = s.account_id WHERE s.id = $1",
+    )
+    .bind(target.id)
+    .fetch_one(&ctx.db)
+    .await?;
+    let policy = posts::effective_quote_policy(post_override.as_deref(), &account_default);
+    // A C2S requester is authenticated on this instance, so the `local`
+    // policy always admits them (same authority as `decide_inner`'s
+    // host+port comparison for local actors).
+    let allowed = match policy {
+        "anyone" | "local" => true,
+        "followers" => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM follows \
+                     WHERE account_id = $1 AND target_account_id = $2 \
+                 )",
+            )
+            .bind(requester_account_id)
+            .bind(target.account_id)
+            .fetch_one(&ctx.db)
+            .await?
+        }
+        "mentioned" => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM status_mentions \
+                     WHERE status_id = $1 AND account_id = $2 \
+                 )",
+            )
+            .bind(target.id)
+            .bind(requester_account_id)
+            .fetch_one(&ctx.db)
+            .await?
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err(Error::Validation(
+            "the quoted post's quote policy does not allow you to quote it".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The `RE:` paragraph Pleroma/Akkoma quote renderers scan for —
 /// appended to the *rendered* HTML (never to `source`).
 pub fn re_link_html(url: &str) -> String {

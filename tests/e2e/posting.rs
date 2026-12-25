@@ -947,6 +947,255 @@ async fn quote_policy_create_edit_and_validation() {
     }
 }
 
+/// A local quote of a local post never takes the federated
+/// `QuoteRequest` round-trip, so the quoted post's FEP-044f policy must
+/// be enforced synchronously at submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_quote_enforces_the_quoted_post_policy() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "author", "author@example.com").await;
+    let quoter = register(&env.app, "quoter", "quoter@example.com").await;
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "locked post", "quote_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // nobody — the local quoter is rejected at submission.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&quoter),
+        Some(json!({"status": "sneaky quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // The author may always quote their own post.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "self quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // followers — still rejected until the quoter follows the author.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"quote_policy": "followers"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&quoter),
+        Some(json!({"status": "stranger quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let author_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'author' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (code, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{author_id}/follow"),
+        Some(&quoter),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&quoter),
+        Some(json!({"status": "follower quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // mentioned — a follower who is not mentioned is rejected; a
+    // mentioned account is accepted.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"quote_policy": "mentioned"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&quoter),
+        Some(json!({"status": "unmentioned quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let quoter_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'quoter' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO status_mentions (status_id, account_id) VALUES ($1, $2)")
+        .bind(id.parse::<i64>().unwrap())
+        .bind(quoter_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&quoter),
+        Some(json!({"status": "mentioned quote", "quote_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+}
+
+/// The Mastodon-compatible `quote_approval` summary mirrors the C2S
+/// enforcement viewer-side so clients can gray the quote button out
+/// before the user hits the 422.
+async fn quote_approval(app: &Router, token: &str, id: &str) -> Value {
+    let (code, body) = request(
+        app,
+        "GET",
+        &format!("/api/v1/statuses/{id}"),
+        Some(token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body["quote_approval"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_entity_reports_quote_eligibility_per_viewer() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "author", "author@example.com").await;
+    let quoter = register(&env.app, "quoter", "quoter@example.com").await;
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "gated post", "quote_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // nobody — only the author may quote; the automatic list is empty.
+    assert_eq!(
+        quote_approval(&env.app, &author, &id).await,
+        json!({"automatic": [], "manual": [], "current_user": "automatic"}),
+        "author"
+    );
+    assert_eq!(
+        quote_approval(&env.app, &quoter, &id).await,
+        json!({"automatic": [], "manual": [], "current_user": "denied"}),
+        "quoter"
+    );
+
+    // followers — the summary flips once the quoter follows.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"quote_policy": "followers"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        quote_approval(&env.app, &quoter, &id).await,
+        json!({"automatic": ["followers"], "manual": [], "current_user": "denied"}),
+        "not yet a follower"
+    );
+    let author_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'author' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (code, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{author_id}/follow"),
+        Some(&quoter),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        quote_approval(&env.app, &quoter, &id).await,
+        json!({"automatic": ["followers"], "manual": [], "current_user": "automatic"}),
+        "follower"
+    );
+
+    // mentioned — the follower loses eligibility when the policy
+    // tightens to mentions only; the list degrades to
+    // `unsupported_policy`, Mastodon's spelling for a policy it
+    // cannot express.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"quote_policy": "mentioned"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        quote_approval(&env.app, &quoter, &id).await,
+        json!({"automatic": ["unsupported_policy"], "manual": [], "current_user": "denied"}),
+        "unmentioned follower"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quote_policy_create_uses_the_account_default() {
     let _permit = harness::acquire().await;

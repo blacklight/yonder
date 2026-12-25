@@ -102,7 +102,12 @@ hook rather than this table: `anyone` approves, `followers` requires a
 follower of the quoted author, `local` requires an actor on the same instance authority,
 `mentioned` requires a mention in the quoted post, and `nobody`
 rejects. The author always approves their own request; resolution or
-database failures fail closed. Pubby's `on_quote_rejected` and
+database failures fail closed. The same matrix is enforced
+synchronously on the C2S path for **local** quote targets
+(`interactions::quote::ensure_c2s_policy`): a local quote never takes
+the federated `QuoteRequest` round-trip, so without it the policy hook
+would never run. Remote targets stay best-effort — the outbound
+`QuoteRequest` is answered by the remote author's server. Pubby's `on_quote_rejected` and
 `on_quote_revoked` callbacks remove matching local stamps and enqueue
 the stamp-removal `Update` only when the responder is the quoted
 author itself. When the revoked quote post is local, the inbound
@@ -132,5 +137,10 @@ explicitly. Epic 16 owns the job. Bookmarks emit nothing.
 `reblogged`/`favourited`/`bookmarked`/`pinned` viewer flags, `reblog`
 nesting (boost rows render the original, one level), `quote_id` +
 `quote: {state, quoted_status}` (Mastodon 4.4),
+`quote_approval` (the Mastodon-4.5 summary: `automatic`/`manual`
+policy lists in Mastodon's vocabulary — Yonder's `local`/`mentioned`
+map to `unsupported_policy` — plus the viewer-relative
+`current_user` of `automatic`/`denied` on local statuses and
+`unknown` on remote ones, where the outbound `QuoteRequest` decides),
 `yonder.quote_policy`/`yonder.effective_quote_policy`, and
 `pleroma.emoji_reactions` (`{name, count, me, url}`).

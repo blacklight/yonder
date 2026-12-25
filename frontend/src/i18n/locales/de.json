@@ -677,6 +677,7 @@
       "download": "Herunterladen"
     },
     "quoteUnavailable": "Zitierter Beitrag nicht verfügbar",
+    "quoteNotAllowed": "Der Autor erlaubt keine Zitate dieses Beitrags",
     "vote": "Abstimmen",
     "pollVotes": "{count} Stimmen",
     "pollClosed": "Geschlossen",

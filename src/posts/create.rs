@@ -753,7 +753,13 @@ pub async fn validate(
     // forbids retargeting a quote post-hoc.
     let quote_target = match params.quote_id {
         Some(qid) => {
-            Some(crate::interactions::quote::validate_target(ctx, qid, auth.account_id).await?)
+            let target =
+                crate::interactions::quote::validate_target(ctx, qid, auth.account_id).await?;
+            // A local target's FEP-044f policy is this server's own
+            // authority — enforce it synchronously (remote targets go
+            // through the outbound QuoteRequest flow instead).
+            crate::interactions::quote::ensure_c2s_policy(ctx, auth.account_id, &target).await?;
+            Some(target)
         }
         None => match editing_status_id {
             Some(id) => match super::load(&ctx.db, id).await? {

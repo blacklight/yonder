@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   bookmark,
@@ -29,6 +29,24 @@ const instance = useInstanceStore();
 const busy = ref(false);
 const actionError = ref<string | null>(null);
 const saveOpen = ref(false);
+
+// The backend resolves quote eligibility viewer-side via the
+// Mastodon-4.5 `quote_approval.current_user` summary. A blocked quote
+// keeps the button visible but grayed: clicking explains instead of
+// opening the composer, so the affordance stays discoverable and the
+// reason reaches mobile users, where hover titles don't exist.
+// `unknown` (remote posts) stays actionable — the outbound quote
+// request flow decides.
+const quoteBlocked = computed(
+  () => props.status.quote_approval?.current_user === "denied",
+);
+function quoteClicked() {
+  if (quoteBlocked.value) {
+    actionError.value = t("status.quoteNotAllowed");
+    return;
+  }
+  emit("quote", props.status);
+}
 
 onMounted(() => {
   // Every card shares the store's single instance fetch; the flag
@@ -198,10 +216,12 @@ async function vote(direction: 1 | -1) {
         v-if="status.visibility !== 'direct'"
         type="button"
         class="status-footer__btn"
+        :class="{ 'status-footer__btn--blocked': quoteBlocked }"
+        :aria-disabled="quoteBlocked"
         :aria-label="t('status.quote')"
         :disabled="!auth.isLoggedIn"
         data-testid="quote"
-        @click="emit('quote', status)"
+        @click="quoteClicked"
       >
         <FontAwesomeIcon icon="quote-left" />
         <span class="status-footer__count">{{ status.quotes_count }}</span>
@@ -268,6 +288,17 @@ async function vote(direction: 1 | -1) {
 }
 .status-footer__btn--active {
   color: var(--accent-link);
+}
+/* A quote the viewer may not perform: grayed but still clickable —
+   the click explains why instead of opening the composer. */
+.status-footer__btn--blocked {
+  color: var(--text-faint);
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.status-footer__btn--blocked:hover {
+  color: var(--text-faint);
+  background: none;
 }
 .status-footer__btn:disabled {
   opacity: 0.45;

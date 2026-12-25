@@ -647,6 +647,7 @@
       "download": "Download"
     },
     "quoteUnavailable": "Quoted post unavailable",
+    "quoteNotAllowed": "The author doesn't allow quotes on this post",
     "vote": "Vote",
     "pollVotes": "{count} votes",
     "pollClosed": "Closed",

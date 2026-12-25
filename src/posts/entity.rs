@@ -246,6 +246,11 @@ struct StatusBatch {
     /// the boost status id and already filtered to what the viewer may
     /// see (`yonder.collections`).
     collections: HashMap<i64, Vec<Value>>,
+    /// Local status ids the viewer may quote under the FEP-044f policy
+    /// (drives `quote_approval.current_user`). Remote statuses are
+    /// absent — their consent flow is the outbound `QuoteRequest`, so
+    /// eligibility is unknown rather than guessed.
+    quote_allowed: HashSet<i64>,
 }
 
 impl StatusBatch {
@@ -1393,6 +1398,35 @@ impl StatusBatch {
             }
         }
 
+        // FEP-044f quote eligibility, viewer-relative, for the local
+        // statuses in the batch — the same matrix
+        // `interactions::quote::ensure_c2s_policy` enforces at
+        // submission, so the UI can gray the quote button out instead
+        // of letting the user hit the 422. The author's own post always
+        // passes; a C2S viewer is on this instance, so `local` admits
+        // them; unknown policy values fall through and exclude.
+        let quote_allowed: HashSet<i64> = sqlx::query(
+            "SELECT s.id FROM statuses s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.id = ANY($1) AND s.local AND NOT s.tombstone \
+               AND (a.id = $2 \
+                    OR COALESCE(s.quote_policy, a.quote_policy) IN ('anyone', 'local') \
+                    OR (COALESCE(s.quote_policy, a.quote_policy) = 'followers' \
+                        AND EXISTS (SELECT 1 FROM follows f \
+                                    WHERE f.account_id = $2 \
+                                      AND f.target_account_id = a.id)) \
+                    OR (COALESCE(s.quote_policy, a.quote_policy) = 'mentioned' \
+                        AND EXISTS (SELECT 1 FROM status_mentions sm \
+                                    WHERE sm.status_id = s.id \
+                                      AND sm.account_id = $2)))",
+        )
+        .bind(&all_ids)
+        .bind(viewer)
+        .fetch_all(db)
+        .await?
+        .iter()
+        .map(|r| r.get::<i64, _>("id"))
+        .collect();
+
         Ok(Self {
             accounts,
             moved,
@@ -1414,6 +1448,7 @@ impl StatusBatch {
             muted,
             events,
             collections,
+            quote_allowed,
         })
     }
 
@@ -1771,6 +1806,38 @@ impl StatusBatch {
         entity["yonder"]["thread"] = thread_block;
         entity["yonder"]["quote_policy"] = json!(status.quote_policy);
         entity["yonder"]["effective_quote_policy"] = json!(effective_quote_policy);
+        // Mastodon-compatible quote-approval summary (4.5, API v7):
+        // `current_user` is the viewer-relative decision — the same
+        // matrix `interactions::quote::ensure_c2s_policy` enforces at
+        // submission — so Mastodon-family clients can disable the quote
+        // button without a Yonder-specific field. The `automatic` list
+        // mirrors the effective policy in Mastodon's vocabulary;
+        // Yonder's `local`/`mentioned` extensions have no equivalent
+        // there and map to `unsupported_policy`. Remote statuses report
+        // `unknown` with empty lists: their advertised policy is not
+        // parsed yet, and the outbound `QuoteRequest` flow decides.
+        let (quote_automatic, quote_current_user) = if status.local {
+            (
+                match effective_quote_policy {
+                    "anyone" => vec!["public"],
+                    "followers" => vec!["followers"],
+                    "local" | "mentioned" => vec!["unsupported_policy"],
+                    _ => vec![],
+                },
+                if self.quote_allowed.contains(&status.id) {
+                    "automatic"
+                } else {
+                    "denied"
+                },
+            )
+        } else {
+            (Vec::new(), "unknown")
+        };
+        entity["quote_approval"] = json!({
+            "automatic": quote_automatic,
+            "manual": [],
+            "current_user": quote_current_user,
+        });
         if let Some(votes) = self.votes.get(&status.id) {
             entity["yonder"]["votes"] = votes.clone();
         }

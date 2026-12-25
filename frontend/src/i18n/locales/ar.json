@@ -677,6 +677,7 @@
       "download": "تنزيل"
     },
     "quoteUnavailable": "المنشور المقتبس غير متاح",
+    "quoteNotAllowed": "لا يسمح كاتب المنشور بالاقتباس منه",
     "vote": "تصويت",
     "pollVotes": "{count} أصوات | {count} صوت | {count} صوتان | {count} أصوات | {count} صوتًا | {count} صوت",
     "pollClosed": "مغلق",

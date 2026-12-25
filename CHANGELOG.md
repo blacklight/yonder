@@ -10,6 +10,16 @@
   inbound quote requests, and revocation of issued quote authorizations from
   the settings page.
 
+### Fixed
+
+- `quotes`: Enforce the quoted post's quote policy when a local user quotes
+  a local post — the C2S path never went through the federated
+  `QuoteRequest` decision, so `followers`/`nobody` policies were ignored
+  for same-instance quotes. The status entity now also carries the
+  Mastodon-4.5 `quote_approval` summary (viewer-relative `current_user`),
+  and the quote button grays out with an explanation on click when the
+  policy blocks the viewer.
+
 ## 1.1.3
 
 ### Added

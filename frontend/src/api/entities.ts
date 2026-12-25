@@ -291,6 +291,15 @@ export interface Status {
   quote_id: string | null;
   /** The Mastodon-4.4 quote block — `quoted_status` when materialized. */
   quote: { state: string; quoted_status: Status | null } | null;
+  /** Mastodon-4.5 quote-approval summary. `current_user` is
+   * viewer-relative; `denied` grays the quote button out. `unknown`
+   * (remote posts, policy not parsed) stays actionable — the outbound
+   * quote request flow decides. */
+  quote_approval?: {
+    automatic: string[];
+    manual: string[];
+    current_user: "automatic" | "manual" | "denied" | "unknown";
+  };
   reblogged: boolean;
   favourited: boolean;
   bookmarked: boolean;

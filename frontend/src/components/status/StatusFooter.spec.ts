@@ -124,7 +124,11 @@ describe("StatusFooter quote eligibility", () => {
     const { wrapper } = mountWith(StatusFooter, {
       props: {
         status: status({
-          quote_approval: { automatic: ["public"], manual: [], current_user: "automatic" },
+          quote_approval: {
+            automatic: ["public"],
+            manual: [],
+            current_user: "automatic",
+          },
         }),
       },
     });
@@ -148,16 +152,20 @@ describe("StatusFooter quote eligibility", () => {
     expect(btn.classes()).toContain("status-footer__btn--blocked");
     await btn.trigger("click");
     expect(wrapper.emitted("quote")).toBeUndefined();
-    expect(wrapper.find("[data-testid='status-action-error']").text()).toContain(
-      "doesn't allow quotes",
-    );
+    expect(
+      wrapper.find("[data-testid='status-action-error']").text(),
+    ).toContain("doesn't allow quotes");
   });
 
   it("keeps the quote button active when eligibility is unknown (remote)", async () => {
     const { wrapper } = mountWith(StatusFooter, {
       props: {
         status: status({
-          quote_approval: { automatic: [], manual: [], current_user: "unknown" },
+          quote_approval: {
+            automatic: [],
+            manual: [],
+            current_user: "unknown",
+          },
         }),
       },
     });
@@ -165,5 +173,60 @@ describe("StatusFooter quote eligibility", () => {
     expect(btn.classes()).not.toContain("status-footer__btn--blocked");
     await btn.trigger("click");
     expect(wrapper.emitted("quote")).toHaveLength(1);
+  });
+});
+
+describe("StatusFooter reply eligibility", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    document.body.innerHTML = "";
+    useAuthStore().setToken("t");
+  });
+
+  it("emits reply for an allowed post", async () => {
+    const { wrapper } = mountWith(StatusFooter, {
+      props: {
+        status: status({
+          interaction_policy: {
+            can_reply: { automatic_approval: ["public"], manual_approval: [] },
+          },
+        }),
+      },
+    });
+    await wrapper.find("[data-testid='reply']").trigger("click");
+    expect(wrapper.emitted("reply")).toHaveLength(1);
+    expect(wrapper.find("[data-testid='status-action-error']").exists()).toBe(
+      false,
+    );
+  });
+
+  it("explains instead of emitting when the policy blocks the viewer", async () => {
+    const { wrapper } = mountWith(StatusFooter, {
+      props: {
+        status: status({
+          interaction_policy: {
+            can_reply: { automatic_approval: ["author"], manual_approval: [] },
+          },
+        }),
+      },
+    });
+    const btn = wrapper.find("[data-testid='reply']");
+    expect(btn.attributes("aria-disabled")).toBe("true");
+    expect(btn.classes()).toContain("status-footer__btn--blocked");
+    await btn.trigger("click");
+    expect(wrapper.emitted("reply")).toBeUndefined();
+    expect(
+      wrapper.find("[data-testid='status-action-error']").text(),
+    ).toContain("doesn't allow replies");
+  });
+
+  it("keeps the reply button active when the field is absent (remote)", async () => {
+    const { wrapper } = mountWith(StatusFooter, {
+      props: { status: status() },
+    });
+    const btn = wrapper.find("[data-testid='reply']");
+    expect(btn.classes()).not.toContain("status-footer__btn--blocked");
+    await btn.trigger("click");
+    expect(wrapper.emitted("reply")).toHaveLength(1);
   });
 });

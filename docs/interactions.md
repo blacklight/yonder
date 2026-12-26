@@ -61,6 +61,9 @@ a Redis marker — repeat ingests and re-reads don't pile up fetches.
   `Update` because the advertised `interactionPolicy` changed. The
   status entity exposes both `yonder.quote_policy` and
   `yonder.effective_quote_policy`.
+- `reply_policy` on status create/edit — the per-post reply-consent
+  policy, the same five levels as `quote_policy`. See
+  [Reply policies](#reply-policies) below.
 - `GET /api/v1/yonder/quote_authorizations` and
   `POST /api/v1/yonder/quote_authorizations/revoke` — list and revoke
   the stamps issued by the caller. Revocation applies to every stored
@@ -132,6 +135,87 @@ Like/Announce/quote Creates flow through pubby's
 `on_interaction_received`; `EmojiReact` enqueues the same payload
 explicitly. Epic 16 owns the job. Bookmarks emit nothing.
 
+## Reply policies
+
+Authors control who can reply to their posts with the same five-level
+vocabulary as the quote policies: `anyone`, `followers`, `local`,
+`mentioned`, `nobody`. `accounts.reply_policy` is the account default
+(`anyone` unless changed), `statuses.reply_policy` the concrete
+per-post choice (`NULL` on remote rows and rows predating migration
+0081); `posts::effective_reply_policy` resolves override → account
+default → `anyone`, and `posts::effective_reply_policy_for` adds the
+direct-post exemption below.
+
+- **Enforcement is strict rejection** — there is no pending queue and
+  no `ReplyRequest` handshake (replies are plain `Create` activities
+  with no FEP-044f equivalent). A local C2S reply violating the
+  parent's effective policy is rejected with 422
+  (`interactions::reply::ensure_c2s_policy`); an inbound federated
+  reply violating a local parent's policy is silently dropped at
+  materialization (fail-closed on lookup errors, GTS semantics). The
+  author is always exempt; scheduled replies are gated at submission
+  and re-gated when the publish job fires (a denial consumes the
+  scheduled row and notifies the author, with the notification pointing
+  at the parent post).
+- **Direct posts disable reply policies**: a DM's audience is its
+  mentions, so an account default of `nobody`/`followers`/`local`
+  would lock recipients out of the conversation. Direct posts always
+  resolve to `mentioned` — the audience decides — whatever is stored
+  or defaulted (`posts::effective_reply_policy_for`). The composer
+  hides the control for DMs accordingly.
+- **Direct-parent scoping**: only the replied-to post's policy is
+  evaluated.
+- **Never retroactive**: tightening a post's policy affects future
+  replies only — already-stored replies and their `Update`
+  redeliveries bypass the gate, and editing an existing reply never
+  re-gates it (even when a client resupplies `in_reply_to_id`: the
+  author may always edit their own content, and the value is not
+  applied on edit). The gate itself keys on the *link* to a local
+  parent being new, so an `Update` that adds or retargets `inReplyTo`
+  is gated like a fresh `Create` — reparenting is not a bypass.
+- **Webmention replies are gated too**: a new webmention reply is
+  evaluated under the same matrix
+  (`interactions::reply::decide_for_actor`) as the deterministic
+  pseudo-actor. The pseudo-actor is never dereferenced and follows
+  nobody, so only `anyone` admits a webmention reply — the sender's
+  claimed `author_url` is unverified and is never used for consent
+  (it still drives attribution, as before). A denied mention keeps
+  its ledger entry but materializes no reply and no pseudo-actor;
+  already-accepted replies keep updating.
+- **Scheduled replies are re-gated at publish**: the gate runs when
+  the reply is scheduled and again when the publish job fires — the
+  publish-time check runs *before* any side effects (mention
+  resolution, math rendering), with the authoritative re-check under
+  the publish lock. If the parent's policy tightened in between, the
+  scheduled row is consumed (the sweep does not retry it), the
+  reserved media is released, and the author receives a
+  `scheduled_reply_denied` notification pointing at the parent post
+  instead of a published reply.
+- **Wire format**: local objects advertise
+  `interactionPolicy.canReply` (GoToSocial's reply vocabulary, which
+  Bonfire and Catodon also emit) beside `canQuote`, mapped identically
+  through pubby's `reply_interaction_policy`: `anyone` →
+  `as:Public`; `followers` → the author's followers collection;
+  `mentioned` → the author plus mentioned actors; `local`/`nobody` →
+  author-only (same-domain restriction for `local` is the receiving
+  application's job). Direct posts advertise their mentioned
+  audience. Advertisement is advisory — the gate at materialization is
+  the authority.
+- **Client signal**: local status entities expose
+  `interaction_policy.can_reply` in GoToSocial's client-API shape,
+  resolved viewer-relative — `automatic_approval: ["public"]` when the
+  viewer may reply (the author's own post arrives as `public` too),
+  `["author"]` when denied — beside the raw
+  `yonder.reply_policy`/`yonder.effective_reply_policy` pair. Remote
+  statuses omit both the block and the raw pair: their advertised
+  policy is not parsed (the same limitation as remote quote policies),
+  and reporting one would read as consent — clients treat absence as
+  `anyone`, the pre-feature behaviour. The SPA grays the Reply button
+  on a denied resolution and explains on click; absent data keeps the
+  button active.
+- Unlike GoToSocial, `nobody` is strict: mentioned actors do **not**
+  implicitly pass — `mentioned` is an explicit level.
+
 ## Entity additions
 
 `reblogged`/`favourited`/`bookmarked`/`pinned` viewer flags, `reblog`
@@ -142,5 +226,8 @@ policy lists in Mastodon's vocabulary — Yonder's `local`/`mentioned`
 map to `unsupported_policy` — plus the viewer-relative
 `current_user` of `automatic`/`denied` on local statuses and
 `unknown` on remote ones, where the outbound `QuoteRequest` decides),
-`yonder.quote_policy`/`yonder.effective_quote_policy`, and
+`yonder.quote_policy`/`yonder.effective_quote_policy`,
+`yonder.reply_policy`/`yonder.effective_reply_policy`,
+`interaction_policy.can_reply` (the GoToSocial-shaped viewer-relative
+reply decision — see [Reply policies](#reply-policies)), and
 `pleroma.emoji_reactions` (`{name, count, me, url}`).

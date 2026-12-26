@@ -252,6 +252,10 @@ fn event_text(kind: super::NotificationType, actor: &str, group: Option<&str>) -
             format!("{actor} updated an event you're attending")
         }
         super::NotificationType::EventReminder => "A reminder for an upcoming event".to_string(),
+        super::NotificationType::ScheduledReplyDenied => {
+            "A scheduled reply was dropped: the reply policy of the post no longer allows you"
+                .to_string()
+        }
     }
 }
 

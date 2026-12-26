@@ -277,6 +277,49 @@ async fn publish_one(ctx: &PostContext, id: i64) -> Result<()> {
         Some(pid) => super::load(&ctx.db, pid).await?,
         None => None,
     };
+    // Early reply-consent check, before any side effects: mention
+    // resolution can block on remote WebFinger and math rendering
+    // commits formula-image media rows on its own connection, and a
+    // denied reply should leave nothing behind. Only a *due* row is
+    // consumed here — a not-yet-due one is left for the authoritative
+    // under-lock check below, because the policy may still change
+    // before it fires. The delete is guarded on the scheduled_at that
+    // was read, so a concurrent reschedule protects the row.
+    if let Some(parent) = &parent {
+        if pending.scheduled_at <= Utc::now() {
+            if let Ok(false) =
+                crate::interactions::reply::c2s_policy_allows(ctx, account_id, parent).await
+            {
+                let dropped: Option<i64> = sqlx::query_scalar(
+                    "DELETE FROM scheduled_statuses \
+                     WHERE id = $1 AND scheduled_at = $2 RETURNING id",
+                )
+                .bind(id)
+                .bind(pending.scheduled_at)
+                .fetch_optional(&ctx.db)
+                .await?;
+                if dropped.is_some() {
+                    tracing::info!(
+                        scheduled_status_id = id,
+                        parent = parent.id,
+                        "scheduled reply dropped before side effects: \
+                         parent reply policy denies the author"
+                    );
+                    crate::notifications::insert(
+                        &ctx.db,
+                        account_id,
+                        account_id,
+                        crate::notifications::NotificationType::ScheduledReplyDenied,
+                        Some(parent.id),
+                        None,
+                        None,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+        }
+    }
     let resolved = mentions::resolve(ctx, &validated.status, account_id, parent.as_ref()).await?;
     let links: Vec<render::MentionLink> = resolved.iter().filter_map(|m| m.link()).collect();
     let mut rendered = render::render(
@@ -346,6 +389,45 @@ async fn publish_one(ctx: &PostContext, id: i64) -> Result<()> {
             )
             .await?;
         return Ok(());
+    }
+    // Reply consent is re-checked at publish: the parent's policy may
+    // have tightened (or the author's eligibility changed) since the
+    // reply was scheduled. A denial consumes the scheduled row — the
+    // sweep would otherwise re-enqueue it forever — releases the
+    // reserved media via the join's cascade, and notifies the author
+    // instead of publishing. A lookup error propagates and retries
+    // like any other publish failure.
+    if let Some(parent) = &parent {
+        match crate::interactions::reply::c2s_policy_allows(ctx, account_id, parent).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    scheduled_status_id = id,
+                    parent = parent.id,
+                    "scheduled reply dropped: parent reply policy denies the author"
+                );
+                sqlx::query("DELETE FROM scheduled_statuses WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                crate::notifications::insert(
+                    &ctx.db,
+                    account_id,
+                    account_id,
+                    crate::notifications::NotificationType::ScheduledReplyDenied,
+                    // Keyed on the parent so the dedupe index keeps one
+                    // notification per (author, type, parent) — a later
+                    // denial against a different post must notify again.
+                    Some(parent.id),
+                    None,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
     }
     let status_id = super::create::insert_status_tx(
         ctx,

@@ -86,6 +86,8 @@ export interface YonderSettings {
   default_visibility: string | null;
   /** Default quote-consent policy for newly authored posts. */
   quote_policy?: QuotePolicy;
+  /** Default reply-consent policy for newly authored posts. */
+  reply_policy?: QuotePolicy;
   default_sensitive: boolean;
   /** `text/plain`/`text/markdown` — `null` = instance default. */
   default_content_type: string | null;
@@ -300,6 +302,16 @@ export interface Status {
     manual: string[];
     current_user: "automatic" | "manual" | "denied" | "unknown";
   };
+  /** GoToSocial-shaped reply-consent block, resolved viewer-relative:
+   * `["public"]` allows (the author's own post arrives as `public`
+   * too), `["author"]` denies. Absent on remote posts — their
+   * advertised policy is not parsed. */
+  interaction_policy?: {
+    can_reply: {
+      automatic_approval: string[];
+      manual_approval: string[];
+    };
+  };
   reblogged: boolean;
   favourited: boolean;
   bookmarked: boolean;
@@ -314,6 +326,10 @@ export interface Status {
     quote_policy?: QuotePolicy | null;
     /** Effective FEP-044f policy after the account-default fallback. */
     effective_quote_policy?: QuotePolicy;
+    /** Stored per-post reply-policy override (`null` = account default). */
+    reply_policy?: QuotePolicy | null;
+    /** Effective reply policy after the account-default fallback. */
+    effective_reply_policy?: QuotePolicy;
     /** FEP-b2b8 long-form metadata — present (non-null) on `Article`/
      * `Page` statuses. `cover` is a full MediaAttachment entity. */
     article?: {

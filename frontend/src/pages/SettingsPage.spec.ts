@@ -121,6 +121,35 @@ describe("SettingsPage preference groups", () => {
     });
   });
 
+  it("renders and patches the reply policy select", async () => {
+    useAuthStore().setToken("tok");
+    const spy = mockApi({
+      theme: "system",
+      accent: null,
+      reply_policy: "followers",
+      email_notifications: {},
+    });
+    const { wrapper } = mountWith(SettingsPage);
+    await flushPromises();
+
+    const row = wrapper
+      .findAll(".settings__row")
+      .find((r) => r.text().includes("Default reply policy"))!;
+    expect(row).toBeDefined();
+    const select = row.get<HTMLSelectElement>("select");
+    expect(select.element.value).toBe("followers");
+    await select.setValue("nobody");
+    await flushPromises();
+
+    const patchCall = spy.mock.calls.find(
+      (c) => (c[1]?.method ?? "") === "PATCH",
+    )!;
+    expect(patchCall[0]).toBe("/api/v1/yonder/settings");
+    expect(JSON.parse(patchCall[1]!.body as string)).toEqual({
+      reply_policy: "nobody",
+    });
+  });
+
   it("lists approved quotes and revokes one after confirmation", async () => {
     useAuthStore().setToken("tok");
     const authorization = {

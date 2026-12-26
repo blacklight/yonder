@@ -276,6 +276,11 @@ pub struct StatusRow {
     /// author's current account default (remote rows and rows predating
     /// the column); newly authored local posts store the concrete value.
     pub quote_policy: Option<String>,
+    /// Reply consent policy chosen for this post (same vocabulary as
+    /// `quote_policy`). NULL means the author's current account default
+    /// (remote rows and rows predating the column); newly authored local
+    /// posts store the concrete value.
+    pub reply_policy: Option<String>,
     /// Imported-copy provenance: the source platform's object URI —
     /// dedupe key and the `yonder.imported` marker (epic 31).
     pub original_id: Option<String>,
@@ -335,7 +340,7 @@ pub(crate) const STATUS_COLS: &str =
     "id, account_id, content, content_html, content_type, language, \
      visibility, spoiler_text, sensitive, local, uri, url, in_reply_to_id, \
      in_reply_to_account_id, in_reply_to_uri, reblog_of_id, quote_of_id, quote_uri, \
-     quote_authorization_uri, quote_policy, original_id, original_created_at, object_type, title, summary, \
+     quote_authorization_uri, quote_policy, reply_policy, original_id, original_created_at, object_type, title, summary, \
      cover_media_id, poll_id, replies_count, \
      reblogs_count, favourites_count, quotes_count, downvotes_count, edited_at, \
      remote_likes_count, remote_shares_count, remote_quotes_count, \
@@ -366,6 +371,7 @@ pub(crate) fn row_to_status(r: &sqlx::postgres::PgRow) -> StatusRow {
         quote_uri: r.get("quote_uri"),
         quote_authorization_uri: r.get("quote_authorization_uri"),
         quote_policy: r.get("quote_policy"),
+        reply_policy: r.get("reply_policy"),
         original_id: r.get("original_id"),
         original_created_at: r.get("original_created_at"),
         object_type: r.get("object_type"),
@@ -407,6 +413,39 @@ pub fn effective_quote_policy<'a>(
         }
     }
     "anyone"
+}
+
+/// The effective reply policy for a post: the concrete per-post value
+/// wins, falling back to the author's account default. Unknown/legacy
+/// values resolve to `anyone`, the pre-feature behaviour.
+pub fn effective_reply_policy<'a>(
+    row_override: Option<&'a str>,
+    account_default: &'a str,
+) -> &'a str {
+    for value in [row_override, Some(account_default)].into_iter().flatten() {
+        if crate::users::settings::REPLY_POLICIES.contains(&value) {
+            return value;
+        }
+    }
+    "anyone"
+}
+
+/// The visibility-aware form: reply policies are disabled for direct
+/// posts. A DM's audience is its mentions, so applying an account
+/// default there could lock the recipients out of the conversation
+/// entirely (`nobody`) or exclude part of it (`followers`, `local`) —
+/// direct posts always resolve to `mentioned`, whatever is stored or
+/// defaulted. The evaluation points use this so existing rows are
+/// covered too.
+pub fn effective_reply_policy_for<'a>(
+    visibility: &str,
+    row_override: Option<&'a str>,
+    account_default: &'a str,
+) -> &'a str {
+    if visibility == "direct" {
+        return "mentioned";
+    }
+    effective_reply_policy(row_override, account_default)
 }
 
 /// Load a status by primary key (`None` for tombstones unless
@@ -895,6 +934,40 @@ mod tests {
         assert_eq!(wire_visibility("public"), "public");
         assert_eq!(wire_visibility("unlisted"), "unlisted");
         assert_eq!(wire_visibility("local"), "local");
+    }
+
+    #[test]
+    fn effective_policy_resolution() {
+        // Override wins, account default is the fallback, unknown and
+        // legacy values resolve to `anyone`.
+        for effective in [effective_quote_policy, effective_reply_policy] {
+            assert_eq!(effective(Some("nobody"), "followers"), "nobody");
+            assert_eq!(effective(Some("bogus"), "followers"), "followers");
+            assert_eq!(effective(None, "followers"), "followers");
+            assert_eq!(effective(None, "bogus"), "anyone");
+            assert_eq!(effective(Some("nobody"), "bogus"), "nobody");
+        }
+    }
+
+    #[test]
+    fn reply_policy_disabled_for_direct_posts() {
+        // A DM's audience is its mentions: the stored override and the
+        // account default are both ignored, whatever they say.
+        for stored in [None, Some("nobody"), Some("followers"), Some("anyone")] {
+            assert_eq!(
+                effective_reply_policy_for("direct", stored, "nobody"),
+                "mentioned"
+            );
+        }
+        // Other visibilities resolve normally.
+        assert_eq!(
+            effective_reply_policy_for("public", Some("nobody"), "anyone"),
+            "nobody"
+        );
+        assert_eq!(
+            effective_reply_policy_for("unlisted", None, "followers"),
+            "followers"
+        );
     }
 
     #[test]

@@ -403,12 +403,55 @@ async fn materialize(ctx: &JobContext, ap: Option<&ApContext>, mention: &Webment
         // nothing to materialize.
         return Ok(());
     };
-    let account_id = ensure_webmention_actor(&ctx.db, mention).await?;
     let uri = status_uri_for(&mention.source, &mention.target);
     let existing = crate::posts::load_by_uri(&ctx.db, &uri).await?;
     // A tombstoned row (previously retracted source) resurrects as a
     // fresh reply — counters and notifications re-fire.
     let is_new = existing.as_ref().map(|e| e.tombstone).unwrap_or(true);
+    // Reply-consent gate: a *new* webmention reply goes through the
+    // same matrix as the federation gate
+    // (`interactions::reply::decide_for_actor` — the target is local by
+    // `resolve_target_status`'s contract). The gate evaluates the
+    // deterministic pseudo-actor, never the account a claimed
+    // `author_url` happens to match: that URL is sender-supplied and
+    // unverified, so trusting it for consent would let a sender borrow
+    // a follower's or a mentioned account's identity (attribution in
+    // `ensure_webmention_actor` keeps the pre-existing behaviour). The
+    // pseudo-actor is never dereferenced and follows nobody, so only
+    // `anyone` admits a webmention reply. Already-accepted replies
+    // keep updating — policies are never retroactive. Errors fail
+    // closed (warn + drop); the ledger entry stays either way.
+    if is_new {
+        let requester = super::actor_id_for(&author_key(mention));
+        match crate::interactions::reply::decide_for_actor(
+            &ctx.db,
+            &ctx.config,
+            &target,
+            &requester,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(
+                    target = target.id,
+                    requester = %requester,
+                    "webmention reply dropped: target reply policy denies the sender"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target = target.id,
+                    requester = %requester,
+                    error = %e,
+                    "webmention reply policy decision failed closed"
+                );
+                return Ok(());
+            }
+        }
+    }
+    let account_id = ensure_webmention_actor(&ctx.db, mention).await?;
     let (content, content_html) = reply_content(&ctx.config, mention);
     let created = mention.published.unwrap_or_else(chrono::Utc::now);
 

@@ -840,6 +840,368 @@ async fn scheduled_status_crud_and_due_guard() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// A scheduled reply is re-gated at publish time: a reply scheduled
+/// while the parent allowed it is dropped when the parent's policy has
+/// tightened since — the scheduled row is consumed, the author is
+/// notified, and nothing is published. An untightened reply still
+/// publishes normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_reply_regated_at_publish() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "schedauthor", "schedauthor@example.com").await;
+    let replier = register(&env.app, "schedreplier", "schedreplier@example.com").await;
+    let replier_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'schedreplier'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "sched parent", "reply_policy": "anyone"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parent_id = body["id"].as_str().unwrap().to_string();
+    let parent_i: i64 = parent_id.parse().unwrap();
+
+    // Allowed: the reply publishes when due.
+    let when = chrono::Utc::now() + chrono::Duration::hours(1);
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({
+            "status": "allowed scheduled reply",
+            "in_reply_to_id": parent_id,
+            "scheduled_at": when.to_rfc3339(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let allowed_sid: i64 = body["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "UPDATE scheduled_statuses SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(allowed_sid)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let c = ctx(&env.state);
+    posts::scheduled::ScheduledStatusPublishJob::new(c.ap.clone())
+        .run(
+            &JobContext {
+                db: env.state.db.clone(),
+                redis: env.state.redis.clone(),
+                config: env.state.config().clone(),
+                media: env.state.media.clone(),
+            },
+            &json!({"scheduled_status_id": allowed_sid}),
+        )
+        .await
+        .unwrap();
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM statuses WHERE content = 'allowed scheduled reply'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(published, 1, "an untightened scheduled reply publishes");
+
+    // Schedule a second reply while the parent still allows it, then
+    // tighten the parent before it publishes: dropped at publish.
+    let when = chrono::Utc::now() + chrono::Duration::hours(1);
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({
+            "status": "denied scheduled reply",
+            "in_reply_to_id": parent_id,
+            "scheduled_at": when.to_rfc3339(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let denied_sid: i64 = body["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{parent_id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    sqlx::query(
+        "UPDATE scheduled_statuses SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(denied_sid)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    posts::scheduled::ScheduledStatusPublishJob::new(c.ap.clone())
+        .run(
+            &JobContext {
+                db: env.state.db.clone(),
+                redis: env.state.redis.clone(),
+                config: env.state.config().clone(),
+                media: env.state.media.clone(),
+            },
+            &json!({"scheduled_status_id": denied_sid}),
+        )
+        .await
+        .unwrap();
+
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM statuses WHERE content = 'denied scheduled reply'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(published, 0, "the tightened policy must drop the reply");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM scheduled_statuses WHERE id = $1")
+        .bind(denied_sid)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the denied row must be consumed, not retried");
+    let notified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications \
+         WHERE account_id = $1 AND type = 'scheduled_reply_denied'",
+    )
+    .bind(replier_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(notified, 1, "the author must be notified of the drop");
+    let replies: i32 = sqlx::query_scalar("SELECT replies_count FROM statuses WHERE id = $1")
+        .bind(parent_i)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(replies, 1, "only the allowed reply counts");
+
+    // A second denial against a *different* parent must notify again:
+    // the notification is keyed per (author, type, parent), so the
+    // dedupe index must not collapse repeated drops into one row.
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "sched parent two", "reply_policy": "anyone"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parent2_id = body["id"].as_str().unwrap().to_string();
+    let parent2_i: i64 = parent2_id.parse().unwrap();
+
+    let when = chrono::Utc::now() + chrono::Duration::hours(1);
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({
+            "status": "second denied scheduled reply",
+            "in_reply_to_id": parent2_id,
+            "scheduled_at": when.to_rfc3339(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let denied2_sid: i64 = body["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{parent2_id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    sqlx::query(
+        "UPDATE scheduled_statuses SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(denied2_sid)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    posts::scheduled::ScheduledStatusPublishJob::new(c.ap.clone())
+        .run(
+            &JobContext {
+                db: env.state.db.clone(),
+                redis: env.state.redis.clone(),
+                config: env.state.config().clone(),
+                media: env.state.media.clone(),
+            },
+            &json!({"scheduled_status_id": denied2_sid}),
+        )
+        .await
+        .unwrap();
+
+    let notified: Vec<Option<i64>> = sqlx::query_scalar(
+        "SELECT status_id FROM notifications \
+         WHERE account_id = $1 AND type = 'scheduled_reply_denied' ORDER BY id",
+    )
+    .bind(replier_id)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        notified,
+        vec![Some(parent_i), Some(parent2_i)],
+        "each denial against a different parent must notify, pointing at that parent"
+    );
+}
+
+/// A denied scheduled reply leaves nothing behind: the publish-time
+/// policy check runs before math rendering, so a formula reply dropped
+/// by a tightened parent policy creates no `media_attachments` rows —
+/// only the scheduled row is consumed and the author notified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_reply_denial_leaves_no_math_media() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    config.math.enabled = true;
+    config.math.command = harness::fake_math_command();
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let author = register(&env.app, "schedmathauthor", "schedmathauthor@example.com").await;
+    let replier = register(&env.app, "schedmathreplier", "schedmathreplier@example.com").await;
+    let replier_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'schedmathreplier'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "sched math parent", "reply_policy": "anyone"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parent_id = body["id"].as_str().unwrap().to_string();
+    let parent_i: i64 = parent_id.parse().unwrap();
+
+    // Schedule the formula reply while the parent still allows it.
+    let when = chrono::Utc::now() + chrono::Duration::hours(1);
+    let (status, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({
+            "status": "denied reply with $x^2$ formula",
+            "content_type": "text/markdown",
+            "in_reply_to_id": parent_id,
+            "scheduled_at": when.to_rfc3339(),
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sid: i64 = body["id"].as_str().unwrap().parse().unwrap();
+
+    let (status, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{parent_id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM media_attachments WHERE account_id = $1")
+            .bind(replier_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    sqlx::query(
+        "UPDATE scheduled_statuses SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(sid)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let c = ctx(&env.state);
+    posts::scheduled::ScheduledStatusPublishJob::new(c.ap.clone())
+        .run(
+            &JobContext {
+                db: env.state.db.clone(),
+                redis: env.state.redis.clone(),
+                config: env.state.config().clone(),
+                media: env.state.media.clone(),
+            },
+            &json!({"scheduled_status_id": sid}),
+        )
+        .await
+        .unwrap();
+
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM media_attachments WHERE account_id = $1")
+            .bind(replier_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, before,
+        "a denied formula reply must leave no media rows behind"
+    );
+    let published: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM statuses WHERE content = 'denied reply with $x^2$ formula'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(published, 0, "the tightened policy must drop the reply");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM scheduled_statuses WHERE id = $1")
+        .bind(sid)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the denied row must be consumed, not retried");
+    let notified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications \
+         WHERE account_id = $1 AND type = 'scheduled_reply_denied' AND status_id = $2",
+    )
+    .bind(replier_id)
+    .bind(parent_i)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(notified, 1, "the author must be notified of the drop");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quote_policy_create_edit_and_validation() {
     let _permit = harness::acquire().await;
@@ -7260,4 +7622,465 @@ async fn actor_document_advertises_upcoming_and_never_304s() {
     assert_eq!(status, StatusCode::OK);
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(doc["upcomingEvents"].is_string());
+}
+
+/// The reply-policy decision matrix is enforced synchronously for
+/// local C2S replies, mirroring the quote-policy enforcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_reply_enforces_the_parent_post_policy() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "author", "author@example.com").await;
+    let replier = register(&env.app, "replier", "replier@example.com").await;
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "locked thread", "reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    // nobody — the local replier is rejected at submission.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({"status": "sneaky reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // The author may always reply to their own post.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "self reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // followers — still rejected until the replier follows the author.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "followers"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({"status": "stranger reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let author_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'author' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (code, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{author_id}/follow"),
+        Some(&replier),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({"status": "follower reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let reply_id = body["id"].as_str().unwrap().to_string();
+
+    // mentioned — a follower who is not mentioned is rejected; a
+    // mentioned account is accepted.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "mentioned"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({"status": "unmentioned reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let replier_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'replier' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO status_mentions (status_id, account_id) VALUES ($1, $2)")
+        .bind(id.parse::<i64>().unwrap())
+        .bind(replier_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({"status": "mentioned reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // The per-post policy is stamped on the created status and
+    // editable on it.
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["reply_policy"], "mentioned");
+
+    // Editing an existing reply (no `in_reply_to_id` resupplied) after
+    // the parent's policy tightened to `nobody` succeeds — policies
+    // are never retroactive.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{reply_id}"),
+        Some(&replier),
+        Some(json!({"status": "edited reply"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // An edit that resupplies `in_reply_to_id` is not re-gated either:
+    // the author may always edit their own content, and the value is
+    // not applied on edit.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{reply_id}"),
+        Some(&replier),
+        Some(json!({"status": "edited reply", "in_reply_to_id": id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // A scheduled reply to a restricted parent is rejected at
+    // submission, not at publish time.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&replier),
+        Some(json!({
+            "status": "scheduled reply",
+            "in_reply_to_id": id,
+            "scheduled_at": "2100-01-01T00:00:00.000Z",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // The account default applies when the create omits the policy.
+    let (code, _) = request(
+        &env.app,
+        "PATCH",
+        "/api/v1/yonder/settings",
+        Some(&author),
+        Some(json!({"reply_policy": "local"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "defaulted policy post"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["reply_policy"], "local");
+}
+
+/// The status entity exposes the GTS-shaped viewer-relative
+/// `interaction_policy.can_reply` beside the raw policy fields, and the
+/// emitted AP object advertises `interactionPolicy.canReply` with the
+/// same mapping as `canQuote`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_policy_entity_and_emission() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let author = register(&env.app, "author", "author@example.com").await;
+    let replier = register(&env.app, "replier", "replier@example.com").await;
+
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&author),
+        Some(json!({"status": "gated thread", "reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+
+    async fn interaction_policy(app: &Router, token: &str, id: &str) -> Value {
+        let (code, body) = request(
+            app,
+            "GET",
+            &format!("/api/v1/statuses/{id}"),
+            Some(token),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        body["interaction_policy"].clone()
+    }
+
+    // nobody — the author sees `public`, a stranger sees `author`.
+    assert_eq!(
+        interaction_policy(&env.app, &author, &id).await,
+        json!({"can_reply": {"automatic_approval": ["public"], "manual_approval": []}}),
+        "author"
+    );
+    assert_eq!(
+        interaction_policy(&env.app, &replier, &id).await,
+        json!({"can_reply": {"automatic_approval": ["author"], "manual_approval": []}}),
+        "stranger"
+    );
+
+    // followers — the decision flips once the replier follows.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "followers"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        interaction_policy(&env.app, &replier, &id).await,
+        json!({"can_reply": {"automatic_approval": ["author"], "manual_approval": []}}),
+        "not yet a follower"
+    );
+    let author_id: i64 =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'author' AND domain IS NULL")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let (code, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{author_id}/follow"),
+        Some(&replier),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        interaction_policy(&env.app, &replier, &id).await,
+        json!({"can_reply": {"automatic_approval": ["public"], "manual_approval": []}}),
+        "follower"
+    );
+
+    // The raw policy fields ride the `yonder` block.
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["yonder"]["reply_policy"], "followers");
+    assert_eq!(body["yonder"]["effective_reply_policy"], "followers");
+
+    // The emitted AP object advertises `canReply` with the same
+    // mapping as `canQuote`.
+    let ctx = PostContext::new(&env.state);
+    let row = posts::load(&ctx.db, id.parse::<i64>().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let obj = activitypub::posts::build_object(&ctx, &row).await.unwrap();
+    assert_eq!(
+        obj["interactionPolicy"]["canReply"]["automaticApproval"],
+        json!(["http://127.0.0.1:4000/ap/users/author/followers"]),
+        "{obj}"
+    );
+    assert_eq!(
+        obj["interactionPolicy"]["canReply"]["manualApproval"],
+        json!([]),
+        "{obj}"
+    );
+
+    // A policy-only edit re-advertises through the federated Update.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{id}"),
+        Some(&author),
+        Some(json!({"reply_policy": "mentioned"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let update: Value = sqlx::query_scalar(
+        "SELECT object FROM activities WHERE local AND object->>'type' = 'Update' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        update["object"]["interactionPolicy"]["canReply"]["automaticApproval"],
+        json!(["http://127.0.0.1:4000/ap/users/author"]),
+        "{update}"
+    );
+}
+
+/// Reply policies are disabled for direct posts: a DM's audience is
+/// its mentions, so the account default never locks the recipients out
+/// of the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dm_replies_ignore_the_reply_policy() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "alice@x.com").await;
+    let bob = register(&env.app, "bob", "bob@x.com").await;
+    let carol = register(&env.app, "carol", "carol@x.com").await;
+
+    // A `nobody` account default would otherwise lock every recipient
+    // out of answering their DMs.
+    let (code, body) = request(
+        &env.app,
+        "PATCH",
+        "/api/v1/yonder/settings",
+        Some(&alice),
+        Some(json!({"reply_policy": "nobody"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (code, dm) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&alice),
+        Some(json!({"status": "@bob psst", "visibility": "direct"})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{dm}");
+    let dm_id = dm["id"].as_str().unwrap().to_string();
+    // The stored default is inert on a DM: the audience decides.
+    assert_eq!(dm["yonder"]["effective_reply_policy"], "mentioned", "{dm}");
+
+    // The recipient can answer.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&bob),
+        Some(json!({"status": "@alice got it", "in_reply_to_id": dm_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // A non-recipient cannot even see the DM, let alone reply to it.
+    let (code, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&carol),
+        Some(json!({"status": "@alice let me in", "in_reply_to_id": dm_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+
+    // The viewer-relative decision follows the same rule.
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{dm_id}"),
+        Some(&bob),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["interaction_policy"]["can_reply"]["automatic_approval"],
+        json!(["public"]),
+        "{body}"
+    );
 }

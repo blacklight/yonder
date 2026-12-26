@@ -15,6 +15,7 @@ lives under the `yonder` extension object.
 | Default sensitive (`source.sensitive`) | `accounts.default_sensitive` | `update_credentials` (`source[sensitive]`) |
 | Default post content type (`source.content_type`) | `accounts.default_content_type` | `update_credentials` (`source[content_type]`), yonder settings (`default_content_type`) |
 | Default quote policy | `accounts.quote_policy` | yonder settings (`quote_policy`) |
+| Default reply policy | `accounts.reply_policy` | yonder settings (`reply_policy`) |
 | Search-engine indexing (`indexable`) | `users.indexable` | `update_credentials` |
 | Interface language | `users.locale` | `PATCH /api/v1/yonder/settings` (`interface_language`) |
 | Theme | `users.theme` | yonder settings (`theme`) |
@@ -89,6 +90,10 @@ numbers are 422. Highlights:
   `nobody` (lowercased). New posts copy this account default into
   `statuses.quote_policy` at creation, so later default changes do not
   silently rewrite consent already advertised by existing posts.
+- `reply_policy`: the same five values, applied to replies. New posts
+  copy this account default into `statuses.reply_policy` at creation;
+  later default changes never rewrite the policy an existing post
+  already advertises.
 - `theme`: `light`/`dark`/`system` (NULL resolves to `system`).
 - `accent`: `#rrggbb` or `null`.
 - `email_notifications`: `follow` (default false), `follow_request`

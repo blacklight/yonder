@@ -236,6 +236,10 @@ pub fn can_collect_rank(policy: &str) -> u8 {
 /// are Yonder extensions beyond Mastodon's three levels.
 pub const QUOTE_POLICIES: &[&str] = &["anyone", "followers", "local", "mentioned", "nobody"];
 
+/// `accounts.reply_policy` / `statuses.reply_policy` values — the same
+/// vocabulary as [`QUOTE_POLICIES`], applied to replies.
+pub const REPLY_POLICIES: &[&str] = &["anyone", "followers", "local", "mentioned", "nobody"];
+
 pub fn validate_quote_policy(policy: &str) -> Result<()> {
     if QUOTE_POLICIES.contains(&policy) {
         return Ok(());
@@ -243,6 +247,16 @@ pub fn validate_quote_policy(policy: &str) -> Result<()> {
     Err(Error::Validation(format!(
         "quote_policy must be one of: {}",
         QUOTE_POLICIES.join(", ")
+    )))
+}
+
+pub fn validate_reply_policy(policy: &str) -> Result<()> {
+    if REPLY_POLICIES.contains(&policy) {
+        return Ok(());
+    }
+    Err(Error::Validation(format!(
+        "reply_policy must be one of: {}",
+        REPLY_POLICIES.join(", ")
     )))
 }
 
@@ -428,6 +442,8 @@ pub struct UserSettings {
     pub can_collect: String,
     /// FEP-044f default quote-consent policy for newly authored posts.
     pub quote_policy: String,
+    /// Default reply-consent policy for newly authored posts.
+    pub reply_policy: String,
     pub default_visibility: String,
     pub default_language: Option<String>,
     pub default_sensitive: bool,
@@ -461,7 +477,7 @@ pub struct UserSettings {
 /// Load the joined settings row for a user.
 pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
     let row = sqlx::query(
-        "SELECT a.hide_network, a.directory_opt_in, a.can_collect, a.quote_policy, a.default_visibility, \
+        "SELECT a.hide_network, a.directory_opt_in, a.can_collect, a.quote_policy, a.reply_policy, a.default_visibility, \
                 a.default_language, a.default_sensitive, a.default_content_type, \
                 a.default_post_type, \
                 u.indexable, u.include_public_posts_in_search, \
@@ -483,6 +499,7 @@ pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
         directory_opt_in: row.get("directory_opt_in"),
         can_collect: row.get("can_collect"),
         quote_policy: row.get("quote_policy"),
+        reply_policy: row.get("reply_policy"),
         default_visibility: row.get("default_visibility"),
         default_language: row.get("default_language"),
         default_sensitive: row.get("default_sensitive"),
@@ -552,6 +569,7 @@ impl UserSettings {
             "directory_opt_in": self.directory_opt_in,
             "can_collect": self.can_collect,
             "quote_policy": self.quote_policy,
+            "reply_policy": self.reply_policy,
             "cw_always_expand": self.cw_always_expand,
             "filter_languages": self.filter_languages,
             "email_notifications": email_notifications_json(self),
@@ -628,6 +646,7 @@ pub struct SettingsPatch {
     pub directory_opt_in: Patch<bool>,
     pub can_collect: Patch<String>,
     pub quote_policy: Patch<String>,
+    pub reply_policy: Patch<String>,
     pub cw_always_expand: Patch<bool>,
     pub filter_languages: Patch<Vec<String>>,
     pub email_notifications: Option<EmailNotifPatch>,
@@ -743,6 +762,7 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
             | "directory_opt_in"
             | "can_collect"
             | "quote_policy"
+            | "reply_policy"
             | "cw_always_expand"
             | "filter_languages"
             | "email_notifications" => {}
@@ -828,6 +848,14 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
         }
         other => other,
     };
+    let reply_policy = match json_string_patch(body, "reply_policy")? {
+        Patch::Set(v) => {
+            let v = v.to_ascii_lowercase();
+            validate_reply_policy(&v)?;
+            Patch::Set(v)
+        }
+        other => other,
+    };
 
     Ok(SettingsPatch {
         interface_language,
@@ -841,6 +869,7 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
         frontend,
         can_collect,
         quote_policy,
+        reply_policy,
         block_stranger_notifications: patch_bool(body, "block_stranger_notifications")?,
         scheduled_deletion_days: patch_i32(body, "scheduled_deletion_days")?,
         show_app_display: patch_bool(body, "show_app_display")?,
@@ -858,7 +887,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
     let mut tx = db.begin().await?;
 
     let acct = sqlx::query(
-        "SELECT directory_opt_in, can_collect, quote_policy, default_visibility, default_language, \
+        "SELECT directory_opt_in, can_collect, quote_policy, reply_policy, default_visibility, default_language, \
                 default_sensitive, default_content_type, default_post_type \
          FROM accounts WHERE id = $1 AND domain IS NULL FOR UPDATE",
     )
@@ -885,6 +914,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
     let accounts_touched = !patch.directory_opt_in.is_unset()
         || !patch.can_collect.is_unset()
         || !patch.quote_policy.is_unset()
+        || !patch.reply_policy.is_unset()
         || !patch.default_visibility.is_unset()
         || !patch.default_posting_language.is_unset()
         || !patch.default_sensitive.is_unset()
@@ -895,7 +925,7 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
             "UPDATE accounts SET directory_opt_in = $2, default_visibility = $3, \
                     default_language = $4, default_sensitive = $5, \
                     default_content_type = $6, default_post_type = $7, \
-                    can_collect = $8, quote_policy = $9, \
+                    can_collect = $8, quote_policy = $9, reply_policy = $10, \
                     updated_at = now() WHERE id = $1",
         )
         .bind(auth.account_id)
@@ -946,6 +976,12 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
                 .quote_policy
                 .clone()
                 .resolve(acct.get("quote_policy"), "anyone".to_string()),
+        )
+        .bind(
+            patch
+                .reply_policy
+                .clone()
+                .resolve(acct.get("reply_policy"), "anyone".to_string()),
         )
         .execute(&mut *tx)
         .await?;

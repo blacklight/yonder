@@ -65,6 +65,7 @@ const TYPE_ICONS: Record<string, IconProp> = {
   "pleroma:participation_accepted": "check",
   "pleroma:event_update": "calendar-days",
   "pleroma:event_reminder": "bell",
+  scheduled_reply_denied: "clock",
 };
 
 /** The per-type icon shown on rows and toasts. */

@@ -59,6 +59,7 @@
     "groupPosting": "Impostazioni predefinite di pubblicazione",
     "visibility": "Visibilità predefinita dei post",
     "quotePolicy": "Politica di citazione predefinita",
+    "replyPolicy": "Politica di risposta predefinita",
     "quoteAuthorizations": "Citazioni approvate",
     "quoteAuthorizationsHint": "Post di citazione che hai approvato. Revocare un’approvazione rimuove l’autorizzazione e avvisa il server che cita.",
     "quoteAuthorizationPost": "Post di citazione",
@@ -678,6 +679,7 @@
     },
     "quoteUnavailable": "Post citato non disponibile",
     "quoteNotAllowed": "L'autore non consente citazioni di questo post",
+    "replyNotAllowed": "L'autore non consente risposte a questo post",
     "vote": "Vota",
     "pollVotes": "{count} voti",
     "pollClosed": "Chiuso",
@@ -762,6 +764,7 @@
     "detect": "Rileva",
     "visibility": "Visibilità",
     "quotePolicy": "Chi può citare",
+    "replyPolicy": "Chi può rispondere",
     "quote_anyone": "Chiunque",
     "quote_followers": "Follower",
     "quote_local": "Persone su questo server",
@@ -1302,7 +1305,8 @@
       "pleroma_participation_request": "{name} ha richiesto di partecipare al tuo evento",
       "pleroma_participation_accepted": "{name} ha risposto all'invito del tuo evento",
       "pleroma_event_update": "L'evento di {name} è stato aggiornato",
-      "pleroma_event_reminder": "Promemoria: l'evento di {name} si avvicina"
+      "pleroma_event_reminder": "Promemoria: l'evento di {name} si avvicina",
+      "scheduled_reply_denied": "La tua risposta programmata non è stata pubblicata — la politica di risposta del post originale non ti consente più"
     },
     "accept": "Accetta",
     "reject": "Rifiuta",

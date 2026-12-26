@@ -94,6 +94,8 @@ export interface ComposeDraft {
   visibility: StatusVisibility;
   /** FEP-044f quote policy; `null` follows the account default. */
   quotePolicy: QuotePolicy | null;
+  /** Reply policy; `null` follows the account default. */
+  replyPolicy: QuotePolicy | null;
   language: string | null;
   sensitive: boolean;
   spoilerText: string;
@@ -146,6 +148,7 @@ function emptyDraft(): ComposeDraft {
     coverMediaId: null,
     visibility: "public",
     quotePolicy: null,
+    replyPolicy: null,
     language: null,
     sensitive: false,
     spoilerText: "",

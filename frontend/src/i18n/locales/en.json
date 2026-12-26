@@ -59,6 +59,7 @@
     "groupPosting": "Posting defaults",
     "visibility": "Default post visibility",
     "quotePolicy": "Default quote policy",
+    "replyPolicy": "Default reply policy",
     "quoteAuthorizations": "Approved quotes",
     "quoteAuthorizationsHint": "Quote posts you have approved. Revoking an approval removes the authorization and notifies the quoting server.",
     "quoteAuthorizationPost": "Quote post",
@@ -648,6 +649,7 @@
     },
     "quoteUnavailable": "Quoted post unavailable",
     "quoteNotAllowed": "The author doesn't allow quotes on this post",
+    "replyNotAllowed": "The author doesn't allow replies on this post",
     "vote": "Vote",
     "pollVotes": "{count} votes",
     "pollClosed": "Closed",
@@ -732,6 +734,7 @@
     "detect": "Detect",
     "visibility": "Visibility",
     "quotePolicy": "Who can quote",
+    "replyPolicy": "Who can reply",
     "quote_anyone": "Anyone",
     "quote_followers": "Followers",
     "quote_local": "People on this server",
@@ -1272,7 +1275,8 @@
       "pleroma_participation_request": "{name} requested to join your event",
       "pleroma_participation_accepted": "{name} responded to your event invitation",
       "pleroma_event_update": "{name}'s event was updated",
-      "pleroma_event_reminder": "Reminder: {name}'s event is coming up"
+      "pleroma_event_reminder": "Reminder: {name}'s event is coming up",
+      "scheduled_reply_denied": "Your scheduled reply was not posted — the original post's reply policy no longer allows you"
     },
     "accept": "Accept",
     "reject": "Reject",

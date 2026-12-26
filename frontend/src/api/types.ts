@@ -5283,6 +5283,8 @@ export interface components {
       interface_language?: string | null;
       /** @description FEP-044f quote consent (`anyone`/`followers`/`local`/`mentioned`/`nobody`). */
       quote_policy?: string | null;
+      /** @description Reply consent (`anyone`/`followers`/`local`/`mentioned`/`nobody`). */
+      reply_policy?: string | null;
       /**
        * Format: int32
        * @description Auto-delete posts after N days (`0`/`null` = never).
@@ -5334,6 +5336,8 @@ export interface components {
       quote_id?: string | null;
       /** @description FEP-044f quote-consent policy (yonder extension). */
       quote_policy?: string | null;
+      /** @description Reply-consent policy (yonder extension). */
+      reply_policy?: string | null;
       /** @description Future RFC-3339 time → scheduled post. */
       scheduled_at?: string | null;
       /** @description Mark sensitive. */

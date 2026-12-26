@@ -4810,3 +4810,360 @@ async fn trusted_announced_votes_apply_to_local_targets() {
         (0, 0, 0, 0)
     );
 }
+
+/// The inbound reply gate drops federated replies that violate a local
+/// parent's reply policy at materialization; accepted replies and
+/// their Updates are untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_reply_policy_gate() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let remote_actor = "https://remote.test/users/replier";
+
+    // nobody — a remote stranger's reply is not stored.
+    let (nobody_id, nobody_uri) = post(&env.app, &alice, "nobody thread", "public").await;
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{nobody_id}"),
+        Some(&alice),
+        Some(json!({"reply_policy": "nobody"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/nobody-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>sneaky reply</p>",
+            "inReplyTo": nobody_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/nobody-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(stored.is_none(), "denied reply must not materialize");
+
+    // anyone — the same actor's reply is stored.
+    let (_, anyone_uri) = post(&env.app, &alice, "anyone thread", "public").await;
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/anyone-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>welcome reply</p>",
+            "inReplyTo": anyone_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/anyone-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(stored.is_some(), "allowed reply must materialize");
+
+    // followers — a stranger is dropped until their actor row follows
+    // the author.
+    let (followers_id, followers_uri) = post(&env.app, &alice, "followers thread", "public").await;
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{followers_id}"),
+        Some(&alice),
+        Some(json!({"reply_policy": "followers"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/follower-stranger-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>stranger reply</p>",
+            "inReplyTo": followers_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/follower-stranger-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(stored.is_none(), "stranger reply must not materialize");
+
+    cache_quote_actor(&env, remote_actor).await;
+    let (author_id, requester_id): (i64, i64) = sqlx::query_as(
+        "SELECT \
+             (SELECT id FROM accounts WHERE username = 'alice' AND domain IS NULL), \
+             (SELECT id FROM accounts WHERE actor_id = $1)",
+    )
+    .bind(remote_actor)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO follows (account_id, target_account_id) VALUES ($1, $2)")
+        .bind(requester_id)
+        .bind(author_id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/follower-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>follower reply</p>",
+            "inReplyTo": followers_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/follower-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(stored.is_some(), "follower reply must materialize");
+
+    // An Update redelivery of an already-accepted reply after the
+    // policy tightens to `nobody` is still stored — policies are
+    // never retroactive.
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{followers_id}"),
+        Some(&alice),
+        Some(json!({"reply_policy": "nobody"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (act, raw) = activity(
+        "Update",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/follower-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>follower reply, edited</p>",
+            "inReplyTo": followers_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+            "updated": "2030-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let content: String = sqlx::query_scalar(
+        "SELECT content FROM statuses WHERE uri = 'https://remote.test/objects/follower-reply'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(content.contains("edited"), "{content}");
+
+    // Reply policies are disabled for DMs: a mentioned remote
+    // recipient's reply to a direct post materializes even under a
+    // `nobody` account default, while an unmentioned stranger's is
+    // dropped.
+    let (code, body) = request(
+        &env.app,
+        "PATCH",
+        "/api/v1/yonder/settings",
+        Some(&alice),
+        Some(json!({"reply_policy": "nobody"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    // The replier's account row already exists (the Create replies
+    // above materialized it); the stranger's does not yet.
+    let stranger = "https://remote.test/users/stranger";
+    insert_remote_actor(
+        &env.state.db,
+        "remote.test",
+        "stranger",
+        stranger,
+        "Person",
+        json!({}),
+    )
+    .await;
+    let (dm_id, dm_uri) = post(&env.app, &alice, "@replier@remote.test psst", "direct").await;
+    let mentioned: Option<i64> = sqlx::query_scalar(
+        "SELECT sm.account_id FROM status_mentions sm \
+         JOIN accounts a ON a.id = sm.account_id \
+         WHERE sm.status_id = $1 AND a.actor_id = $2",
+    )
+    .bind(dm_id.parse::<i64>().unwrap())
+    .bind(remote_actor)
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(mentioned.is_some(), "the DM must mention its recipient");
+
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/dm-reply",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>dm answer</p>",
+            "inReplyTo": dm_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/dm-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(stored.is_some(), "a DM recipient's reply must materialize");
+
+    let (act, raw) = activity(
+        "Create",
+        stranger,
+        json!({
+            "id": "https://remote.test/objects/dm-stranger-reply",
+            "type": "Note",
+            "attributedTo": stranger,
+            "content": "<p>stranger dm answer</p>",
+            "inReplyTo": dm_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/dm-stranger-reply'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        stored.is_none(),
+        "a stranger's reply to a DM must be dropped"
+    );
+}
+
+/// An `Update` that adds or retargets `inReplyTo` goes through the
+/// same gate as a fresh Create — reparenting must not become a policy
+/// bypass. The stored remote entity also omits the reply-policy
+/// fields: its real policy is not parsed, and reporting one would read
+/// as consent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_cannot_reparent_onto_a_gated_parent() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let core = env.state.ap.as_ref().unwrap().core.clone();
+    let remote_actor = "https://remote.test/users/replier";
+
+    let (nobody_id, nobody_uri) = post(&env.app, &alice, "nobody thread", "public").await;
+    let (code, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{nobody_id}"),
+        Some(&alice),
+        Some(json!({"reply_policy": "nobody"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // A standalone note is accepted — it is not a reply.
+    let (act, raw) = activity(
+        "Create",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/standalone",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>harmless note</p>",
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let standalone_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM statuses WHERE uri = 'https://remote.test/objects/standalone'",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let parent: Option<i64> =
+        sqlx::query_scalar("SELECT in_reply_to_id FROM statuses WHERE id = $1")
+            .bind(standalone_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(parent.is_none());
+
+    // The Update reparenting it onto the gated parent is dropped.
+    let (act, raw) = activity(
+        "Update",
+        remote_actor,
+        json!({
+            "id": "https://remote.test/objects/standalone",
+            "type": "Note",
+            "attributedTo": remote_actor,
+            "content": "<p>harmless note</p>",
+            "inReplyTo": nobody_uri,
+            "to": [PUBLIC],
+            "published": "2025-01-01T00:00:00Z",
+            "updated": "2030-01-01T00:00:00Z",
+        }),
+    );
+    yonder::posts::remote::handle(&core, &act, &raw).await;
+    let (parent, replies): (Option<i64>, i32) =
+        sqlx::query_as("SELECT in_reply_to_id, replies_count FROM statuses WHERE id = $1")
+            .bind(standalone_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(parent.is_none(), "the reparenting must not be applied");
+    assert_eq!(replies, 0, "the gated parent's counter must not move");
+
+    // The stored remote entity omits the reply-policy fields.
+    let (code, body) = request(
+        &env.app,
+        "GET",
+        &format!("/api/v1/statuses/{standalone_id}"),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let yonder = body["yonder"].as_object().unwrap();
+    assert!(!yonder.contains_key("reply_policy"), "{body}");
+    assert!(!yonder.contains_key("effective_reply_policy"), "{body}");
+}

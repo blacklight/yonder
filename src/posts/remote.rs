@@ -1012,13 +1012,55 @@ async fn upsert(
         .get("inReplyTo")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let (reply_id, reply_account) = match &in_reply_to_uri {
+    let (reply_id, reply_account, reply_parent) = match &in_reply_to_uri {
         Some(uri) => match super::load_by_uri(&core.db, uri).await? {
-            Some(p) => (Some(p.id), Some(p.account_id)),
-            None => (None, None),
+            Some(p) => (Some(p.id), Some(p.account_id), Some(p)),
+            None => (None, None, None),
         },
-        None => (None, None),
+        None => (None, None, None),
     };
+    // Reply-consent gate: a remote reply whose link to a local parent
+    // is *new* is dropped when the parent's policy denies the replying
+    // actor. "New link" covers brand-new objects, import stubs gaining
+    // their first real parent, and Updates that add or retarget
+    // `inReplyTo` — reparenting must not become a policy bypass.
+    // Updates that keep the same parent bypass the gate — policies are
+    // never retroactive. Errors fail closed (warn + drop), mirroring
+    // the quote-policy hook.
+    let stored_reply_id = existing.as_ref().and_then(|e| e.in_reply_to_id);
+    if stored_reply_id != reply_id {
+        if let Some(parent) = &reply_parent {
+            if parent.local {
+                match crate::interactions::reply::decide_for_actor(
+                    &core.db,
+                    &core.config,
+                    parent,
+                    &activity.actor,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            parent = parent.id,
+                            actor = %activity.actor,
+                            "remote reply dropped: parent reply policy denies the actor"
+                        );
+                        return Ok(Upsert::Ignored);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            parent = parent.id,
+                            actor = %activity.actor,
+                            error = %e,
+                            "reply policy decision failed closed"
+                        );
+                        return Ok(Upsert::Ignored);
+                    }
+                }
+            }
+        }
+    }
     let published = object.get("published").and_then(pubby_sdk::model::parse_dt);
     let updated = object.get("updated").and_then(pubby_sdk::model::parse_dt);
 

@@ -251,6 +251,10 @@ struct StatusBatch {
     /// absent — their consent flow is the outbound `QuoteRequest`, so
     /// eligibility is unknown rather than guessed.
     quote_allowed: HashSet<i64>,
+    /// Local status ids the viewer may reply to under the reply policy
+    /// (drives `interaction_policy.can_reply`). Remote statuses are
+    /// absent — their advertised policy is not parsed.
+    reply_allowed: HashSet<i64>,
 }
 
 impl StatusBatch {
@@ -1427,6 +1431,39 @@ impl StatusBatch {
         .map(|r| r.get::<i64, _>("id"))
         .collect();
 
+        // Reply eligibility, viewer-relative, for the local statuses in
+        // the batch — the same matrix
+        // `interactions::reply::ensure_c2s_policy` enforces at
+        // submission, so the UI can gray the Reply button out. Direct
+        // posts disable reply policies: their audience (the mentions)
+        // decides, so a viewer who can see a DM in the batch may reply
+        // to it.
+        let reply_allowed: HashSet<i64> = sqlx::query(
+            "SELECT s.id FROM statuses s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.id = ANY($1) AND s.local AND NOT s.tombstone \
+               AND (a.id = $2 \
+                    OR (s.visibility = 'direct' \
+                        AND EXISTS (SELECT 1 FROM status_mentions dsm \
+                                    WHERE dsm.status_id = s.id \
+                                      AND dsm.account_id = $2)) \
+                    OR COALESCE(s.reply_policy, a.reply_policy) IN ('anyone', 'local') \
+                    OR (COALESCE(s.reply_policy, a.reply_policy) = 'followers' \
+                        AND EXISTS (SELECT 1 FROM follows f \
+                                    WHERE f.account_id = $2 \
+                                      AND f.target_account_id = a.id)) \
+                    OR (COALESCE(s.reply_policy, a.reply_policy) = 'mentioned' \
+                        AND EXISTS (SELECT 1 FROM status_mentions sm \
+                                    WHERE sm.status_id = s.id \
+                                      AND sm.account_id = $2)))",
+        )
+        .bind(&all_ids)
+        .bind(viewer)
+        .fetch_all(db)
+        .await?
+        .iter()
+        .map(|r| r.get::<i64, _>("id"))
+        .collect();
+
         Ok(Self {
             accounts,
             moved,
@@ -1449,6 +1486,7 @@ impl StatusBatch {
             events,
             collections,
             quote_allowed,
+            reply_allowed,
         })
     }
 
@@ -1717,6 +1755,11 @@ impl StatusBatch {
         };
         let effective_quote_policy =
             super::effective_quote_policy(status.quote_policy.as_deref(), &account.quote_policy);
+        let effective_reply_policy = super::effective_reply_policy_for(
+            &status.visibility,
+            status.reply_policy.as_deref(),
+            &account.reply_policy,
+        );
         let mut entity = json!({
             "id": status.id.to_string(),
             "uri": crate::urls::safe_opt_url_json(status.uri.as_deref()),
@@ -1806,6 +1849,14 @@ impl StatusBatch {
         entity["yonder"]["thread"] = thread_block;
         entity["yonder"]["quote_policy"] = json!(status.quote_policy);
         entity["yonder"]["effective_quote_policy"] = json!(effective_quote_policy);
+        // Reply-policy fields stay local-only: a remote post's real
+        // policy is not parsed, so reporting one would read as consent.
+        // Clients treat their absence as `anyone` — the pre-feature
+        // behaviour.
+        if status.local {
+            entity["yonder"]["reply_policy"] = json!(status.reply_policy);
+            entity["yonder"]["effective_reply_policy"] = json!(effective_reply_policy);
+        }
         // Mastodon-compatible quote-approval summary (4.5, API v7):
         // `current_user` is the viewer-relative decision — the same
         // matrix `interactions::quote::ensure_c2s_policy` enforces at
@@ -1838,6 +1889,24 @@ impl StatusBatch {
             "manual": [],
             "current_user": quote_current_user,
         });
+        // GoToSocial's client-API shape for reply consent:
+        // `automatic_approval` is the viewer-relative decision —
+        // `["public"]` when the viewer may reply (the author's own post
+        // arrives as `public` too), `["author"]` when denied. Remote
+        // statuses omit the block: their advertised policy is not
+        // parsed, and the inbound gate decides at materialization.
+        if status.local {
+            entity["interaction_policy"] = json!({
+                "can_reply": {
+                    "automatic_approval": if self.reply_allowed.contains(&status.id) {
+                        vec!["public"]
+                    } else {
+                        vec!["author"]
+                    },
+                    "manual_approval": [],
+                }
+            });
+        }
         if let Some(votes) = self.votes.get(&status.id) {
             entity["yonder"]["votes"] = votes.clone();
         }

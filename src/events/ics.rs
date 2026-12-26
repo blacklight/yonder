@@ -426,6 +426,7 @@ mod tests {
             quote_uri: None,
             quote_authorization_uri: None,
             quote_policy: None,
+            reply_policy: None,
             original_id: None,
             original_created_at: None,
             object_type: Some("Event".into()),

@@ -9,6 +9,18 @@
   policy advertisement on federated objects, accept/reject decisions for
   inbound quote requests, and revocation of issued quote authorizations from
   the settings page.
+- `replies`: Add consent-respecting reply policies — the same five-level
+  vocabulary as the quote policies (`anyone`/`followers`/`local`/`mentioned`/
+  `nobody`) as an account default and per-post override, enforced with strict
+  rejection at C2S submission (422) and by silently dropping unauthorized
+  inbound federated replies at materialization. Local posts advertise
+  `interactionPolicy.canReply` (GoToSocial's reply vocabulary) and the status
+  entity exposes the viewer-relative `interaction_policy.can_reply` decision,
+  which grays the Reply button out with an explanation on click. Reply
+  policies are disabled for direct posts (the audience is the mentions),
+  webmention replies go through the same gate evaluated as the pseudo-actor,
+  and scheduled replies are re-gated at publish time — a denial consumes the
+  scheduled row and notifies the author (`scheduled_reply_denied`).
 
 ### Fixed
 

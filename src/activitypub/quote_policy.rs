@@ -47,8 +47,8 @@ async fn quoted_post(core: &ApCore, quoted_uri: &str) -> Result<Option<QuotedPos
     }))
 }
 
-async fn requester_follows_author(
-    core: &ApCore,
+pub(crate) async fn requester_follows_author(
+    db: &sqlx::PgPool,
     author_account_id: i64,
     requester_actor_id: &str,
 ) -> Result<bool> {
@@ -60,13 +60,13 @@ async fn requester_follows_author(
     )
     .bind(author_account_id)
     .bind(requester_actor_id)
-    .fetch_one(&core.db)
+    .fetch_one(db)
     .await
     .map_err(Into::into)
 }
 
-async fn requester_is_mentioned(
-    core: &ApCore,
+pub(crate) async fn requester_is_mentioned(
+    db: &sqlx::PgPool,
     status_id: i64,
     requester_actor_id: &str,
 ) -> Result<bool> {
@@ -78,7 +78,7 @@ async fn requester_is_mentioned(
     )
     .bind(status_id)
     .bind(requester_actor_id)
-    .fetch_one(&core.db)
+    .fetch_one(db)
     .await
     .map_err(Into::into)
 }
@@ -99,13 +99,13 @@ fn json_uri(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn same_local_domain(core: &ApCore, actor_id: &str) -> bool {
+pub(crate) fn same_local_domain(config: &crate::config::Config, actor_id: &str) -> bool {
     // `local` means this instance's authority, not merely the same host:
     // development and multi-instance deployments can serve different
     // fediverse instances from different ports on one host.
     match (
         url::Url::parse(actor_id),
-        url::Url::parse(&federation_base_url(&core.config)),
+        url::Url::parse(&federation_base_url(config)),
     ) {
         (Ok(actor), Ok(base)) => {
             actor.host_str().is_some()
@@ -138,10 +138,10 @@ async fn decide_inner(
     let allowed = match post.policy.as_str() {
         "anyone" => true,
         "followers" => {
-            requester_follows_author(core, post.author_account_id, requester_actor_id).await?
+            requester_follows_author(&core.db, post.author_account_id, requester_actor_id).await?
         }
-        "local" => same_local_domain(core, requester_actor_id),
-        "mentioned" => requester_is_mentioned(core, post.status_id, requester_actor_id).await?,
+        "local" => same_local_domain(&core.config, requester_actor_id),
+        "mentioned" => requester_is_mentioned(&core.db, post.status_id, requester_actor_id).await?,
         "nobody" => false,
         _ => false,
     };

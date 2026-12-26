@@ -304,6 +304,7 @@ async fn status_params(
         poll: None,
         quote_id: i64_param(params, "quote_id")?,
         quote_policy: None,
+        reply_policy: None,
         scheduled_at: str_param(params, "scheduled_at")
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&chrono::Utc)),

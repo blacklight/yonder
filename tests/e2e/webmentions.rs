@@ -1115,3 +1115,386 @@ async fn incoming_webmention_to_embed_url_materializes_reply() {
     cancel.cancel();
     worker.await.unwrap().unwrap();
 }
+
+/// A new webmention reply goes through the same reply gate as the
+/// federation path: a `nobody` target drops it (the ledger entry
+/// stays, no reply status, no pseudo-actor), an `anyone` target
+/// materializes it, and an already-accepted reply keeps updating after
+/// the policy tightens — policies are never retroactive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webmention_reply_respects_the_target_policy() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let token = register(&env.app, "wmpolicy", "wmpolicy@example.com").await;
+
+    // nobody — the mention is verified and recorded, but nothing is
+    // materialized.
+    let gated_id = post_status_ext(
+        &env.app,
+        &token,
+        &json!({"status": "a gated post", "visibility": "public", "reply_policy": "nobody"}),
+    )
+    .await;
+    let gated_target = format!("{BASE}/@wmpolicy/{gated_id}");
+    let tgt = gated_target.clone();
+    let (gated_site, _) = mock_site(move |base| {
+        h_entry(
+            &format!("{base}/article"),
+            &format!("{base}/author"),
+            &tgt,
+            &format!("{base}/wm"),
+        )
+    })
+    .await;
+    let gated_source = format!("{gated_site}/article");
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/webmentions",
+        None,
+        "application/x-www-form-urlencoded",
+        format!(
+            "source={}&target={}",
+            urlenc(&gated_source),
+            urlenc(&gated_target)
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (cancel, worker) = start_worker(&env);
+    let db = env.state.db.clone();
+    let src = gated_source.clone();
+    let tgt2 = gated_target.clone();
+    let recorded = wait_for(ASYNC_BUDGET, move || {
+        let db = db.clone();
+        let src = src.clone();
+        let tgt = tgt2.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT status_id FROM webmentions \
+                 WHERE source = $1 AND target = $2 AND direction = 'incoming'",
+            )
+            .bind(&src)
+            .bind(&tgt)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+            .is_some()
+        }
+    })
+    .await;
+    assert!(recorded, "the denied mention must still reach the ledger");
+    // The gate runs synchronously right after verification — a short
+    // window suffices to observe that no reply ever materializes.
+    let materialized = wait_for(Duration::from_secs(5), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM statuses \
+             WHERE in_reply_to_id = $1 AND uri LIKE 'urn:yonder:webmention:status:%'",
+        )
+        .bind(gated_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    assert!(!materialized, "a `nobody` target must drop the reply");
+    let replies: i32 = sqlx::query_scalar("SELECT replies_count FROM statuses WHERE id = $1")
+        .bind(gated_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(replies, 0);
+    // No pseudo-actor is created for a denied sender — the gate runs
+    // before `ensure_webmention_actor`.
+    let gated_host = gated_site.trim_start_matches("http://");
+    let actor: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE domain = $1)")
+        .bind(gated_host)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(!actor, "a denied sender must leave no pseudo-actor behind");
+
+    // anyone — the same flow materializes the reply.
+    let open_id = post_status_ext(
+        &env.app,
+        &token,
+        &json!({"status": "an open post", "visibility": "public", "reply_policy": "anyone"}),
+    )
+    .await;
+    let open_target = format!("{BASE}/@wmpolicy/{open_id}");
+    let tgt = open_target.clone();
+    let (open_site, _) = mock_site(move |base| {
+        h_entry(
+            &format!("{base}/article"),
+            &format!("{base}/author"),
+            &tgt,
+            &format!("{base}/wm"),
+        )
+    })
+    .await;
+    let open_source = format!("{open_site}/article");
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/webmentions",
+        None,
+        "application/x-www-form-urlencoded",
+        format!(
+            "source={}&target={}",
+            urlenc(&open_source),
+            urlenc(&open_target)
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let db = env.state.db.clone();
+    let src = open_source.clone();
+    let tgt2 = open_target.clone();
+    let materialized = wait_for(ASYNC_BUDGET, move || {
+        let db = db.clone();
+        let src = src.clone();
+        let tgt = tgt2.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT status_id FROM webmentions \
+                 WHERE source = $1 AND target = $2 AND direction = 'incoming'",
+            )
+            .bind(&src)
+            .bind(&tgt)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+            .flatten()
+            .is_some()
+        }
+    })
+    .await;
+    assert!(
+        materialized,
+        "an `anyone` target must materialize the reply"
+    );
+    let replies: i32 = sqlx::query_scalar("SELECT replies_count FROM statuses WHERE id = $1")
+        .bind(open_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(replies, 1);
+
+    // Non-retroactive: tighten the open post and re-send the mention —
+    // the accepted reply keeps updating.
+    let (status, _, body) = request(
+        &env.app,
+        "PUT",
+        &format!("/api/v1/statuses/{open_id}"),
+        Some(&token),
+        "application/json",
+        json!({"reply_policy": "nobody"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (ledger_updated_before, status_updated_before): (
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT w.updated_at, s.updated_at FROM webmentions w \
+         JOIN statuses s ON s.id = w.status_id \
+         WHERE w.source = $1 AND w.direction = 'incoming'",
+    )
+    .bind(&open_source)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        "/webmentions",
+        None,
+        "application/x-www-form-urlencoded",
+        format!(
+            "source={}&target={}",
+            urlenc(&open_source),
+            urlenc(&open_target)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let db = env.state.db.clone();
+    let src = open_source.clone();
+    let refreshed = wait_for(ASYNC_BUDGET, move || {
+        let db = db.clone();
+        let src = src.clone();
+        async move {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                "SELECT updated_at FROM webmentions WHERE source = $1 AND direction = 'incoming'",
+            )
+            .bind(&src)
+            .fetch_one(&db)
+            .await
+            .map(|ts| ts > ledger_updated_before)
+            .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(refreshed, "the re-sent mention was not re-verified");
+    let (count, status_updated_after): (i64, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT count(*), max(s.updated_at) FROM statuses s \
+         JOIN webmentions w ON w.status_id = s.id \
+         WHERE w.source = $1 AND w.direction = 'incoming' AND NOT s.tombstone",
+    )
+    .bind(&open_source)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "the accepted reply must survive the tightening");
+    assert!(
+        status_updated_after > status_updated_before,
+        "the accepted reply must keep updating"
+    );
+
+    cancel.cancel();
+    worker.await.unwrap().unwrap();
+}
+
+/// The reply gate evaluates the deterministic pseudo-actor, never the
+/// account a claimed `author_url` happens to match: that URL is
+/// sender-supplied and unverified. A `followers` target therefore
+/// drops the mention even when the sender claims the profile URL of an
+/// account that follows the author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webmention_reply_cannot_borrow_a_local_identity() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env().await else {
+        return;
+    };
+    let token = register(&env.app, "wmborrow", "wmborrow@example.com").await;
+    let follower_token = register(&env.app, "wmborrower", "wmborrower@example.com").await;
+
+    // The claimed identity follows the author.
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE username = 'wmborrow'")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/accounts/{author_id}/follow"),
+        Some(&follower_token),
+        "application/json",
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let follower_url: String =
+        sqlx::query_scalar("SELECT url FROM accounts WHERE username = 'wmborrower'")
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    let gated_id = post_status_ext(
+        &env.app,
+        &token,
+        &json!({"status": "followers-only replies", "visibility": "public", "reply_policy": "followers"}),
+    )
+    .await;
+    let gated_target = format!("{BASE}/@wmborrow/{gated_id}");
+    let tgt = gated_target.clone();
+    let claimed = follower_url.clone();
+    let (site, _) = mock_site(move |base| {
+        h_entry(
+            &format!("{base}/article"),
+            &claimed,
+            &tgt,
+            &format!("{base}/wm"),
+        )
+    })
+    .await;
+    let source = format!("{site}/article");
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/webmentions",
+        None,
+        "application/x-www-form-urlencoded",
+        format!(
+            "source={}&target={}",
+            urlenc(&source),
+            urlenc(&gated_target)
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let (cancel, worker) = start_worker(&env);
+    let db = env.state.db.clone();
+    let src = source.clone();
+    let tgt2 = gated_target.clone();
+    let recorded = wait_for(ASYNC_BUDGET, move || {
+        let db = db.clone();
+        let src = src.clone();
+        let tgt = tgt2.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT status_id FROM webmentions \
+                 WHERE source = $1 AND target = $2 AND direction = 'incoming'",
+            )
+            .bind(&src)
+            .bind(&tgt)
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+            .is_some()
+        }
+    })
+    .await;
+    assert!(recorded, "the denied mention must still reach the ledger");
+    let materialized = wait_for(Duration::from_secs(5), || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM statuses \
+             WHERE in_reply_to_id = $1 AND uri LIKE 'urn:yonder:webmention:status:%'",
+        )
+        .bind(gated_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    assert!(
+        !materialized,
+        "a claimed follower identity must not pass the gate"
+    );
+    let replies: i32 = sqlx::query_scalar("SELECT replies_count FROM statuses WHERE id = $1")
+        .bind(gated_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(replies, 0);
+    // No pseudo-actor for the sender's site either.
+    let site_host = site.trim_start_matches("http://");
+    let actor: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE domain = $1)")
+        .bind(site_host)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(!actor, "a denied sender must leave no pseudo-actor behind");
+
+    cancel.cancel();
+    worker.await.unwrap().unwrap();
+}

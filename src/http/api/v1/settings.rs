@@ -127,6 +127,8 @@ pub struct SettingsPatchSchema {
     pub can_collect: Option<String>,
     /// FEP-044f quote consent (`anyone`/`followers`/`local`/`mentioned`/`nobody`).
     pub quote_policy: Option<String>,
+    /// Reply consent (`anyone`/`followers`/`local`/`mentioned`/`nobody`).
+    pub reply_policy: Option<String>,
     /// Always expand CW'd content (`false` = show warning).
     pub cw_always_expand: Option<bool>,
     /// Hide posts in these languages from timelines.

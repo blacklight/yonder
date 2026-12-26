@@ -33,6 +33,26 @@ that disappears or stops linking tombstones the reply. The target
 author gets the normal `mention` notification; the reply's visibility
 is clamped to the target's.
 
+A **new** reply also goes through the target's reply policy — the same
+matrix as the federation gate (see
+[Reply policies](interactions.md#reply-policies)). The gate evaluates
+the deterministic pseudo-actor, never the account a claimed
+`author_url` happens to match: that URL is sender-supplied and
+unverified, so trusting it for consent would let a sender borrow a
+follower's or a mentioned account's identity (it still drives
+attribution, as before). The pseudo-actor is never dereferenced and
+follows nobody, so only an `anyone` target admits webmention replies.
+A denied mention keeps its ledger entry but materializes no reply and
+no pseudo-actor; already-accepted replies keep updating — policies are
+never retroactive.
+
+Because the gate evaluates the pseudo-actor, the normal local-author
+exemption does not apply to webmentions: an author replying to their
+own post from their own site is gated like any other sender and needs
+an `anyone` target. This is the cost of not trusting the claimed
+`author_url` — verifying site ownership (e.g. `rel="me"`) to restore
+the exemption is a possible future feature.
+
 The endpoint is advertised via `Link: <…/webmentions>; rel="webmention"`
 on every `text/*` response and a `<link rel="webmention">` element in
 the outgoing source page.

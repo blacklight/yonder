@@ -68,6 +68,10 @@ pub enum NotificationType {
     ParticipationAccepted,
     EventUpdate,
     EventReminder,
+    /// Yonder extension: a scheduled reply was dropped at publish time
+    /// because the parent post's reply policy no longer admits the
+    /// author.
+    ScheduledReplyDenied,
 }
 
 impl NotificationType {
@@ -94,6 +98,7 @@ impl NotificationType {
             Self::ParticipationAccepted => "pleroma:participation_accepted",
             Self::EventUpdate => "pleroma:event_update",
             Self::EventReminder => "pleroma:event_reminder",
+            Self::ScheduledReplyDenied => "scheduled_reply_denied",
         }
     }
 
@@ -120,6 +125,7 @@ impl NotificationType {
             "pleroma:participation_accepted" => Self::ParticipationAccepted,
             "pleroma:event_update" => Self::EventUpdate,
             "pleroma:event_reminder" => Self::EventReminder,
+            "scheduled_reply_denied" => Self::ScheduledReplyDenied,
             _ => return None,
         })
     }

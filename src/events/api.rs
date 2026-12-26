@@ -550,6 +550,7 @@ pub async fn dm_invites(
         poll: None,
         quote_id: None,
         quote_policy: None,
+        reply_policy: None,
         scheduled_at: None,
         group_id: None,
         group_audience: None,

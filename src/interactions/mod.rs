@@ -33,6 +33,7 @@ pub mod mutes;
 pub mod pins;
 pub mod quote;
 pub mod reactions;
+pub mod reply;
 pub mod vote;
 
 use serde_json::{json, Value};

@@ -291,6 +291,9 @@ const groupAudienceVisible = computed(
 const selectedQuotePolicy = computed<QuotePolicy>(
   () => d.value.quotePolicy ?? settings.settings?.quote_policy ?? "anyone",
 );
+const selectedReplyPolicy = computed<QuotePolicy>(
+  () => d.value.replyPolicy ?? settings.settings?.reply_policy ?? "anyone",
+);
 // `<option>` can't carry SVG icons — emoji glyphs stand in so the
 // choices are still visually distinguished inside the native picker.
 const VISIBILITY_OPTION_ICONS: Record<StatusVisibility, string> = {
@@ -364,6 +367,8 @@ onMounted(async () => {
         visibility: s.visibility,
         quotePolicy:
           s.yonder?.quote_policy ?? s.yonder?.effective_quote_policy ?? null,
+        replyPolicy:
+          s.yonder?.reply_policy ?? s.yonder?.effective_reply_policy ?? null,
         language: s.language,
         sensitive: s.sensitive,
         cwEnabled: Boolean(s.spoiler_text),
@@ -1038,6 +1043,7 @@ async function submit() {
         : undefined,
       quote_id: d.value.quoteId ?? undefined,
       quote_policy: isDirect.value ? undefined : selectedQuotePolicy.value,
+      reply_policy: isDirect.value ? undefined : selectedReplyPolicy.value,
       // The draft invariant already drops the channel target when the
       // visibility becomes `direct`; the `isDirect` guard also covers a
       // thread composer pinned to DM (`props.direct`), where the draft
@@ -1481,18 +1487,14 @@ async function submit() {
 
       <div class="compose__options">
         <span v-if="isDirect" class="compose__field">
-          <span class="compose__field-text">{{
-            t("compose.visibility")
-          }}</span>
+          <span class="compose__field-text">{{ t("compose.visibility") }}</span>
           <span class="compose__private">
             <FontAwesomeIcon icon="lock" />
             {{ t("compose.vis_direct") }}
           </span>
         </span>
         <label v-else class="compose__field">
-          <span class="compose__field-text">{{
-            t("compose.visibility")
-          }}</span>
+          <span class="compose__field-text">{{ t("compose.visibility") }}</span>
           <span class="compose__select">
             <select
               :value="d.visibility"
@@ -1529,6 +1531,37 @@ async function submit() {
               @change="
                 compose.update({
                   quotePolicy: ($event.target as HTMLSelectElement)
+                    .value as QuotePolicy,
+                })
+              "
+            >
+              <option
+                v-for="policy in QUOTE_POLICIES"
+                :key="policy"
+                :value="policy"
+              >
+                {{ t(`compose.quote_${policy}`) }}
+              </option>
+            </select>
+            <FontAwesomeIcon
+              icon="chevron-down"
+              class="compose__select-caret"
+            />
+          </span>
+        </label>
+        <label v-if="!isDirect" class="compose__field">
+          <span class="compose__field-text">{{
+            t("compose.replyPolicy")
+          }}</span>
+          <span class="compose__select">
+            <select
+              :value="selectedReplyPolicy"
+              :aria-label="t('compose.replyPolicy')"
+              :title="t('compose.replyPolicy')"
+              data-testid="reply-policy"
+              @change="
+                compose.update({
+                  replyPolicy: ($event.target as HTMLSelectElement)
                     .value as QuotePolicy,
                 })
               "

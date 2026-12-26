@@ -847,6 +847,8 @@ pub struct StatusCreateSchema {
     pub quote_id: Option<String>,
     /// FEP-044f quote-consent policy (yonder extension).
     pub quote_policy: Option<String>,
+    /// Reply-consent policy (yonder extension).
+    pub reply_policy: Option<String>,
     /// Future RFC-3339 time → scheduled post.
     pub scheduled_at: Option<String>,
     /// `note`/`article` — FEP-b2b8 long-form text (yonder extension).
@@ -966,6 +968,11 @@ fn params_from_json(body: &Value) -> Result<StatusParams> {
             Some(Value::String(value)) => Some(value.clone()),
             Some(_) => return Err(Error::Validation("quote_policy must be a string".into())),
         },
+        reply_policy: match body.get("reply_policy") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err(Error::Validation("reply_policy must be a string".into())),
+        },
         group_id: opt_i64(body.get("group_id"), "group_id")?,
         group_audience: body
             .get("group_audience")
@@ -1056,6 +1063,7 @@ fn params_from_pairs(pairs: &[(String, String)]) -> Result<StatusParams> {
             })
             .transpose()?,
         quote_policy: get("quote_policy").map(str::to_string),
+        reply_policy: get("reply_policy").map(str::to_string),
         group_id: get("group_id")
             .map(|s| {
                 s.parse()

@@ -57,9 +57,13 @@ pub fn invalidate_object(ap: &ApContext, status_id: i64) {
 
 /// Load the author's `actor_id` and the `username`/`followers` bits
 /// object building needs.
-async fn author_parts(ctx: &PostContext, account_id: i64) -> Result<(String, String, String)> {
+async fn author_parts(
+    ctx: &PostContext,
+    account_id: i64,
+) -> Result<(String, String, String, String)> {
     let row = sqlx::query(
-        "SELECT username, actor_id, quote_policy FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT username, actor_id, quote_policy, reply_policy FROM accounts \
+         WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(account_id)
     .fetch_optional(&ctx.db)
@@ -69,6 +73,7 @@ async fn author_parts(ctx: &PostContext, account_id: i64) -> Result<(String, Str
         row.get("username"),
         row.get("actor_id"),
         row.get("quote_policy"),
+        row.get("reply_policy"),
     ))
 }
 
@@ -366,7 +371,8 @@ async fn status_addressing(
 /// status — served verbatim by the object GET and embedded in
 /// Create/Update.
 pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value> {
-    let (_username, actor_id, account_quote_policy) = author_parts(ctx, status.account_id).await?;
+    let (_username, actor_id, account_quote_policy, account_reply_policy) =
+        author_parts(ctx, status.account_id).await?;
     let group = object_group(ctx, status.id).await?;
     // Private group posts are addressed to the community's followers
     // collection, not the author's: membership in a locked/private
@@ -600,6 +606,25 @@ pub async fn build_object(ctx: &PostContext, status: &StatusRow) -> Result<Value
         Some(&followers_uri),
         &mentioned_ids,
     );
+    // Reply consent rides the same `interactionPolicy` object —
+    // GoToSocial's `canReply` sub-policy, mapped identically to
+    // `canQuote`. Advertisement is advisory: inbound replies are gated
+    // at materialization (`interactions::reply`). Direct posts disable
+    // reply policies — their audience is the mentioned recipients, so
+    // the advertisement lists exactly them.
+    let effective_reply = posts::effective_reply_policy_for(
+        &status.visibility,
+        status.reply_policy.as_deref(),
+        &account_reply_policy,
+    );
+    doc["interactionPolicy"]["canReply"] = pubby_sdk::quotes::reply_interaction_policy(
+        pubby_sdk::quotes::QuotePolicy::from_raw(effective_reply)
+            .unwrap_or(pubby_sdk::quotes::QuotePolicy::Anyone),
+        &actor_id,
+        Some(&followers_uri),
+        &mentioned_ids,
+    )["canReply"]
+        .clone();
     // Quotes (epic 13): stamp every FEP-0449 spelling. `quote_of_id`
     // resolves through the target row; `quote_uri` covers remote
     // targets not materialized yet.
@@ -1103,7 +1128,8 @@ pub(crate) async fn delete_activity_document(
     };
     let handler = crate::activitypub::handler_for_username(ap, &username)?
         .ok_or_else(|| Error::NotFound(format!("actor {username}")))?;
-    let (_username, actor_id, _account_quote_policy) = author_parts(ctx, status.account_id).await?;
+    let (_username, actor_id, _account_quote_policy, _account_reply_policy) =
+        author_parts(ctx, status.account_id).await?;
     let group = object_group(ctx, status.id).await?;
     let addressing = status_addressing(ctx, status, &actor_id, group.as_ref()).await?;
     Ok(sync_call(move || {

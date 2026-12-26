@@ -71,6 +71,12 @@ async function setQuotePolicy(value: string) {
   notifySaved();
 }
 
+async function setReplyPolicy(value: string) {
+  if (!auth.isLoggedIn) return;
+  await settings.patch({ reply_policy: value });
+  notifySaved();
+}
+
 function quoteAuthorizationUri(value: unknown): string | null {
   if (typeof value === "string" && value) return value;
   if (value && typeof value === "object" && "id" in value) {
@@ -393,6 +399,26 @@ onMounted(async () => {
                 data-testid="quote-policy"
                 @change="
                   setQuotePolicy(($event.target as HTMLSelectElement).value)
+                "
+              >
+                <option value="anyone">{{ t("settings.quote_anyone") }}</option>
+                <option value="followers">
+                  {{ t("settings.quote_followers") }}
+                </option>
+                <option value="local">{{ t("settings.quote_local") }}</option>
+                <option value="mentioned">
+                  {{ t("settings.quote_mentioned") }}
+                </option>
+                <option value="nobody">{{ t("settings.quote_nobody") }}</option>
+              </select>
+            </label>
+            <label class="settings__row">
+              <span>{{ t("settings.replyPolicy") }}</span>
+              <select
+                :value="settings.settings.reply_policy ?? 'anyone'"
+                data-testid="reply-policy"
+                @change="
+                  setReplyPolicy(($event.target as HTMLSelectElement).value)
                 "
               >
                 <option value="anyone">{{ t("settings.quote_anyone") }}</option>

@@ -1238,4 +1238,118 @@ describe("ComposeBox", () => {
         .value,
     ).toBe("mentioned");
   });
+
+  it("uses the account default reply policy when the draft is untouched", async () => {
+    useSettingsStore().settings = { reply_policy: "followers" } as never;
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    const select = wrapper.get<HTMLSelectElement>(
+      "[data-testid='reply-policy']",
+    );
+    expect(select.element.value).toBe("followers");
+    await wrapper.get("[data-testid='compose-text']").setValue("hello");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.reply_policy).toBe("followers");
+  });
+
+  it("submits the explicitly selected reply policy", async () => {
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox);
+    await flushPromises();
+
+    await wrapper.get("[data-testid='reply-policy']").setValue("nobody");
+    await wrapper.get("[data-testid='compose-text']").setValue("hello");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.reply_policy).toBe("nobody");
+  });
+
+  it("hides and omits the reply policy for direct messages", async () => {
+    useSettingsStore().settings = { reply_policy: "local" } as never;
+    const spy = mockPost();
+    const { wrapper } = mountWith(ComposeBox, { props: { direct: true } });
+    await flushPromises();
+
+    expect(wrapper.find("[data-testid='reply-policy']").exists()).toBe(false);
+    await wrapper.get("[data-testid='compose-text']").setValue("hello dm");
+    await wrapper.get("[data-testid='post']").trigger("click");
+    await flushPromises();
+    const body = JSON.parse(
+      (spy.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(body.reply_policy).toBeUndefined();
+  });
+
+  it("prefills the stored reply policy when editing a status", async () => {
+    const status = {
+      id: "11",
+      content: "<p>edited body</p>",
+      media_attachments: [],
+      spoiler_text: "",
+      sensitive: false,
+      language: "en",
+      visibility: "public",
+      tags: [],
+      yonder: { reply_policy: "local" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify(status), { status: 200 })),
+    );
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/compose", component: ComposeBox }],
+    });
+    await router.push("/compose?edit=11");
+    await router.isReady();
+    const wrapper = mount(ComposeBox, {
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(
+      wrapper.get<HTMLSelectElement>("[data-testid='reply-policy']").element
+        .value,
+    ).toBe("local");
+  });
+
+  it("falls back to the effective reply policy when editing", async () => {
+    const status = {
+      id: "12",
+      content: "<p>edited body</p>",
+      media_attachments: [],
+      spoiler_text: "",
+      sensitive: false,
+      language: "en",
+      visibility: "public",
+      tags: [],
+      yonder: { effective_reply_policy: "mentioned" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify(status), { status: 200 })),
+    );
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: "/compose", component: ComposeBox }],
+    });
+    await router.push("/compose?edit=12");
+    await router.isReady();
+    const wrapper = mount(ComposeBox, {
+      global: { plugins: [i18n, router] },
+    });
+    await flushPromises();
+
+    expect(
+      wrapper.get<HTMLSelectElement>("[data-testid='reply-policy']").element
+        .value,
+    ).toBe("mentioned");
+  });
 });

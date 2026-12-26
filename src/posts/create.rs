@@ -58,6 +58,9 @@ pub struct StatusParams {
     /// `mentioned`/`nobody`); `None` uses the account default on create
     /// and keeps the stored value on edit.
     pub quote_policy: Option<String>,
+    /// Reply-consent policy (same vocabulary); `None` uses the account
+    /// default on create and keeps the stored value on edit.
+    pub reply_policy: Option<String>,
     /// Group/community target. Explicit API parameter; mention and
     /// reply carry-over are resolved during validation.
     pub group_id: Option<i64>,
@@ -120,6 +123,10 @@ pub struct ValidatedStatus {
     /// pre-feature behaviour.
     #[serde(default = "default_quote_policy")]
     pub quote_policy: String,
+    /// Concrete reply-consent policy stamped on the post. Scheduled
+    /// rows predating the field deserialize as `anyone`.
+    #[serde(default = "default_reply_policy")]
+    pub reply_policy: String,
     /// Resolved group/community target (`accounts.id`).
     #[serde(default)]
     pub group_id: Option<i64>,
@@ -160,6 +167,10 @@ fn default_post_type() -> String {
 }
 
 fn default_quote_policy() -> String {
+    "anyone".to_string()
+}
+
+fn default_reply_policy() -> String {
     "anyone".to_string()
 }
 
@@ -586,21 +597,30 @@ pub async fn validate(
     // The stored object type on edit — an `Event` status keeps its
     // post type (edits can't convert it to a note/article, which
     // would orphan the `events` side-table row).
-    let (existing_object_type, stored_visibility, stored_quote_policy, stored_content): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = match editing_status_id {
+    #[derive(Default, sqlx::FromRow)]
+    struct StoredEdit {
+        object_type: Option<String>,
+        visibility: Option<String>,
+        quote_policy: Option<String>,
+        reply_policy: Option<String>,
+        content: Option<String>,
+    }
+    let stored: StoredEdit = match editing_status_id {
         Some(id) => sqlx::query_as(
-            "SELECT object_type, visibility, quote_policy, content FROM statuses WHERE id = $1",
+            "SELECT object_type, visibility, quote_policy, reply_policy, content \
+             FROM statuses WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&ctx.db)
         .await?
         .unwrap_or_default(),
-        None => (None, None, None, None),
+        None => StoredEdit::default(),
     };
+    let existing_object_type = stored.object_type;
+    let stored_visibility = stored.visibility;
+    let stored_quote_policy = stored.quote_policy;
+    let stored_reply_policy = stored.reply_policy;
+    let stored_content = stored.content;
     // Mastodon accepts partial edits: an omitted `status` key keeps the
     // stored source. Parsing normalizes absence to `""`, so
     // `status_present` is the only reliable distinction from an explicit
@@ -667,6 +687,17 @@ pub async fn validate(
             None => user_settings.quote_policy.clone(),
         },
     };
+    let reply_policy = match params.reply_policy.as_deref() {
+        Some(raw) => {
+            let value = raw.trim().to_ascii_lowercase();
+            settings::validate_reply_policy(&value)?;
+            value
+        }
+        None => match editing_status_id {
+            Some(_) => stored_reply_policy.unwrap_or_else(|| user_settings.reply_policy.clone()),
+            None => user_settings.reply_policy.clone(),
+        },
+    };
     let language = match &params.language {
         Some(l) if !l.trim().is_empty() => Some(l.trim().to_string()),
         _ => Some(settings::effective_language(
@@ -722,6 +753,17 @@ pub async fn validate(
     if let Some(parent_id) = effective_parent {
         match super::load(&ctx.db, parent_id).await? {
             Some(parent) if super::can_see(&ctx.db, &parent, Some(auth.account_id)).await? => {
+                // A supplied parent is this server's own authority for
+                // local posts — enforce the reply policy synchronously
+                // at creation. Edits are never re-gated, even when a
+                // client resupplies `in_reply_to_id` (the value is not
+                // applied): the reply was accepted under this parent,
+                // and its author may always edit their own content —
+                // policies are never retroactive.
+                if params.in_reply_to_id.is_some() && editing_status_id.is_none() {
+                    crate::interactions::reply::ensure_c2s_policy(ctx, auth.account_id, &parent)
+                        .await?;
+                }
                 let pin = match parent.visibility.as_str() {
                     "direct" if visibility != "direct" => Some(("direct", "direct")),
                     "local" if !matches!(visibility.as_str(), "local" | "direct") => {
@@ -1217,6 +1259,7 @@ pub async fn validate(
         poll: params.poll.clone(),
         quote_of_id,
         quote_policy,
+        reply_policy,
         group_id,
         group_audience,
         group_object_type,
@@ -1368,6 +1411,7 @@ fn fingerprint(validated: &ValidatedStatus, scheduled: bool) -> String {
         "poll": validated.poll,
         "quote_of_id": validated.quote_of_id,
         "quote_policy": validated.quote_policy,
+        "reply_policy": validated.reply_policy,
         "group_id": validated.group_id,
         "group_audience": validated.group_audience,
         "post_type": validated.post_type,
@@ -1576,10 +1620,10 @@ pub async fn insert_status_tx(
         "INSERT INTO statuses (account_id, content, content_html, content_type, language, \
              visibility, spoiler_text, sensitive, local, in_reply_to_id, \
              in_reply_to_account_id, scheduled_deletion_at, quote_of_id, \
-             quote_policy, object_type, title, summary, cover_media_id) \
+             quote_policy, reply_policy, object_type, title, summary, cover_media_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true,$9,$10, \
                  CASE WHEN $11::int > 0 THEN now() + $11::int * interval '1 day' ELSE NULL END, $12, \
-                 $13,$14,$15,$16,$17) \
+                 $13,$14,$15,$16,$17,$18) \
          RETURNING id",
     )
     .bind(account_id)
@@ -1595,6 +1639,7 @@ pub async fn insert_status_tx(
     .bind(scheduled_deletion_days)
     .bind(v.quote_of_id)
     .bind(&v.quote_policy)
+    .bind(&v.reply_policy)
     .bind(object_type)
     .bind(if titled { v.title.as_deref() } else { None })
     .bind(if article { v.summary.as_deref() } else { None })
@@ -2195,7 +2240,7 @@ pub async fn edit_status(
         "UPDATE statuses SET content = $2, content_html = $3, content_type = $4, \
              language = $5, sensitive = $6, spoiler_text = $7, visibility = $8, \
              object_type = $9, title = $10, summary = $11, cover_media_id = $12, \
-             quote_policy = $13, edited_at = now(), updated_at = now() WHERE id = $1",
+             quote_policy = $13, reply_policy = $14, edited_at = now(), updated_at = now() WHERE id = $1",
     )
     .bind(status_id)
     .bind(&validated.status)
@@ -2222,6 +2267,7 @@ pub async fn edit_status(
         None
     })
     .bind(&validated.quote_policy)
+    .bind(&validated.reply_policy)
     .execute(&mut *tx)
     .await?;
     // Re-sync group targeting. Omitting targeting input preserves the

@@ -59,6 +59,7 @@
     "groupPosting": "الإعدادات الافتراضية للنشر",
     "visibility": "الرؤية الافتراضية للمنشورات",
     "quotePolicy": "سياسة الاقتباس الافتراضية",
+    "replyPolicy": "سياسة الردود الافتراضية",
     "quoteAuthorizations": "الاقتباسات المعتمدة",
     "quoteAuthorizationsHint": "منشورات الاقتباس التي وافقت عليها. يؤدي إلغاء الموافقة إلى إزالة التفويض وإشعار الخادم المقتبِس.",
     "quoteAuthorizationPost": "منشور الاقتباس",
@@ -678,6 +679,7 @@
     },
     "quoteUnavailable": "المنشور المقتبس غير متاح",
     "quoteNotAllowed": "لا يسمح كاتب المنشور بالاقتباس منه",
+    "replyNotAllowed": "لا يسمح كاتب المنشور بالرد عليه",
     "vote": "تصويت",
     "pollVotes": "{count} أصوات | {count} صوت | {count} صوتان | {count} أصوات | {count} صوتًا | {count} صوت",
     "pollClosed": "مغلق",
@@ -762,6 +764,7 @@
     "detect": "اكتشاف",
     "visibility": "الرؤية",
     "quotePolicy": "من يمكنه الاقتباس",
+    "replyPolicy": "من يمكنه الرد",
     "quote_anyone": "أي شخص",
     "quote_followers": "المتابِعون",
     "quote_local": "الأشخاص على هذا الخادم",
@@ -1302,7 +1305,8 @@
       "pleroma_participation_request": "طلب {name} الانضمام إلى فعاليتك",
       "pleroma_participation_accepted": "ردّ {name} على دعوة فعاليتك",
       "pleroma_event_update": "تم تحديث فعالية {name}",
-      "pleroma_event_reminder": "تذكير: فعالية {name} تقترب"
+      "pleroma_event_reminder": "تذكير: فعالية {name} تقترب",
+      "scheduled_reply_denied": "لم تُنشر ردك المجدول — سياسة الردود على المنشور الأصلي لم تعد تسمح لك"
     },
     "accept": "قبول",
     "reject": "رفض",

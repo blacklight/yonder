@@ -59,6 +59,7 @@
     "groupPosting": "Standardeinstellungen fürs Posten",
     "visibility": "Standard-Sichtbarkeit von Beiträgen",
     "quotePolicy": "Standard-Zitatrichtlinie",
+    "replyPolicy": "Standard-Antwortrichtlinie",
     "quoteAuthorizations": "Genehmigte Zitate",
     "quoteAuthorizationsHint": "Zitatbeiträge, die du genehmigt hast. Das Widerrufen einer Genehmigung entfernt die Autorisierung und benachrichtigt den zitierenden Server.",
     "quoteAuthorizationPost": "Zitatbeitrag",
@@ -678,6 +679,7 @@
     },
     "quoteUnavailable": "Zitierter Beitrag nicht verfügbar",
     "quoteNotAllowed": "Der Autor erlaubt keine Zitate dieses Beitrags",
+    "replyNotAllowed": "Der Autor erlaubt keine Antworten auf diesen Beitrag",
     "vote": "Abstimmen",
     "pollVotes": "{count} Stimmen",
     "pollClosed": "Geschlossen",
@@ -762,6 +764,7 @@
     "detect": "Erkennen",
     "visibility": "Sichtbarkeit",
     "quotePolicy": "Wer kann zitieren",
+    "replyPolicy": "Wer kann antworten",
     "quote_anyone": "Alle",
     "quote_followers": "Follower",
     "quote_local": "Personen auf diesem Server",
@@ -1302,7 +1305,8 @@
       "pleroma_participation_request": "{name} möchte deiner Veranstaltung beitreten",
       "pleroma_participation_accepted": "{name} hat auf deine Veranstaltungs-Einladung geantwortet",
       "pleroma_event_update": "{name}s Veranstaltung wurde aktualisiert",
-      "pleroma_event_reminder": "Erinnerung: {name}s Veranstaltung steht bevor"
+      "pleroma_event_reminder": "Erinnerung: {name}s Veranstaltung steht bevor",
+      "scheduled_reply_denied": "Deine geplante Antwort wurde nicht veröffentlicht — die Antwortrichtlinie des Originalbeitrags lässt dich nicht mehr zu"
     },
     "accept": "Annehmen",
     "reject": "Ablehnen",

@@ -48,6 +48,25 @@ function quoteClicked() {
   emit("quote", props.status);
 }
 
+// The backend resolves reply eligibility viewer-side via the
+// GoToSocial-shaped `interaction_policy.can_reply` block. `["public"]`
+// allows (the author's own post arrives as `public` too); `["author"]`
+// denies. Same UX as the quote button: grayed but clickable, the click
+// explains. Absent (remote posts, policy not parsed) stays actionable.
+const replyBlocked = computed(
+  () =>
+    props.status.interaction_policy?.can_reply.automatic_approval.includes(
+      "public",
+    ) === false,
+);
+function replyClicked() {
+  if (replyBlocked.value) {
+    actionError.value = t("status.replyNotAllowed");
+    return;
+  }
+  emit("reply", props.status);
+}
+
 onMounted(() => {
   // Every card shares the store's single instance fetch; the flag
   // decides whether bookmarking is direct or opens the save sheet.
@@ -169,10 +188,12 @@ async function vote(direction: 1 | -1) {
       <button
         type="button"
         class="status-footer__btn"
+        :class="{ 'status-footer__btn--blocked': replyBlocked }"
+        :aria-disabled="replyBlocked"
         :aria-label="t('status.reply')"
         :disabled="!auth.isLoggedIn"
         data-testid="reply"
-        @click="emit('reply', status)"
+        @click="replyClicked"
       >
         <FontAwesomeIcon icon="reply" />
         <span class="status-footer__count">{{ status.replies_count }}</span>

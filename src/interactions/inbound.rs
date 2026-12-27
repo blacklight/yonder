@@ -505,6 +505,9 @@ async fn undo_react_inbound(core: &ApCore, activity: &Activity, inner: &Value) -
 /// (future consent-gating reads it); no quote is withheld today.
 async fn accept_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDisposition> {
     if let Some(object) = follow_response_object(core, raw).await? {
+        if settle_relay_follow(core, &object, raw, true).await? {
+            return Ok(ActivityDisposition::Handled);
+        }
         if let Some(remote_actor) = follow_response_remote_actor(raw, &object) {
             settle_outbound_follow(core, &object, &remote_actor, true).await?;
             if let Err(e) = follow_accept_backfill(core, &object).await {
@@ -597,12 +600,61 @@ async fn accept_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDispositio
 
 async fn reject_inbound(core: &ApCore, raw: &Value) -> Result<ActivityDisposition> {
     if let Some(object) = follow_response_object(core, raw).await? {
+        if settle_relay_follow(core, &object, raw, false).await? {
+            return Ok(ActivityDisposition::Handled);
+        }
         if let Some(remote_actor) = follow_response_remote_actor(raw, &object) {
             settle_outbound_follow(core, &object, &remote_actor, false).await?;
         }
         return Ok(ActivityDisposition::Handled);
     }
     Ok(ActivityDisposition::PassThrough)
+}
+
+/// FEP-ae0c: settle the relay subscription an `Accept`/`Reject` answers
+/// — the referenced or embedded `Follow` matches a
+/// `relays.follow_activity_id` we sent from the instance actor. The
+/// responding actor must share the relay inbox's authority, so a
+/// third party cannot cancel or confirm someone else's subscription by
+/// naming the Follow URI. `true` when the response was consumed here.
+async fn settle_relay_follow(
+    core: &ApCore,
+    object: &Value,
+    raw: &Value,
+    accepted: bool,
+) -> Result<bool> {
+    let Some(follow_id) = object.get("id").and_then(|v| v.as_str()) else {
+        return Ok(false);
+    };
+    let Some((inbox_url,)): Option<(String,)> = sqlx::query_as(
+        "SELECT inbox_url FROM relays WHERE follow_activity_id = $1 AND state = 'requested'",
+    )
+    .bind(follow_id)
+    .fetch_optional(&core.db)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let responder = object_uri(raw.get("actor")).unwrap_or_default();
+    if !same_authority(&responder, &inbox_url) {
+        tracing::warn!(
+            follow = %follow_id,
+            responder = %responder,
+            "relay follow response from a mismatched authority; ignoring"
+        );
+        return Ok(false);
+    }
+    let state = if accepted { "accepted" } else { "rejected" };
+    sqlx::query(
+        "UPDATE relays SET state = $2, updated_at = now() \
+         WHERE follow_activity_id = $1 AND state = 'requested'",
+    )
+    .bind(follow_id)
+    .bind(state)
+    .execute(&core.db)
+    .await?;
+    tracing::info!(relay = %inbox_url, state, "relay subscription settled");
+    Ok(true)
 }
 
 /// The `Follow` an `Accept`/`Reject` answers — either embedded in

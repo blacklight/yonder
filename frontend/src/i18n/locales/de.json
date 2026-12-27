@@ -1007,7 +1007,7 @@
       "publicKey": "Öffentlicher Schlüssel"
     },
     "relays": {
-      "hint": "Relays starten als ausstehend — autorisiere eines, damit es öffentliche Beiträge erhält. Es gibt keinen automatischen Handshake.",
+      "hint": "Relays starten als ausstehend — die Autorisierung sendet ein Follow an das Relay; sein Accept aktiviert den Versand öffentlicher Beiträge.",
       "inboxUrl": "Inbox-URL",
       "add": "Relay hinzufügen",
       "empty": "Keine Relays.",
@@ -1016,7 +1016,9 @@
       "confirmRemove": "Relay {url} entfernen?",
       "states": {
         "pending": "Ausstehend",
-        "accepted": "Akzeptiert"
+        "requested": "Angefragt",
+        "accepted": "Akzeptiert",
+        "rejected": "Abgelehnt"
       }
     },
     "domainBlocks": {

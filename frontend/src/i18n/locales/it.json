@@ -1007,7 +1007,7 @@
       "publicKey": "Chiave pubblica"
     },
     "relays": {
-      "hint": "I relay partono in sospeso — autorizzane uno per ricevere i post pubblici dell'istanza. Nessuna stretta di mano automatica.",
+      "hint": "I relay partono in sospeso — l'autorizzazione invia un Follow al relay; il suo Accept abilita l'invio dei post pubblici dell'istanza.",
       "inboxUrl": "URL inbox",
       "add": "Aggiungi relay",
       "empty": "Nessun relay.",
@@ -1016,7 +1016,9 @@
       "confirmRemove": "Rimuovere il relay {url}?",
       "states": {
         "pending": "In sospeso",
-        "accepted": "Accettato"
+        "requested": "Richiesto",
+        "accepted": "Accettato",
+        "rejected": "Rifiutato"
       }
     },
     "domainBlocks": {

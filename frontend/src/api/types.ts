@@ -1237,8 +1237,9 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * `POST /api/v1/admin/relays/{id}/authorize` — manual accept:
-     *     `pending` → `accepted`; fan-out starts.
+     * `POST /api/v1/admin/relays/{id}/authorize` — send the Follow
+     *     handshake: `pending` → `requested`; the relay's `Accept` moves it
+     *     to `accepted` and fan-out starts.
      */
     post: operations["authorize"];
     delete?: never;
@@ -8341,7 +8342,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description The accepted relay */
+      /** @description The requested relay */
       200: {
         headers: {
           [name: string]: unknown;
@@ -8357,7 +8358,7 @@ export interface operations {
           "application/json": components["schemas"]["ErrorBody"];
         };
       };
-      /** @description Relay not pending */
+      /** @description Relay not pending, or federation disabled */
       422: {
         headers: {
           [name: string]: unknown;

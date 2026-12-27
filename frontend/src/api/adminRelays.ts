@@ -1,15 +1,16 @@
 import { request } from "./client";
 
 /**
- * `Admin::Relay` — manual-accept federation relay (epic 22). Yonder
- * deliberately skips Mastodon's Follow/Accept handshake: new relays
- * start `pending`, an admin authorizes them, and only `accepted`
- * relays receive public-post fan-out.
+ * `Admin::Relay` — federation relay (epic 22, FEP-ae0c). New relays
+ * start `pending`; authorizing sends the Follow handshake from the
+ * instance actor and moves the relay to `requested`. The relay's
+ * `Accept` moves it to `accepted` (public-post fan-out starts), its
+ * `Reject` to `rejected`.
  */
 export interface AdminRelay {
   id: string;
   inbox_url: string;
-  state: "pending" | "accepted" | string;
+  state: "pending" | "requested" | "accepted" | "rejected" | string;
   created_at: string;
   updated_at: string;
 }

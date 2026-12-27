@@ -20,14 +20,18 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 use yonder::{
+    activitypub,
     admin::email::{EmailSendJob, EmailTransport},
     config::{Config, RateLimit},
     http::{build_router, AppState},
-    jobs::{JobContext, JobHandler},
+    jobs::{queue, JobContext, JobHandler, JobKind},
     moderation::audit,
 };
 
 use crate::harness;
+
+use pubby_sdk::ActivityPubStorage;
+use redis::AsyncCommands;
 
 const BASE: &str = "http://127.0.0.1:4000";
 
@@ -64,7 +68,21 @@ async fn test_env(mut config: Config) -> Option<Env> {
     // recording transport stands in for SMTP.
     config.email.smtp_host = Some("smtp.test".into());
 
-    let state = Arc::new(AppState::new(config, pool, redis_handle));
+    let mut state = AppState::new(config, pool, redis_handle);
+    // The relay handshake (FEP-ae0c) needs the federation context —
+    // the instance actor signs the Follow and receives the relay's
+    // Accept on the shared inbox.
+    let ap = activitypub::build(
+        state.config().as_ref(),
+        &state.db,
+        &state.redis,
+        &state.dispatcher,
+        &state.bus,
+    )
+    .await
+    .unwrap();
+    state.ap = Some(ap);
+    let state = Arc::new(state);
     Some(Env {
         app: build_router(state.clone()),
         state,
@@ -665,6 +683,107 @@ async fn audit_log_rejects_bad_filters_and_escapes_prefix() {
 // Relays
 // ---------------------------------------------------------------------------
 
+/// A seeded remote actor with an RSA key in `actor_cache`, so its
+/// signed inbound activities verify at the inbox edge.
+struct RelaySigner {
+    actor_id: String,
+    key_id: String,
+    private_key: rsa::RsaPrivateKey,
+}
+
+async fn seed_relay_actor(db: &sqlx::PgPool) -> RelaySigner {
+    seed_signed_actor(db, "https://relay.example/actor").await
+}
+
+async fn seed_signed_actor(db: &sqlx::PgPool, actor_id: &str) -> RelaySigner {
+    let key_id = format!("{actor_id}#main-key");
+    let (private_key, public_key) = pubby_sdk::crypto::generate_rsa_keypair(2048).unwrap();
+    let pem = pubby_sdk::crypto::export_public_key_pem(&public_key).unwrap();
+    let inbox = format!("{}/inbox", actor_id.trim_end_matches("/actor"));
+    sqlx::query(
+        "INSERT INTO actor_cache (actor_id, actor_data, fetched_at) VALUES ($1, $2, now()) \
+         ON CONFLICT (actor_id) DO UPDATE SET actor_data = EXCLUDED.actor_data, \
+         fetched_at = EXCLUDED.fetched_at",
+    )
+    .bind(actor_id)
+    .bind(json!({
+        "id": actor_id,
+        "type": "Application",
+        "preferredUsername": "relay",
+        "inbox": inbox,
+        "publicKey": {"id": key_id, "owner": actor_id, "publicKeyPem": pem},
+    }))
+    .execute(db)
+    .await
+    .unwrap();
+    RelaySigner {
+        actor_id: actor_id.to_string(),
+        key_id,
+        private_key,
+    }
+}
+
+/// POST `body` to the AP router signed like a real relay delivery.
+async fn post_signed_ap(
+    app: &Router,
+    signer: &RelaySigner,
+    path: &str,
+    body: Vec<u8>,
+) -> axum::response::Response {
+    let headers = pubby_sdk::crypto::sign_request(
+        &signer.private_key,
+        &signer.key_id,
+        "POST",
+        &format!("{BASE}{path}"),
+        Some(&body),
+        &pubby_sdk::crypto::signatures::SignOptions {
+            headers: std::collections::HashMap::new(),
+            signed_headers: None,
+        },
+    )
+    .unwrap();
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/activity+json");
+    for (k, v) in &headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    app.clone()
+        .oneshot(builder.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Drain the `federation` queue and run every `FederationIncoming` job
+/// inline — the worker isn't started in tests. With
+/// `include_deliveries`, `FederationDelivery` jobs run too — only for
+/// inboxes that actually resolve (a loopback capture server); the
+/// default relay host in these tests is intentionally non-existent.
+async fn run_pending_federation_jobs(env: &Env, include_deliveries: bool) {
+    let key = env.state.redis.key("queue:federation");
+    let mut conn = env.state.redis.conn().await.unwrap();
+    let reply: redis::streams::StreamRangeReply = conn.xrange(&key, "-", "+").await.unwrap();
+    for entry in reply.ids {
+        if let Some(v) = entry.map.get("job") {
+            let body: String = redis::from_redis_value(v).unwrap();
+            let envelope = queue::decode(&body).unwrap();
+            if envelope.kind == JobKind::FederationIncoming {
+                activitypub::incoming::FederationIncomingJob::new(env.state.ap.clone().unwrap())
+                    .run(&job_ctx(env), &envelope.payload)
+                    .await
+                    .unwrap();
+            } else if include_deliveries && envelope.kind == JobKind::FederationDelivery {
+                activitypub::delivery::FederationDeliveryJob::new(env.state.ap.clone().unwrap())
+                    .run(&job_ctx(env), &envelope.payload)
+                    .await
+                    .unwrap();
+            }
+        }
+        let _: i64 = conn.xdel(&key, &[entry.id]).await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_lifecycle() {
     let _permit = harness::acquire().await;
@@ -709,7 +828,7 @@ async fn relay_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Authorize → accepted.
+    // Authorize sends the FEP-ae0c Follow handshake → requested.
     let (status, _, body) = request(
         &env.app,
         "POST",
@@ -719,9 +838,17 @@ async fn relay_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], "accepted");
-    // Re-authorize → 422.
-    let (status, _, _) = request(
+    assert_eq!(body["state"], "requested");
+    let (follow_uri,): (String,) =
+        sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
+            .bind(relay_id.parse::<i64>().unwrap())
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    // Re-authorize re-sends the handshake with a fresh Follow URI —
+    // the relay may have missed the first one.
+    let (status, _, body) = request(
         &env.app,
         "POST",
         &format!("/api/v1/admin/relays/{relay_id}/authorize"),
@@ -729,7 +856,68 @@ async fn relay_lifecycle() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "requested");
+    let (retried_uri,): (String,) =
+        sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
+            .bind(relay_id.parse::<i64>().unwrap())
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_ne!(retried_uri, follow_uri, "each attempt gets a fresh URI");
+
+    // The handshake stored the Follow and queued its delivery to the
+    // relay inbox.
+    let follow: Value = sqlx::query_scalar("SELECT object FROM activities WHERE activity_id = $1")
+        .bind(&retried_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let follow_uri = retried_uri;
+    assert_eq!(follow["type"], "Follow");
+    assert_eq!(
+        follow["object"],
+        "https://www.w3.org/ns/activitystreams#Public"
+    );
+    let follow_actor = follow["actor"].as_str().unwrap().to_string();
+    // Both handshake attempts queued their delivery to the relay
+    // inbox; the retried Follow is queued exactly once.
+    let queued: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deliveries d JOIN activities a ON a.id = d.activity_id \
+         WHERE d.inbox_url = 'https://relay.example/inbox' AND a.activity_id = $1",
+    )
+    .bind(&follow_uri)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+
+    // The relay's Accept (by Follow URI, signed by the relay actor)
+    // settles the subscription → accepted.
+    let relay = seed_relay_actor(&env.state.db).await;
+    let accept = json!({
+        "type": "Accept",
+        "id": "https://relay.example/activities/accept-1",
+        "actor": relay.actor_id,
+        "object": follow_uri,
+        "to": [follow_actor],
+    });
+    let resp = post_signed_ap(
+        &env.app,
+        &relay,
+        "/ap/inbox",
+        serde_json::to_vec(&accept).unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    // The inbox enqueues the processing job — run it inline.
+    run_pending_federation_jobs(&env, false).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "accepted");
 
     // List shows the relay.
     let (_, _, body) = request(&env.app, "GET", "/api/v1/admin/relays", Some(&admin), None).await;
@@ -739,7 +927,8 @@ async fn relay_lifecycle() {
     let (status, _, _) = request(&env.app, "GET", "/api/v1/admin/relays", Some(&mod_), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Delete.
+    // Delete — an Undo(Follow) is enqueued best-effort for the
+    // accepted subscription.
     let (status, _, _) = request(
         &env.app,
         "DELETE",
@@ -754,13 +943,473 @@ async fn relay_lifecycle() {
         .await
         .unwrap();
     assert_eq!(remaining, 0);
+    let undo: Option<Value> = sqlx::query_scalar(
+        "SELECT a.object FROM deliveries d JOIN activities a ON a.id = d.activity_id \
+         WHERE d.inbox_url = 'https://relay.example/inbox' AND a.type = 'Undo'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let undo = undo.expect("Undo(Follow) enqueued");
+    assert_eq!(undo["type"], "Undo");
+    assert_eq!(undo["object"]["id"], follow_uri);
 
-    // Lifecycle wrote three audit rows.
+    // Lifecycle wrote four audit rows: create + two authorize attempts
+    // + remove.
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'relay.%'")
         .fetch_one(&env.state.db)
         .await
         .unwrap();
-    assert_eq!(n, 3);
+    assert_eq!(n, 4);
+}
+
+/// A signed `Reject` from the relay settles the subscription to
+/// `rejected`; an `Accept`/`Reject` from a different authority is
+/// ignored; a rejected relay can be re-authorized (fresh Follow URI)
+/// and removed without an Undo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_reject_and_forged_response() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let admin = register(&env.app, "admin", "admin@x.test").await;
+    make_role(&env, "admin", "admin").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/relays",
+        Some(&admin),
+        Some(json!({"inbox_url": "https://relay.example/inbox"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let relay_id = body["id"].as_str().unwrap().to_string();
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/admin/relays/{relay_id}/authorize"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (follow_uri,): (String,) =
+        sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
+            .bind(relay_id.parse::<i64>().unwrap())
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    let relay = seed_relay_actor(&env.state.db).await;
+    // A different host answers the Follow by URI: the HTTP signature
+    // verifies, but the responder does not share the relay inbox's
+    // authority — the settlement must be ignored.
+    let forger = seed_signed_actor(&env.state.db, "https://forger.example/actor").await;
+    let forged = json!({
+        "type": "Accept",
+        "id": "https://forger.example/activities/accept-1",
+        "actor": forger.actor_id,
+        "object": follow_uri,
+    });
+    let resp = post_signed_ap(
+        &env.app,
+        &forger,
+        "/ap/inbox",
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    run_pending_federation_jobs(&env, false).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "requested", "a forged Accept must not settle");
+
+    // The real relay's Reject settles → rejected.
+    let reject = json!({
+        "type": "Reject",
+        "id": "https://relay.example/activities/reject-1",
+        "actor": relay.actor_id,
+        "object": follow_uri,
+    });
+    let resp = post_signed_ap(
+        &env.app,
+        &relay,
+        "/ap/inbox",
+        serde_json::to_vec(&reject).unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    run_pending_federation_jobs(&env, false).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "rejected");
+
+    // Re-authorize from `rejected` retries the handshake with a fresh
+    // Follow URI.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/admin/relays/{relay_id}/authorize"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (retried_uri,): (String,) =
+        sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
+            .bind(relay_id.parse::<i64>().unwrap())
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_ne!(retried_uri, follow_uri);
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "requested");
+
+    // Removing a re-authorized (requested) relay sends the Undo for
+    // the Follow now in flight — the retried one, not the refused one.
+    let (status, _, _) = request(
+        &env.app,
+        "DELETE",
+        &format!("/api/v1/admin/relays/{relay_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let undo: Option<Value> = sqlx::query_scalar(
+        "SELECT a.object FROM deliveries d JOIN activities a ON a.id = d.activity_id \
+         WHERE d.inbox_url = 'https://relay.example/inbox' AND a.type = 'Undo'",
+    )
+    .fetch_optional(&env.state.db)
+    .await
+    .unwrap();
+    let undo = undo.expect("Undo(Follow) enqueued for the re-authorized relay");
+    assert_eq!(undo["object"]["id"], retried_uri);
+
+    // create + authorize + authorize + remove.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'relay.%'")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+}
+
+/// A loopback inbox that records every POSTed (path, activity document)
+/// — stands in for the relay, so delivery jobs can run inline.
+async fn serve_relay_inbox() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let store = captured.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let store = store.clone();
+        async move {
+            if let Ok(doc) = serde_json::from_slice::<Value>(&body) {
+                store.lock().await.push((uri.path().to_string(), doc));
+            }
+            StatusCode::ACCEPTED
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, captured)
+}
+
+/// The full delivery path against a real (loopback) relay inbox: the
+/// Follow POST is unsigned (not a relayable type, relay not accepted
+/// yet), a relayed public `Create` carries a verifying LD-Signature,
+/// an `Announce` stays unsigned, and a forwarded remote activity is
+/// not signed with the local key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_ld_signature_delivery() {
+    let _permit = harness::acquire().await;
+    let mut config = Config::default();
+    // The loopback relay inbox is a private target.
+    config.federation.allow_private_targets = true;
+    let Some(env) = test_env(config).await else {
+        return;
+    };
+    let admin = register(&env.app, "admin", "admin@x.test").await;
+    make_role(&env, "admin", "admin").await;
+    let alice = register(&env.app, "alice", "alice@x.test").await;
+
+    let (relay_base, captured) = serve_relay_inbox().await;
+    let inbox_url = format!("{relay_base}/inbox");
+    let relay_id: i64 =
+        sqlx::query_scalar("INSERT INTO relays (inbox_url) VALUES ($1) RETURNING id")
+            .bind(&inbox_url)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+
+    // Authorize sends the Follow; its delivery POSTs unsigned — the
+    // relay is not `accepted` yet, and `Follow` is not relayable.
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/admin/relays/{relay_id}/authorize"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (follow_uri,): (String,) =
+        sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
+            .bind(relay_id)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    run_pending_federation_jobs(&env, true).await;
+    let follow_post = captured
+        .lock()
+        .await
+        .iter()
+        .find(|(path, d)| path == "/inbox" && d["type"] == "Follow")
+        .map(|(_, d)| d.clone());
+    let follow_post = follow_post.expect("Follow delivered to the relay inbox");
+    assert_eq!(follow_post["id"], follow_uri);
+    assert!(
+        follow_post.get("signature").is_none(),
+        "the handshake Follow is not LD-signed: {follow_post}"
+    );
+
+    // The relay's Accept settles → accepted. The relay actor lives on
+    // the inbox's own (loopback) origin — the authority check requires
+    // the responder to share the relay inbox's host.
+    let relay = seed_signed_actor(&env.state.db, &format!("{relay_base}/actor")).await;
+    let accept = json!({
+        "type": "Accept",
+        "id": format!("{relay_base}/activities/accept-1"),
+        "actor": relay.actor_id,
+        "object": follow_uri,
+    });
+    let resp = post_signed_ap(
+        &env.app,
+        &relay,
+        "/ap/inbox",
+        serde_json::to_vec(&accept).unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    run_pending_federation_jobs(&env, false).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "accepted");
+
+    // A public post fans out to the relay with an LD-Signature by the
+    // instance actor, verifiable against its advertised key. Relay
+    // fan-out rides the first per-inbox delivery call, so alice needs
+    // a remote follower behind the same capture server.
+    let follower_actor = format!("{relay_base}/users/follower");
+    env.state
+        .ap
+        .as_ref()
+        .unwrap()
+        .core
+        .storage
+        .cache_remote_actor(
+            &follower_actor,
+            &json!({
+                "id": follower_actor,
+                "type": "Person",
+                "preferredUsername": "follower",
+                "inbox": format!("{relay_base}/follower-inbox"),
+            }),
+            None,
+        )
+        .unwrap();
+    let (follower_id, alice_id): (i64, i64) = sqlx::query_as(
+        "SELECT \
+             (SELECT id FROM accounts WHERE actor_id = $1), \
+             (SELECT id FROM accounts WHERE username = 'alice' AND domain IS NULL)",
+    )
+    .bind(&follower_actor)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO follows (account_id, target_account_id, inbox, actor_data) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(follower_id)
+    .bind(alice_id)
+    .bind(format!("{relay_base}/follower-inbox"))
+    .bind(json!({
+        "id": follower_actor,
+        "inbox": format!("{relay_base}/follower-inbox"),
+    }))
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/statuses",
+        Some(&alice),
+        Some(json!({"status": "hello relay", "visibility": "public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    run_pending_federation_jobs(&env, true).await;
+    // The relayed Create is signed by its author (the delivering local
+    // actor), so the relay can attribute the content — the instance
+    // actor only signs its own handshake activities.
+    let alice_actor_id: String = sqlx::query_scalar(
+        "SELECT actor_id FROM accounts WHERE username = 'alice' AND domain IS NULL",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let alice_key_id = format!("{alice_actor_id}#main-key");
+    let create = captured
+        .lock()
+        .await
+        .iter()
+        .find(|(path, d)| path == "/inbox" && d["type"] == "Create")
+        .map(|(_, d)| d.clone())
+        .expect("relayed Create delivered");
+    assert_eq!(create["signature"]["type"], "RsaSignature2017");
+    assert_eq!(create["signature"]["creator"], alice_key_id);
+    let pem: String = sqlx::query_scalar(
+        "SELECT public_key FROM accounts WHERE username = 'alice' AND domain IS NULL",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let alice_doc = json!({
+        "id": alice_actor_id,
+        "publicKey": {
+            "id": alice_key_id,
+            "owner": alice_actor_id,
+            "publicKeyPem": pem,
+        },
+    });
+    let loader = pubby_sdk::jsonld::ContextLoader::new(pubby_sdk::http::HttpClient::new(
+        std::time::Duration::from_secs(15),
+    ));
+    pubby_sdk::crypto::proofs::verify_ld_signature(
+        &create,
+        &alice_actor_id,
+        &|_| Some(alice_doc.clone()),
+        &loader,
+    )
+    .unwrap_or_else(|e| panic!("relayed Create LD-Signature does not verify: {e}"));
+
+    // A boost fans out an `Announce` — not a relayable type, so it
+    // stays unsigned even though the relay is accepted.
+    let status_id = body["id"].as_str().unwrap().to_string();
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/statuses/{status_id}/reblog"),
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    run_pending_federation_jobs(&env, true).await;
+    let announce = captured
+        .lock()
+        .await
+        .iter()
+        .find(|(path, d)| path == "/inbox" && d["type"] == "Announce")
+        .map(|(_, d)| d.clone())
+        .expect("relayed Announce delivered");
+    assert!(
+        announce.get("signature").is_none(),
+        "non-relayable types are not LD-signed: {announce}"
+    );
+
+    // A forwarded remote activity (ledger signer ≠ payload author)
+    // must not carry the local forwarder's LD-Signature: the relay
+    // would reject it for a creator/author mismatch.
+    let remote_create = json!({
+        "@context": "https://www.w3.org/ns/activitystreams",
+        "id": "https://remote.example/activities/create-1",
+        "type": "Create",
+        "actor": "https://remote.example/actor",
+        "object": {
+            "id": "https://remote.example/objects/1",
+            "type": "Note",
+            "attributedTo": "https://remote.example/actor",
+            "content": "remote note",
+        },
+        "to": ["https://www.w3.org/ns/activitystreams#Public"],
+    });
+    let remote_activity_id: i64 = sqlx::query_scalar(
+        "INSERT INTO activities (activity_id, actor_id, local, object, type) \
+         VALUES ($1, $2, FALSE, $3, 'Create') RETURNING id",
+    )
+    .bind("https://remote.example/activities/create-1")
+    .bind("https://remote.example/actor")
+    .bind(&remote_create)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let alice_actor_id: String = sqlx::query_scalar(
+        "SELECT actor_id FROM accounts WHERE username = 'alice' AND domain IS NULL",
+    )
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    // A direct SQL insert bypasses the enqueue — queue the delivery job
+    // the way `enqueue_one` does, so the inline drain picks it up.
+    let (delivery_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO deliveries (activity_id, inbox_url, next_attempt_at, signer_actor_id) \
+         VALUES ($1, $2, now(), $3) RETURNING id",
+    )
+    .bind(remote_activity_id)
+    .bind(&inbox_url)
+    .bind(&alice_actor_id)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    env.state
+        .ap
+        .as_ref()
+        .unwrap()
+        .core
+        .dispatcher
+        .enqueue(
+            yonder::jobs::JobKind::FederationDelivery,
+            json!({
+                "delivery_id": delivery_id,
+                "activity_id": "https://remote.example/activities/create-1",
+                "inbox_url": inbox_url,
+            }),
+        )
+        .await
+        .unwrap();
+    let before = captured.lock().await.len();
+    run_pending_federation_jobs(&env, true).await;
+    let forwarded = captured
+        .lock()
+        .await
+        .iter()
+        .find(|(path, d)| {
+            path == "/inbox" && d["id"] == "https://remote.example/activities/create-1"
+        })
+        .map(|(_, d)| d.clone())
+        .expect("forwarded Create delivered");
+    assert_eq!(captured.lock().await.len(), before + 1);
+    assert!(
+        forwarded.get("signature").is_none(),
+        "forwarded remote activities are not LD-signed by the local key: {forwarded}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,10 +1733,13 @@ async fn admin_accounts_index_filters_and_paginates() {
     assert_eq!(body[0]["username"], "admin");
 
     // The instance actor is a local account without a `users` row —
-    // it's excluded from the index and rejected as a target.
+    // it's excluded from the index and rejected as a target. (With the
+    // federation context attached, `activitypub::build` already
+    // provisioned it; the insert is a no-op then.)
     sqlx::query(
         "INSERT INTO accounts (domain, username, actor_id) \
-         VALUES (NULL, 'yonder.instance', 'http://127.0.0.1:4000/ap/users/yonder.instance')",
+         VALUES (NULL, 'yonder.instance', 'http://127.0.0.1:4000/ap/users/yonder.instance') \
+         ON CONFLICT (actor_id) DO NOTHING",
     )
     .execute(&env.state.db)
     .await

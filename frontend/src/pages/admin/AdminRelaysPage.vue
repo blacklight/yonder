@@ -106,13 +106,16 @@ async function remove() {
         <code class="relays__url">{{ r.inbox_url }}</code>
         <span
           class="relays__state"
-          :class="{ 'relays__state--accepted': r.state === 'accepted' }"
+          :class="{
+            'relays__state--accepted': r.state === 'accepted',
+            'relays__state--rejected': r.state === 'rejected',
+          }"
         >
           {{ t(`admin.relays.states.${r.state}`) }}
         </span>
         <span class="relays__buttons">
           <Button
-            v-if="r.state === 'pending'"
+            v-if="r.state !== 'accepted'"
             variant="secondary"
             size="sm"
             :disabled="pending"
@@ -186,6 +189,9 @@ async function remove() {
 .relays__state--accepted {
   background: var(--accent-soft, var(--bg-raised));
   color: var(--accent-link);
+}
+.relays__state--rejected {
+  color: var(--danger);
 }
 .relays__buttons {
   display: inline-flex;

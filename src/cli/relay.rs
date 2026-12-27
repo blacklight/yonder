@@ -1,6 +1,7 @@
 //! `yonder relay` — ActivityPub relay administration over the shared
 //! `admin::relays` service (mutation + audit commit atomically).
-//! Relay URLs must be clean absolute HTTPS: credentials and
+//! `authorize` sends the FEP-ae0c `Follow` handshake from the instance
+//! actor. Relay URLs must be clean absolute HTTPS: credentials and
 //! fragments are rejected before the service sees them, so they can
 //! never be echoed into errors, output or audit rows.
 
@@ -20,7 +21,9 @@ pub enum RelayCommand {
         /// Absolute https inbox URL (no credentials or fragment).
         inbox_url: String,
     },
-    /// Move a pending relay to `accepted` (manual accept).
+    /// Send (or re-send) the Follow handshake — pending/requested/
+    /// rejected → requested; the relay's Accept completes the
+    /// subscription.
     Authorize {
         /// Relay id.
         id: i64,
@@ -92,13 +95,17 @@ pub async fn run(
             emit_one(out, &entity, "added")
         }
         RelayCommand::Authorize { id } => {
-            let ctx = context::load_runtime(path, false).await?;
+            // The handshake needs the federation context (the instance
+            // actor signs the Follow).
+            let ctx = context::load_runtime(path, true).await?;
             let actor = context::resolve_actor(&ctx.pool, actor).await?;
             let entity = relays::authorize(&ctx.state, actor.account_id, id).await?;
             emit_one(out, &entity, "authorized")
         }
         RelayCommand::Remove { id, yes } => {
-            let ctx = context::load_runtime(path, false).await?;
+            // The Undo(Follow) unsubscription needs the federation
+            // context when a Follow is in flight.
+            let ctx = context::load_runtime(path, true).await?;
             // Existence check precedes the prompt: a missing relay is
             // not-found (3), not a confirmation refusal (4).
             let exists: bool =

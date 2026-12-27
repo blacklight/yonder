@@ -4,6 +4,20 @@
 
 ### Added
 
+- `relays`: Implement the Mastodon-style relay client protocol
+  (FEP-ae0c) — `authorize` now sends a `Follow` (object = the Public
+  pseudo-collection) from the instance actor to the relay inbox and
+  moves the relay to `requested`; the relay's `Accept`/`Reject` settles
+  it to `accepted`/`rejected` (matched against the stored Follow, and
+  only honored from the relay inbox's own authority), and only
+  `accepted` relays receive public-post fan-out. `authorize` can
+  re-send the Follow on a `requested` or `rejected` relay, each attempt
+  with a fresh Follow URI; a failed delivery enqueue rolls the relay
+  back to `pending`. Removing a subscribed relay sends `Undo(Follow)`
+  best-effort. Deliveries to an accepted relay's inbox carry an
+  LD-Signature (`RsaSignature2017`, via pubby-sdk 0.7.12) signed by the
+  delivering local actor for the relayable types
+  (`Create`/`Update`/`Delete`/`Move`).
 - `quotes`: Add consent-respecting quote policies (FEP-044f) — a default
   policy in settings, a per-post composer override editable after posting,
   policy advertisement on federated objects, accept/reject decisions for

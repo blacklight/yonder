@@ -39,6 +39,23 @@ const STALE_GRACE_MINUTES: i64 = 15;
 /// Rows a single sweep run re-enqueues.
 const SWEEP_BATCH: i64 = 200;
 
+/// Activity types a Mastodon-style relay relays (FEP-ae0c) — the only
+/// deliveries to a relay inbox that carry an LD-Signature.
+const RELAYABLE_TYPES: [&str; 4] = ["Create", "Update", "Delete", "Move"];
+
+/// Whether `activity` is one a relay would relay, and carries no
+/// signature yet — the pure half of the LD-Signature gate (the other
+/// half is the inbox's `accepted` relay state, checked in SQL).
+fn relay_sign_eligible(activity: &Value) -> bool {
+    let relayable = match activity.get("type").and_then(|v| v.as_str()) {
+        Some(activity_type) => RELAYABLE_TYPES
+            .iter()
+            .any(|k| activity_type.eq_ignore_ascii_case(k)),
+        None => false,
+    };
+    relayable && activity.get("signature").is_none()
+}
+
 /// The `DeliverFn` bound on every per-user handler: per collected
 /// inbox → `deliveries(pending)` row + `FederationDelivery` job.
 /// Duplicate ledger pairs are impossible (unique constraint), so a
@@ -308,12 +325,63 @@ async fn document_for_inbox(ctx: &ApContext, inbox_url: &str, activity: Value) -
 /// owns retries and the ledger records the outcome.
 pub struct FederationDeliveryJob {
     ctx: ApContext,
+    /// JSON-LD context loader for relay LD-Signatures (FEP-ae0c) —
+    /// built once so the fetched-context cache survives deliveries.
+    /// Shared, because signing runs on the blocking pool and needs to
+    /// move the loader into the closure.
+    ld_loader: std::sync::Arc<pubby_sdk::jsonld::ContextLoader>,
 }
 
 impl FederationDeliveryJob {
     /// Create the handler bound to `ctx`.
     pub fn new(ctx: ApContext) -> Self {
-        FederationDeliveryJob { ctx }
+        let ld_loader =
+            std::sync::Arc::new(pubby_sdk::jsonld::ContextLoader::new(http_client(&ctx)));
+        FederationDeliveryJob { ctx, ld_loader }
+    }
+
+    /// FEP-ae0c (Mastodon relay protocol): a relayed `Create`/`Update`/
+    /// `Delete`/`Move` MUST carry an LD-Signature (`RsaSignature2017`)
+    /// so the relay can attribute the content to the original author
+    /// without refetching. Deliveries to an accepted relay's inbox get
+    /// one signed by the delivering local actor, over the exact
+    /// document POSTed (after the Note-variant swap). A signing failure
+    /// degrades to an unsigned delivery — the relay's answer decides.
+    async fn maybe_ld_sign_relay(
+        &self,
+        db: &sqlx::PgPool,
+        inbox_url: &str,
+        activity: Value,
+        private_key: &rsa::RsaPrivateKey,
+        key_id: &str,
+    ) -> Result<Value> {
+        let relayed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM relays WHERE inbox_url = $1 AND state = 'accepted')",
+        )
+        .bind(inbox_url)
+        .fetch_one(db)
+        .await?;
+        if !relayed || !relay_sign_eligible(&activity) {
+            return Ok(activity);
+        }
+        // Signing is synchronous and its JSON-LD canonicalization may
+        // fetch remote contexts over the blocking HTTP client — keep it
+        // off the async worker, like every other pubby sync call.
+        let loader = self.ld_loader.clone();
+        let key = private_key.clone();
+        let key_id = key_id.to_string();
+        let unsigned = activity.clone();
+        let signed = crate::activitypub::actors::sync_call(move || {
+            pubby_sdk::crypto::proofs::sign_ld_signature(&unsigned, &key, &key_id, &loader)
+        })
+        .await;
+        match signed {
+            Ok(signed) => Ok(signed),
+            Err(e) => {
+                tracing::warn!(error = %e, inbox = %inbox_url, "relay LD-Signature failed; delivering unsigned");
+                Ok(activity)
+            }
+        }
     }
 }
 
@@ -354,7 +422,7 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         let actor_id: String = row.get("actor_id");
         let signer_actor_id: String = row
             .get::<Option<String>, _>("signer_actor_id")
-            .unwrap_or(actor_id);
+            .unwrap_or_else(|| actor_id.clone());
         // Delivery-time moderation check: a domain suspended (or, under
         // an allowlist, not allowed) after the ledger row landed must
         // not receive traffic. `failed`, not retried — a suspension
@@ -419,6 +487,18 @@ impl crate::jobs::JobHandler for FederationDeliveryJob {
         let http = http_client(&self.ctx);
         let user_agent = self.ctx.core.config.federation.user_agent.clone();
         let scheme = self.ctx.core.config.federation.signature_scheme.into();
+        // FEP-ae0c: relay inboxes of accepted relays get an embedded
+        // LD-Signature on the relayable types, signed by this delivery's
+        // signer over the exact document about to be POSTed. Only
+        // locally-authored activities: a forwarded remote activity's
+        // LD-Signature creator (the local forwarder) would not belong to
+        // the payload's remote author, so the relay would reject it.
+        let activity = if actor_id == signer_actor_id {
+            self.maybe_ld_sign_relay(&ctx.db, &inbox_url, activity, &private_key, &key_id)
+                .await?
+        } else {
+            activity
+        };
         // The Ed25519 key is advertised as `<actor_id>#ed25519-key`, next to
         // the `<actor_id>#main-key` RSA key the signer's keyId is built from.
         let ed25519 = ed25519_pem
@@ -643,7 +723,8 @@ pub(crate) fn permanent_delivery_status(status: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::permanent_delivery_status;
+    use super::{permanent_delivery_status, relay_sign_eligible};
+    use serde_json::json;
 
     #[test]
     fn permanent_delivery_status_classification() {
@@ -653,5 +734,24 @@ mod tests {
         for transient in [200, 202, 301, 408, 429, 500, 502, 503] {
             assert!(!permanent_delivery_status(transient), "{transient}");
         }
+    }
+
+    #[test]
+    fn relay_sign_eligible_gates_type_and_existing_signature() {
+        for ty in ["Create", "Update", "Delete", "Move"] {
+            assert!(relay_sign_eligible(&json!({"type": ty})), "{ty}");
+        }
+        // Case-insensitive, like the rest of the type matching.
+        assert!(relay_sign_eligible(&json!({"type": "create"})));
+        for ty in ["Follow", "Accept", "Announce", "Like", "Undo"] {
+            assert!(!relay_sign_eligible(&json!({"type": ty})), "{ty}");
+        }
+        assert!(!relay_sign_eligible(&json!({})));
+        // Never double-sign: an activity that already carries a
+        // signature (e.g. a forwarded one) is left alone.
+        assert!(!relay_sign_eligible(&json!({
+            "type": "Create",
+            "signature": {"type": "RsaSignature2017"},
+        })));
     }
 }

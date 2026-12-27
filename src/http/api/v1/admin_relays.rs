@@ -1,6 +1,7 @@
 //! `/api/v1/admin/relays*` — relay administration (epic 22).
-//! Authorization is manual: relays start `pending`, `authorize` moves
-//! them to `accepted`, and only accepted relays receive public-post
+//! `authorize` sends the FEP-ae0c Follow handshake: `pending`,
+//! `requested` or `rejected` → `requested`, and the relay's `Accept`
+//! moves it to `accepted` — only accepted relays receive public-post
 //! fan-out (`activitypub::delivery`). Logic lives in
 //! [`crate::admin::relays`]; handlers stay thin.
 
@@ -65,17 +66,18 @@ pub async fn create(
     ))
 }
 
-/// `POST /api/v1/admin/relays/{id}/authorize` — manual accept:
-/// `pending` → `accepted`; fan-out starts.
+/// `POST /api/v1/admin/relays/{id}/authorize` — send (or re-send) the
+/// Follow handshake: `pending`/`requested`/`rejected` → `requested`;
+/// the relay's `Accept` moves it to `accepted` and fan-out starts.
 #[utoipa::path(
     post,
     path = "/api/v1/admin/relays/{id}/authorize",
     tag = "admin",
     params(("id" = i64, Path)),
     responses(
-        (status = 200, description = "The accepted relay"),
+        (status = 200, description = "The requested relay"),
         (status = 403, description = "Admin role required", body = crate::error::ErrorBody),
-        (status = 422, description = "Relay not pending", body = crate::error::ErrorBody),
+        (status = 422, description = "Relay not in an authorizable state, or federation disabled", body = crate::error::ErrorBody),
     )
 )]
 pub async fn authorize(

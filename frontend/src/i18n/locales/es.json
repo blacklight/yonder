@@ -1007,7 +1007,7 @@
       "publicKey": "Clave pública"
     },
     "relays": {
-      "hint": "Los retransmisores empiezan pendientes — autoriza uno para recibir las publicaciones públicas. No hay saludo automático.",
+      "hint": "Los retransmisores empiezan pendientes — autorizar uno envía un Follow al retransmisor; su Accept activa el envío de las publicaciones públicas.",
       "inboxUrl": "URL del buzón",
       "add": "Añadir retransmisor",
       "empty": "No hay retransmisores.",
@@ -1016,7 +1016,9 @@
       "confirmRemove": "¿Eliminar el retransmisor {url}?",
       "states": {
         "pending": "Pendiente",
-        "accepted": "Aceptado"
+        "requested": "Solicitado",
+        "accepted": "Aceptado",
+        "rejected": "Rechazado"
       }
     },
     "domainBlocks": {

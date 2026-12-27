@@ -84,10 +84,28 @@ exported. See [moderation.md](moderation.md#federation-allowlist).
 ## Relays
 
 `GET`/`POST /api/v1/admin/relays`, `POST /api/v1/admin/relays/{id}/authorize`,
-`DELETE /api/v1/admin/relays/{id}` — manual accept (no `Follow`
-handshake). Rows carry `id`, `inbox_url`, `state`, `created_at` and
-`updated_at`. Only `accepted` relays receive public-post fan-out
-(`federation.allow_relays` gates globally).
+`DELETE /api/v1/admin/relays/{id}` — Mastodon-style relay
+subscriptions (FEP-ae0c). Rows carry `id`, `inbox_url`, `state`,
+`created_at` and `updated_at`.
+
+Lifecycle: a new relay is `pending`; `authorize` sends a `Follow`
+(object = the Public pseudo-collection, no addressing) from the
+instance actor to the relay inbox and moves the relay to `requested`.
+The relay's `Accept` — matched against the stored
+`follow_activity_id`, and only honored from the relay inbox's own
+authority — moves it to `accepted`, where public-post fan-out starts
+(`federation.allow_relays` gates globally); its `Reject` moves it to
+`rejected`. `authorize` also works on a `requested` relay (re-send the
+Follow — the relay may have missed the first one) and on a `rejected`
+relay (retry after the relay changed its mind); each attempt carries a
+fresh Follow URI, so a stale response cannot settle the new request.
+Removing a subscribed relay sends `Undo(Follow)` (the original Follow
+embedded) to the relay inbox best-effort.
+
+Deliveries to an accepted relay's inbox carry an LD-Signature
+(`RsaSignature2017`) signed by the delivering local actor for the
+relayable activity types (`Create`, `Update`, `Delete`, `Move`), so
+the relay can attribute the content without refetching.
 
 ## Account index and provisioning
 

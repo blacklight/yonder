@@ -977,7 +977,7 @@
       "publicKey": "Public key"
     },
     "relays": {
-      "hint": "Relays start pending — authorize one to receive this instance's public posts. There is no automatic handshake.",
+      "hint": "Relays start pending — authorizing one sends a Follow to the relay; its Accept enables this instance's public-post fan-out.",
       "inboxUrl": "Inbox URL",
       "add": "Add relay",
       "empty": "No relays.",
@@ -986,7 +986,9 @@
       "confirmRemove": "Remove relay {url}?",
       "states": {
         "pending": "Pending",
-        "accepted": "Accepted"
+        "requested": "Requested",
+        "accepted": "Accepted",
+        "rejected": "Rejected"
       }
     },
     "domainBlocks": {

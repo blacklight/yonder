@@ -39,7 +39,7 @@ describe("AdminRelaysPage", () => {
       .mockImplementationOnce(() => json([]))
       .mockImplementationOnce(() => json(pendingRelay))
       .mockImplementationOnce(() =>
-        json({ ...pendingRelay, state: "accepted" }),
+        json({ ...pendingRelay, state: "requested" }),
       );
     const { wrapper } = mountWith(AdminRelaysPage);
     await flushPromises();
@@ -60,6 +60,30 @@ describe("AdminRelaysPage", () => {
     await flushPromises();
     const [url] = fetchSpy.mock.calls[2] as [string];
     expect(url).toContain("/admin/relays/1/authorize");
-    expect(wrapper.find(".relays__state").text()).toBe("Accepted");
+    // Authorize sends the Follow handshake — the relay is now
+    // `requested` until its Accept arrives.
+    expect(wrapper.find(".relays__state").text()).toBe("Requested");
+  });
+
+  it("renders the settled states", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      json([
+        { ...pendingRelay, id: "2", state: "accepted" },
+        { ...pendingRelay, id: "3", state: "rejected" },
+      ]),
+    );
+    const { wrapper } = mountWith(AdminRelaysPage);
+    await flushPromises();
+    const states = wrapper.findAll(".relays__state");
+    expect(states[0].text()).toBe("Accepted");
+    expect(states[0].classes()).toContain("relays__state--accepted");
+    expect(states[1].text()).toBe("Rejected");
+    expect(states[1].classes()).toContain("relays__state--rejected");
+    // A rejected relay can re-authorize (retry the handshake); an
+    // accepted one has nothing to authorize.
+    const authorizeButtons = wrapper
+      .findAll("button")
+      .filter((b) => b.text() === "Authorize");
+    expect(authorizeButtons).toHaveLength(1);
   });
 });

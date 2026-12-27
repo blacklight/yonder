@@ -1672,7 +1672,7 @@ async fn frontend_selection() {
 }
 
 // ---------------------------------------------------------------------------
-// Epic 24 — role on CredentialAccount + status-level admin actions
+// Role on CredentialAccount + status-level admin actions
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

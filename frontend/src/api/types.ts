@@ -1373,7 +1373,7 @@ export interface paths {
     put?: never;
     /**
      * `POST /api/v1/admin/statuses/{id}/action` — Yonder extension
-     *     (epic 24): status-level moderation. `type` is `sensitive`
+     *     for status-level moderation. `type` is `sensitive`
      *     (flag the status so its media/content render behind a warning)
      *     or `delete` (tombstone it; boost rows unreblog instead, matching
      *     the owner-delete path). Moderators and admins; each applied

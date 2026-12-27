@@ -5,7 +5,8 @@ export type AdminStatusAction = "sensitive" | "delete";
 
 /**
  * `POST /api/v1/admin/statuses/{id}/action` — Yonder extension
- * (epic 24): mark a status sensitive or tombstone it. Moderator+.
+ * for status-level moderation: mark a status sensitive or tombstone
+ * it. Moderator+.
  */
 export function adminStatusAction(
   id: string,

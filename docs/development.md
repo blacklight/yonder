@@ -5,6 +5,51 @@ development environment, tests, internals and the release pipeline.
 For operating an instance see the [README](../README.md) and the
 topical documents in this directory.
 
+## Epics
+
+Code comments and docs reference the implementation epics by number.
+The list below is the reference for those numbers. An endpoint or
+module labeled with a frontend epic was usually built to serve that
+epic's UI, so the label records provenance rather than the layer the
+code sits in.
+
+| Epic | Feature |
+|---|---|
+| 01 | Project scaffolding — crate layout, config layering, logging, hooks |
+| 02 | Database — PostgreSQL schema and sqlx migrations |
+| 03 | Redis — cache, job queue, task dispatcher, scheduled jobs |
+| 04 | HTTP API foundation — axum app, middleware, WebSocket, OpenAPI |
+| 05 | Branding assets — logo, favicon, banner |
+| 06 | ActivityPub core — pubby-sdk integration, storage, actors, inbox/outbox, delivery |
+| 07 | Authentication — registration, login, OAuth2, tokens, sessions |
+| 08 | Two-factor auth — TOTP, YubiKey, backup codes |
+| 09 | User profile — profile editing, fields, `rel="me"` verification |
+| 10 | User settings — the user-settings surface |
+| 11 | Account management — move, delete, import/export, invites, auto-follow |
+| 12 | Posting — statuses, media, polls, CW, language, visibility |
+| 13 | Interactions — like, boost, reply, bookmark, quote, emoji reactions, pins |
+| 14 | Social graph — follows, blocks, mutes, lists, remote counters |
+| 15 | Timelines — home, local, federated |
+| 16 | Notifications — generation, read surface, live push |
+| 17 | Search — autocomplete, lookup, hashtag/user/post search |
+| 18 | Profiles and media — profile pages, media storage/processing |
+| 19 | Feeds — RSS/Atom for profiles, hashtags, lists |
+| 20 | Filters, hashtags, custom emoji |
+| 21 | Moderation — reports, limits/suspensions, defederation |
+| 22 | Admin panel backend — admin API, instance settings, audit log, relays |
+| 23 | Frontend foundation — scaffold, design system, i18n, PWA, theming |
+| 24 | Frontend core — menu, timelines, post card, compose, post actions |
+| 25 | Frontend accounts — profiles, search, notifications, DMs, settings, lists |
+| 26 | Frontend admin — admin and moderation panel UI |
+| 27 | CLI — admin actions, migrations, scheduled jobs, config |
+| 28 | Docker and CI/CD |
+| 29 | Documentation |
+| 30 | Eager vs lazy remote thread fetch |
+| 31 | Account migration — backups, restoration, archive import/export |
+| 32 | Events (FEP-8a8e) |
+| 33 | XSS / remote-URL audit |
+| 34 | Groups and communities (Threadiverse) |
+
 ## Development setup
 
 Prerequisites: a Rust toolchain (`cargo`, `rustfmt`, `clippy` — see

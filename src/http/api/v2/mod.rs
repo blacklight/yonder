@@ -71,7 +71,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::delete(filters::delete_status)
                 .route_layer(ratelimit::layer(state, "relation")),
         )
-        // Epic 26 — follow suggestions (empty; no suggestion engine).
+        // Follow suggestions (empty; no suggestion engine).
         .route("/api/v2/suggestions", axum::routing::get(suggestions::list))
 }
 

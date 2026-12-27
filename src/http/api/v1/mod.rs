@@ -232,7 +232,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/admin/accounts/{id}/action",
             post(admin_actions::action),
         )
-        // Epic 24 — status-level actions (sensitive, delete).
+        // Status-level admin actions (sensitive flag, delete).
         .route(
             "/api/v1/admin/statuses/{id}/action",
             post(admin_actions::status_action),
@@ -719,10 +719,10 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             axum::routing::post(statuses::fetch_remote_context)
                 .route_layer(ratelimit::layer(state, "remote_context")),
         )
-        // Epic 26 — raw source (edit composer) + edit history.
+        // Raw source (edit composer) + edit history.
         .route("/api/v1/statuses/{id}/source", get(statuses::source))
         .route("/api/v1/statuses/{id}/history", get(statuses::history))
-        // Epic 26 — conversation mutes.
+        // Conversation mutes.
         .route(
             "/api/v1/statuses/{id}/mute",
             axum::routing::post(statuses::mute_conversation)
@@ -1035,7 +1035,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/trends/tags",
             get(trends::tags_trending).route_layer(ratelimit::layer(state, "timeline")),
         )
-        // Epic 26 — trending statuses/links + the deprecated
+        // Trending statuses/links + the deprecated
         // `/trends` alias older apps still poll.
         .route(
             "/api/v1/trends/statuses",
@@ -1134,7 +1134,7 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/v1/search",
             get(search::search_v1).route_layer(ratelimit::layer(state, "search")),
         )
-        // Epic 26 — client-API compat endpoints the mobile apps hit.
+        // Client-API compat endpoints the mobile apps hit.
         // Timeline markers (Mastodon home/notifications last-read).
         .route(
             "/api/v1/markers",

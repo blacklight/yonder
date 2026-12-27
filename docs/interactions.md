@@ -133,7 +133,12 @@ actions enqueue `NotificationFanout` with
 inbound
 Like/Announce/quote Creates flow through pubby's
 `on_interaction_received`; `EmojiReact` enqueues the same payload
-explicitly. Epic 16 owns the job. Bookmarks emit nothing.
+explicitly. Epic 16 owns the job. Bookmarks emit nothing. A `reply` or
+`quote` interaction notifies only when its own object materialized —
+an unmaterialized object was rejected (reply/quote policy, ownership
+gate, validation) or is gone, and the recipient is never told about an
+interaction they cannot see; one that materializes later notifies
+through the normal `emit_for_status` path.
 
 ## Reply policies
 
@@ -157,6 +162,13 @@ direct-post exemption below.
   and re-gated when the publish job fires (a denial consumes the
   scheduled row and notifies the author, with the notification pointing
   at the parent post).
+- **Enforcement scope is Yonder**: the policy binds this server (and any
+  remote server that implements the `interactionPolicy` vocabulary, like
+  GoToSocial, Bonfire or Catodon). A server that ignores it — Mastodon
+  today — still displays the reply on its own side, because the reply
+  object is theirs and Yonder cannot delete or hide another server's
+  object. What Yonder guarantees is that the reply never materializes
+  here: it appears in no Yonder thread, collection or notification.
 - **Direct posts disable reply policies**: a DM's audience is its
   mentions, so an account default of `nobody`/`followers`/`local`
   would lock recipients out of the conversation. Direct posts always

@@ -557,6 +557,110 @@ async fn remote_interaction_payload_shape() {
     );
 }
 
+/// A `reply`/`quote` interaction notifies only when its own object
+/// materialized. Yonder's activity handler runs before the fanout is
+/// enqueued, so an unmaterialized object was rejected — by the reply
+/// or quote policy gate, the ownership gate, or validation — and the
+/// recipient must not be notified about an interaction they cannot
+/// see. (Regression: a dropped reply used to fall back to notifying
+/// about the *target* status, so a `nobody`-policy post's author was
+/// told about a reply that was never stored.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmaterialized_reply_or_quote_interaction_does_not_notify() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let alice = register(&env.app, "alice", "a@x.com").await;
+    let a = account_id(&env.state.db, "alice").await;
+    let remote = insert_remote_account(&env.state.db, "eve", "remote.example").await;
+    let id = post(&env.app, &alice, json!({"status": "local post"})).await;
+    let status_uri: String = sqlx::query_scalar("SELECT uri FROM statuses WHERE id = $1")
+        .bind(id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+
+    // A reply whose object never materialized (rejected by the reply
+    // gate) must not notify — not even pointing at the target.
+    run_fanout(
+        &env,
+        json!({
+            "source_actor_id": "https://remote.example/users/eve",
+            "target_resource": status_uri,
+            "interaction_type": "reply",
+            "object_id": "https://remote.example/users/eve/statuses/dropped",
+            "activity_id": "https://remote.example/activities/1",
+        }),
+    )
+    .await;
+    assert!(
+        rows_for(&env.state.db, a).await.is_empty(),
+        "a dropped reply must not notify the target author"
+    );
+
+    // Same for a quote whose object never materialized.
+    run_fanout(
+        &env,
+        json!({
+            "source_actor_id": "https://remote.example/users/eve",
+            "target_resource": status_uri,
+            "interaction_type": "quote",
+            "object_id": "https://remote.example/users/eve/statuses/dropped-quote",
+            "activity_id": "https://remote.example/activities/2",
+        }),
+    )
+    .await;
+    assert!(
+        rows_for(&env.state.db, a).await.is_empty(),
+        "a dropped quote must not notify the target author"
+    );
+
+    // Positive control: a materialized reply notifies, keyed to the
+    // reply's own status — not to the target.
+    let reply_uri = "https://remote.example/users/eve/statuses/materialized";
+    sqlx::query(
+        "INSERT INTO statuses (account_id, uri, content, visibility, local, in_reply_to_id) \
+         VALUES ($1, $2, '<p>hi</p>', 'public', false, $3)",
+    )
+    .bind(remote)
+    .bind(reply_uri)
+    .bind(id.parse::<i64>().unwrap())
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    run_fanout(
+        &env,
+        json!({
+            "source_actor_id": "https://remote.example/users/eve",
+            "target_resource": status_uri,
+            "interaction_type": "reply",
+            "object_id": reply_uri,
+            "activity_id": "https://remote.example/activities/3",
+        }),
+    )
+    .await;
+    let rows = rows_for(&env.state.db, a).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "mention");
+    assert_eq!(rows[0].1, remote);
+    let notified_status: i64 =
+        sqlx::query_scalar("SELECT status_id FROM notifications WHERE account_id = $1")
+            .bind(a)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    let reply_id: i64 = sqlx::query_scalar("SELECT id FROM statuses WHERE uri = $1")
+        .bind(reply_uri)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        notified_status, reply_id,
+        "the notification points at the reply, not the target"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dedupe_collapses_repeats() {
     let _permit = harness::acquire().await;

@@ -165,25 +165,44 @@ async fn resolve(db: &PgPool, payload: &Value) -> Result<Option<Target>> {
     // (the reply/quoting status), like Mastodon and like the local
     // `emit_for_status` mention — the dedupe index then collapses the
     // pair into one row instead of producing a second notification on
-    // the parent. Fall back to the target when the object never
-    // materialized.
+    // the parent. When the object never materialized, the interaction
+    // was rejected — by the reply/quote policy gate, the ownership
+    // gate, or validation — or is gone: the recipient must not be
+    // notified about an interaction they cannot see. Yonder's activity
+    // handler runs synchronously before this job is enqueued, so an
+    // accepted reply/quote is always already materialized here; one
+    // that materializes later (redelivery after a transient failure)
+    // notifies through the normal `emit_for_status` path instead.
     let status_id = match itype {
         "reply" | "quote" => match payload.get("object_id").and_then(Value::as_str) {
-            Some(uri) => sqlx::query_scalar::<_, i64>(
-                "SELECT id FROM statuses WHERE uri = $1 AND NOT tombstone",
-            )
-            .bind(uri)
-            .fetch_optional(db)
-            .await?
-            .unwrap_or(target_status_id),
-            None => target_status_id,
+            Some(uri) => {
+                let Some(id) = sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM statuses WHERE uri = $1 AND NOT tombstone",
+                )
+                .bind(uri)
+                .fetch_optional(db)
+                .await?
+                else {
+                    tracing::debug!(
+                        uri,
+                        itype,
+                        "interaction object never materialized — not notifying"
+                    );
+                    return Ok(None);
+                };
+                Some(id)
+            }
+            None => {
+                tracing::debug!(itype, "interaction carries no object id — not notifying");
+                return Ok(None);
+            }
         },
-        _ => target_status_id,
+        _ => Some(target_status_id),
     };
     Ok(Some(Target {
         kind,
         from,
-        status_id: Some(status_id),
+        status_id,
         report_id: None,
         migration_event_id: None,
         target_account_id: None,

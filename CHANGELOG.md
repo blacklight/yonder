@@ -31,6 +31,11 @@
   Mastodon-4.5 `quote_approval` summary (viewer-relative `current_user`),
   and the quote button grays out with an explanation on click when the
   policy blocks the viewer.
+- `replies`: A reply or quote interaction whose object never materialized
+  no longer notifies the target's author. The notification fan-out used to
+  fall back to the target status, so the author of a `nobody`-policy post
+  was told about a federated reply the reply gate had (correctly) dropped —
+  a notification pointing at their own post with no reply under it.
 
 ## 1.1.3
 

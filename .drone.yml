@@ -208,6 +208,19 @@ steps:
     - name: release_artifacts
       path: /release
 
+  # This pipeline defines a dependency graph (other steps use
+  # depends_on), so Drone runs every depends_on-less step — including
+  # this one and frontend-build — as concurrent roots, all inside the
+  # SAME shared /drone/src workspace. Two concurrent `npm ci` +
+  # `vite build` runs then race on frontend/node_modules and dist/,
+  # and the loser dies in vite-plugin-pwa's injectManifest with
+  # "Unable to find a place to inject the manifest" (it reads a
+  # dist/sw.js the other build just wiped). Serialize the two frontend
+  # steps; build-binary stays parallel (cargo works in target/, no
+  # overlap with frontend/).
+  depends_on:
+    - frontend-build
+
   commands:
     # Same --ignore-scripts rationale as frontend-build. Subshell: `cd`
     # would otherwise persist into the cp below (Drone runs all

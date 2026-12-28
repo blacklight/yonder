@@ -40,6 +40,11 @@
   webmention replies go through the same gate evaluated as the pseudo-actor,
   and scheduled replies are re-gated at publish time — a denial consumes the
   scheduled row and notifies the author (`scheduled_reply_denied`).
+- `frontend`: Add custom CSS for the SPA through the new `instance.custom_css`
+  config key and the admin settings panel, injected after the factory
+  stylesheets so it wins the cascade and escaped so it cannot break out of
+  the `<style>` element
+  ([`ce7fd4c`](https://git.platypush.tech/blacklight/yonder/commit/ce7fd4cba7d64868a010a4864e3d2ebe086593cc)).
 
 ### Fixed
 
@@ -55,6 +60,28 @@
   fall back to the target status, so the author of a `nobody`-policy post
   was told about a federated reply the reply gate had (correctly) dropped —
   a notification pointing at their own post with no reply under it.
+- `webmentions`: Render local author avatars in outgoing Webmention author
+  cards and route Webmention source pages to the canonical status URL
+  ([`698eae7`](https://git.platypush.tech/blacklight/yonder/commit/698eae71ee1a3c3584e77f7fd501b3f84cfbfc8c)).
+- `frontend`: Size portrait media by its aspect ratio instead of cropping it
+  top and bottom to the column width
+  ([`bdbf771`](https://git.platypush.tech/blacklight/yonder/commit/bdbf77141b0c17cda4e6460ce7b8cb41d65db2b2)).
+- `compose`: Caption the composer dropdowns (visibility, quote policy,
+  audience, language, post type, content type), whose meaning was previously
+  only available on hover
+  ([`0d1670e`](https://git.platypush.tech/blacklight/yonder/commit/0d1670ed061eef847527fc45f6ead8a0a51f1cf9)).
+- `migrations`: Restore migration 0039's original checksum, which a
+  comment-only edit had changed and which made the web server refuse to
+  start against databases where the migration was already applied
+  ([`3d8f83d`](https://git.platypush.tech/blacklight/yonder/commit/3d8f83d94e0f2229de402f53c8c0358406096000)).
+- `frontend`: Keep the blockquote quote bar inside the quote's box instead
+  of spilling past its bottom edge, one full-height bar per paragraph
+  ([`ae15367`](https://git.platypush.tech/blacklight/yonder/commit/ae1536733caf033f7b347d2b141b43b49c7d1736)).
+- `admin`: Render the relay list as cards — URL and state chip on the head
+  line, the Follow delivery hint below, and the action buttons stacked
+  vertically — so long relay URLs no longer collapse to one character per
+  line and the layout wraps naturally on mobile
+  ([`82c55ff`](https://git.platypush.tech/blacklight/yonder/commit/82c55ffe94bfa6bda10274a70a30edc1e8525f2b)).
 
 ## 1.1.3
 

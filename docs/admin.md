@@ -86,7 +86,15 @@ exported. See [moderation.md](moderation.md#federation-allowlist).
 `GET`/`POST /api/v1/admin/relays`, `POST /api/v1/admin/relays/{id}/authorize`,
 `DELETE /api/v1/admin/relays/{id}` — Mastodon-style relay
 subscriptions (FEP-ae0c). Rows carry `id`, `inbox_url`, `state`,
-`created_at` and `updated_at`.
+`created_at` and `updated_at`; the list and the `authorize` response
+also carry `follow_delivery` — the delivery-ledger status of the in-flight
+Follow (`state`: `pending`/`sent`/`failed`, `attempts`,
+`next_attempt_at`, `last_error`; null when there is no Follow or no
+ledger row yet). The relay protocol state and the Follow's transport
+state are orthogonal: a `requested` relay can be queued for delivery,
+delivered and awaiting the relay's answer, retrying after a transient
+failure, or permanently refused (e.g. HTTP 403 from a relay that does
+not allow this instance) — the admin UI composes the two.
 
 Lifecycle: a new relay is `pending`; `authorize` sends a `Follow`
 (object = the Public pseudo-collection, no addressing) from the

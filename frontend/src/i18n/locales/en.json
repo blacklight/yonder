@@ -989,6 +989,12 @@
         "requested": "Requested",
         "accepted": "Accepted",
         "rejected": "Rejected"
+      },
+      "delivery": {
+        "queued": "Follow queued for delivery",
+        "awaiting": "Follow delivered — awaiting the relay's answer",
+        "retrying": "Follow delivery retrying (attempt {attempts}, next {next})",
+        "failed": "Follow delivery failed: {error}"
       }
     },
     "domainBlocks": {

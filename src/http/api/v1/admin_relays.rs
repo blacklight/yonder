@@ -21,7 +21,10 @@ use crate::{
     Result,
 };
 
-/// `GET /api/v1/admin/relays` — every relay with its state.
+/// `GET /api/v1/admin/relays` — every relay with its state, plus the
+/// delivery-ledger status of its in-flight Follow (`follow_delivery`:
+/// `state`/`attempts`/`next_attempt_at`/`last_error`, null when there
+/// is no Follow or no ledger row yet).
 #[utoipa::path(
     get,
     path = "/api/v1/admin/relays",

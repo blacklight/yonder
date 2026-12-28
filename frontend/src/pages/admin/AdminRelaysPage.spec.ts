@@ -9,6 +9,7 @@ const pendingRelay = {
   state: "pending",
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
+  follow_delivery: null,
 };
 
 function json(body: unknown) {
@@ -85,5 +86,54 @@ describe("AdminRelaysPage", () => {
       .findAll("button")
       .filter((b) => b.text() === "Authorize");
     expect(authorizeButtons).toHaveLength(1);
+  });
+
+  it("shows the Follow's delivery status for a requested relay", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      json([
+        {
+          ...pendingRelay,
+          id: "4",
+          state: "requested",
+          follow_delivery: {
+            state: "failed",
+            attempts: 1,
+            next_attempt_at: null,
+            last_error: "HTTP 403",
+          },
+        },
+        {
+          ...pendingRelay,
+          id: "5",
+          state: "requested",
+          follow_delivery: {
+            state: "pending",
+            attempts: 2,
+            next_attempt_at: "2026-01-01T01:00:00Z",
+            last_error: null,
+          },
+        },
+        {
+          ...pendingRelay,
+          id: "6",
+          state: "requested",
+          follow_delivery: {
+            state: "sent",
+            attempts: 1,
+            next_attempt_at: null,
+            last_error: null,
+          },
+        },
+      ]),
+    );
+    const { wrapper } = mountWith(AdminRelaysPage);
+    await flushPromises();
+    const hints = wrapper.findAll(".relays__delivery");
+    expect(hints).toHaveLength(3);
+    expect(hints[0].text()).toBe("Follow delivery failed: HTTP 403");
+    expect(hints[0].classes()).toContain("relays__delivery--failed");
+    expect(hints[1].text()).toMatch(/retrying/);
+    expect(hints[1].text()).toContain("2");
+    expect(hints[2].text()).toMatch(/awaiting/);
   });
 });

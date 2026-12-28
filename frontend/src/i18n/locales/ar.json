@@ -1019,6 +1019,12 @@
         "requested": "مطلوب",
         "accepted": "مقبول",
         "rejected": "مرفوض"
+      },
+      "delivery": {
+        "queued": "Follow في قائمة الانتظار للتسليم",
+        "awaiting": "تم تسليم Follow — في انتظار رد المرحّل",
+        "retrying": "إعادة محاولة تسليم Follow (المحاولة {attempts}، التالية {next})",
+        "failed": "فشل تسليم Follow: {error}"
       }
     },
     "domainBlocks": {

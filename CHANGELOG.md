@@ -17,7 +17,12 @@
   best-effort. Deliveries to an accepted relay's inbox carry an
   LD-Signature (`RsaSignature2017`, via pubby-sdk 0.7.12) signed by the
   delivering local actor for the relayable types
-  (`Create`/`Update`/`Delete`/`Move`).
+  (`Create`/`Update`/`Delete`/`Move`). The admin relay list and the
+  `authorize` response carry
+  `follow_delivery` — the delivery-ledger status of the in-flight
+  Follow (`state`/`attempts`/`next_attempt_at`/`last_error`) — so a
+  `requested` relay shows whether the Follow is queued, awaiting the
+  relay's answer, retrying, or permanently refused.
 - `quotes`: Add consent-respecting quote policies (FEP-044f) — a default
   policy in settings, a per-post composer override editable after posting,
   policy advertisement on federated objects, accept/reject decisions for

@@ -8,11 +8,13 @@ import {
   deleteRelay,
   listRelays,
   type AdminRelay,
+  type AdminRelayFollowDelivery,
 } from "@/api/adminRelays";
 import Button from "@/components/ui/Button.vue";
 import Input from "@/components/ui/Input.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import ConfirmDialog from "@/components/admin/ConfirmDialog.vue";
+import { formatAbsoluteDate } from "@/utils/relativeDate";
 
 const { t } = useI18n();
 
@@ -61,6 +63,25 @@ async function authorize(relay: AdminRelay) {
   } finally {
     pending.value = false;
   }
+}
+
+// Transport status of the in-flight Follow, composed with the relay's
+// protocol state: queued, awaiting the relay's answer, retrying, or
+// permanently refused. A `failed` row keeps a stale `next_attempt_at`
+// (the sweep only requeues `pending`), so it is never shown as a
+// scheduled retry.
+function deliveryLabel(d: AdminRelayFollowDelivery): string {
+  if (d.state === "failed") {
+    return t("admin.relays.delivery.failed", { error: d.last_error ?? "" });
+  }
+  if (d.state === "sent") return t("admin.relays.delivery.awaiting");
+  if (d.attempts > 0 && d.next_attempt_at) {
+    return t("admin.relays.delivery.retrying", {
+      attempts: d.attempts,
+      next: formatAbsoluteDate(d.next_attempt_at),
+    });
+  }
+  return t("admin.relays.delivery.queued");
 }
 
 async function remove() {
@@ -112,6 +133,16 @@ async function remove() {
           }"
         >
           {{ t(`admin.relays.states.${r.state}`) }}
+        </span>
+        <span
+          v-if="r.state === 'requested' && r.follow_delivery"
+          class="relays__delivery"
+          :class="{
+            'relays__delivery--failed': r.follow_delivery.state === 'failed',
+          }"
+          :title="r.follow_delivery.last_error ?? undefined"
+        >
+          {{ deliveryLabel(r.follow_delivery) }}
         </span>
         <span class="relays__buttons">
           <Button
@@ -191,6 +222,13 @@ async function remove() {
   color: var(--accent-link);
 }
 .relays__state--rejected {
+  color: var(--danger);
+}
+.relays__delivery {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.relays__delivery--failed {
   color: var(--danger);
 }
 .relays__buttons {

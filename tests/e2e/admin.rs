@@ -805,6 +805,11 @@ async fn relay_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "pending");
+    assert_eq!(
+        body["follow_delivery"],
+        Value::Null,
+        "a fresh relay has no Follow in flight"
+    );
     let relay_id = body["id"].as_str().unwrap().to_string();
 
     // Duplicate → 409.
@@ -839,6 +844,11 @@ async fn relay_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "requested");
+    // The response carries the just-enqueued transport status, so the
+    // admin UI can show it immediately (the delivery job has not run
+    // in this env — the Follow is still queued).
+    assert_eq!(body["follow_delivery"]["state"], "pending");
+    assert_eq!(body["follow_delivery"]["attempts"], 0);
     let (follow_uri,): (String,) =
         sqlx::query_as("SELECT follow_activity_id FROM relays WHERE id = $1")
             .bind(relay_id.parse::<i64>().unwrap())
@@ -865,6 +875,15 @@ async fn relay_lifecycle() {
             .await
             .unwrap();
     assert_ne!(retried_uri, follow_uri, "each attempt gets a fresh URI");
+
+    // The list surfaces the Follow's transport status, orthogonal to
+    // the protocol state: queued (the delivery job has not run in this
+    // env), no attempts yet.
+    let (_, _, list) = request(&env.app, "GET", "/api/v1/admin/relays", Some(&admin), None).await;
+    assert_eq!(list[0]["state"], "requested");
+    assert_eq!(list[0]["follow_delivery"]["state"], "pending");
+    assert_eq!(list[0]["follow_delivery"]["attempts"], 0);
+    assert_eq!(list[0]["follow_delivery"]["last_error"], Value::Null);
 
     // The handshake stored the Follow and queued its delivery to the
     // relay inbox.
@@ -1183,6 +1202,19 @@ async fn relay_ld_signature_delivery() {
         follow_post.get("signature").is_none(),
         "the handshake Follow is not LD-signed: {follow_post}"
     );
+    // The list now reports the delivered Follow: transport state
+    // `sent`, one attempt, no error.
+    let (_, _, list) = request(&env.app, "GET", "/api/v1/admin/relays", Some(&admin), None).await;
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(relay_id.to_string().as_str()))
+        .expect("relay in list");
+    assert_eq!(entry["state"], "requested");
+    assert_eq!(entry["follow_delivery"]["state"], "sent");
+    assert_eq!(entry["follow_delivery"]["attempts"], 1);
+    assert_eq!(entry["follow_delivery"]["last_error"], Value::Null);
 
     // The relay's Accept settles → accepted. The relay actor lives on
     // the inbox's own (loopback) origin — the authority check requires

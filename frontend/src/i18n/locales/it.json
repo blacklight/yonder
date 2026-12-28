@@ -1019,6 +1019,12 @@
         "requested": "Richiesto",
         "accepted": "Accettato",
         "rejected": "Rifiutato"
+      },
+      "delivery": {
+        "queued": "Follow in coda per la consegna",
+        "awaiting": "Follow consegnato — in attesa della risposta del relay",
+        "retrying": "Nuovo tentativo di consegna del Follow (tentativo {attempts}, prossimo {next})",
+        "failed": "Consegna del Follow fallita: {error}"
       }
     },
     "domainBlocks": {

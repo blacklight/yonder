@@ -24,7 +24,9 @@ type Row = (i64, String, String, DateTime<Utc>, DateTime<Utc>);
 
 const COLUMNS: &str = "id, inbox_url, state, created_at, updated_at";
 
-/// Serialize one `relays` row.
+/// Serialize one `relays` row. `follow_delivery` is filled in by
+/// [`list`] and, for the row the call just enqueued, by [`authorize`];
+/// `create` returns before a ledger row exists.
 fn entity((id, inbox_url, state, created_at, updated_at): &Row) -> Value {
     json!({
         "id": id.to_string(),
@@ -32,15 +34,75 @@ fn entity((id, inbox_url, state, created_at, updated_at): &Row) -> Value {
         "state": state,
         "created_at": created_at.to_rfc3339(),
         "updated_at": updated_at.to_rfc3339(),
+        "follow_delivery": Value::Null,
     })
 }
 
-/// All relays, oldest first.
+/// One ledger row's transport status, in the shape the admin API
+/// exposes — shared by [`list`] and [`authorize`] so both describe
+/// the same relay the same way.
+fn delivery_json(
+    state: String,
+    attempts: i32,
+    next_attempt_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+) -> Value {
+    json!({
+        "state": state,
+        "attempts": attempts,
+        "next_attempt_at": next_attempt_at.map(|t| t.to_rfc3339()),
+        "last_error": last_error,
+    })
+}
+
+/// The `follow_delivery` block of one Follow URI — null when the
+/// activity or its ledger row does not exist (e.g. the inbox resolved
+/// to a local URL, which never gets an HTTP delivery).
+async fn delivery_block(pool: &PgPool, follow_uri: &str) -> Result<Option<Value>> {
+    sqlx::query_as::<_, (String, i32, Option<DateTime<Utc>>, Option<String>)>(
+        "SELECT d.state, d.attempts, d.next_attempt_at, d.last_error \
+         FROM activities a JOIN deliveries d ON d.activity_id = a.id \
+         WHERE a.activity_id = $1",
+    )
+    .bind(follow_uri)
+    .fetch_optional(pool)
+    .await
+    .map(|row| row.map(|(s, a, n, e)| delivery_json(s, a, n, e)))
+    .map_err(Error::Database)
+}
+
+/// All relays, oldest first, each with the delivery-ledger status of
+/// its in-flight Follow (`follow_delivery`: `state`, `attempts`,
+/// `next_attempt_at`, `last_error`; null when there is no Follow or no
+/// ledger row yet). The relay protocol state and the transport state
+/// are orthogonal — a `requested` relay can be waiting for delivery,
+/// waiting for the relay's answer, retrying, or permanently refused —
+/// and the admin UI composes the two.
 pub async fn list(pool: &PgPool) -> Result<Vec<Value>> {
     let rows = sqlx::query_as::<_, Row>(&format!("SELECT {COLUMNS} FROM relays ORDER BY id"))
         .fetch_all(pool)
         .await?;
-    Ok(rows.iter().map(entity).collect())
+    let mut entities: Vec<Value> = rows.iter().map(entity).collect();
+    let deliveries =
+        sqlx::query_as::<_, (i64, String, i32, Option<DateTime<Utc>>, Option<String>)>(
+            "SELECT r.id, d.state, d.attempts, d.next_attempt_at, d.last_error \
+         FROM relays r \
+         JOIN activities a ON a.activity_id = r.follow_activity_id \
+         JOIN deliveries d ON d.activity_id = a.id",
+        )
+        .fetch_all(pool)
+        .await?;
+    for (id, delivery_state, attempts, next_attempt_at, last_error) in deliveries {
+        let id = id.to_string();
+        if let Some(entity) = entities
+            .iter_mut()
+            .find(|e| e["id"].as_str() == Some(id.as_str()))
+        {
+            entity["follow_delivery"] =
+                delivery_json(delivery_state, attempts, next_attempt_at, last_error);
+        }
+    }
+    Ok(entities)
 }
 
 /// `inbox_url` rendered safe for errors and audit details: if it
@@ -193,7 +255,14 @@ pub async fn authorize(state: &AppState, actor_account_id: i64, id: i64) -> Resu
         }
         return Err(e);
     }
-    Ok(entity(&row))
+    // The response carries the just-enqueued transport status, so the
+    // admin UI can show the hint immediately instead of dropping it
+    // until the next list load.
+    let mut entity = entity(&row);
+    if let Some(delivery) = delivery_block(&state.db, &follow_uri).await? {
+        entity["follow_delivery"] = delivery;
+    }
+    Ok(entity)
 }
 
 /// Remove a relay row — `pending` or `requested`/`accepted` alike.

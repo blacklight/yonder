@@ -316,10 +316,10 @@ impl TimezoneId {
     }
 }
 
-impl TryFrom<&str> for TimezoneId {
-    type Error = Error;
+impl core::str::FromStr for TimezoneId {
+    type Err = Error;
 
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let s = raw.trim();
         let canonical = s == "UTC" || (s.contains('/') && !s.starts_with('/') && !s.ends_with('/'));
         if !canonical {
@@ -333,11 +333,19 @@ impl TryFrom<&str> for TimezoneId {
     }
 }
 
+impl TryFrom<&str> for TimezoneId {
+    type Error = Error;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        raw.parse()
+    }
+}
+
 impl TryFrom<String> for TimezoneId {
     type Error = Error;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
-        Self::try_from(raw.as_str())
+        raw.parse()
     }
 }
 

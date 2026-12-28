@@ -1182,10 +1182,10 @@ async function onReact(emoji: string) {
 :deep(.status-card__content) blockquote p {
   color: var(--text-faint);
 }
-:deep(.status-card__content) blockquote p::before {
+:deep(.status-card__content) blockquote::before {
   position: absolute;
+  inset-block: 0;
   width: 2px;
-  height: 100%;
   margin-inline-start: calc(-1 * var(--space-3));
   background: var(--bg-sunken);
   content: "";

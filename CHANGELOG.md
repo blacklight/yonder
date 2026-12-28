@@ -48,6 +48,13 @@
 
 ### Fixed
 
+- `federation`: Register `POST /ap/actor/inbox` — the instance actor's
+  personal inbox, which the actor document advertises. Relays that
+  auto-accept the FEP-ae0c Follow handshake (yukimochi Activity-Relay
+  and forks) deliver their `Accept` there, not to the shared inbox; the
+  missing route answered 405, leaving those relays subscribed and
+  forwarding content while the local subscription stayed `requested`
+  forever.
 - `quotes`: Enforce the quoted post's quote policy when a local user quotes
   a local post — the C2S path never went through the federated
   `QuoteRequest` decision, so `followers`/`nobody` policies were ignored

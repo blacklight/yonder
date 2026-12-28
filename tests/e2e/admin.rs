@@ -982,6 +982,78 @@ async fn relay_lifecycle() {
     assert_eq!(n, 4);
 }
 
+/// The relay's Accept must also settle when delivered to the instance
+/// actor's *personal* inbox (`/ap/actor/inbox` — what the actor
+/// document advertises). yukimochi Activity-Relay auto-accepts there,
+/// and before the dedicated route existed the POST 405'd, leaving the
+/// relay subscribed and forwarding while our side stayed `requested`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_accept_on_instance_actor_inbox() {
+    let _permit = harness::acquire().await;
+    let Some(env) = test_env(Config::default()).await else {
+        return;
+    };
+    let admin = register(&env.app, "admin", "admin@x.test").await;
+    make_role(&env, "admin", "admin").await;
+
+    let (status, _, body) = request(
+        &env.app,
+        "POST",
+        "/api/v1/admin/relays",
+        Some(&admin),
+        Some(json!({"inbox_url": "https://relay.example/inbox"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let relay_id = body["id"].as_str().unwrap().to_string();
+    let (status, _, _) = request(
+        &env.app,
+        "POST",
+        &format!("/api/v1/admin/relays/{relay_id}/authorize"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (follow_uri, follow): (String, Value) = sqlx::query_as(
+        "SELECT follow_activity_id, object FROM relays r \
+         JOIN activities a ON a.activity_id = r.follow_activity_id WHERE r.id = $1",
+    )
+    .bind(relay_id.parse::<i64>().unwrap())
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let follow_actor = follow["actor"].as_str().unwrap().to_string();
+
+    let relay = seed_relay_actor(&env.state.db).await;
+    let accept = json!({
+        "type": "Accept",
+        "id": "https://relay.example/activities/accept-inbox-1",
+        "actor": relay.actor_id,
+        "object": follow_uri,
+        "to": [follow_actor],
+    });
+    let resp = post_signed_ap(
+        &env.app,
+        &relay,
+        "/ap/actor/inbox",
+        serde_json::to_vec(&accept).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "the instance actor's personal inbox must accept POSTs"
+    );
+    run_pending_federation_jobs(&env, false).await;
+    let state: String = sqlx::query_scalar("SELECT state FROM relays WHERE id = $1")
+        .bind(relay_id.parse::<i64>().unwrap())
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(state, "accepted");
+}
+
 /// A signed `Reject` from the relay settles the subscription to
 /// `rejected`; an `Accept`/`Reject` from a different authority is
 /// ignored; a rejected relay can be re-authorized (fresh Follow URI)

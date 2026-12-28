@@ -384,6 +384,13 @@ pub fn router(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/ap/inbox", post(inbox::post_shared))
         .route("/inbox", post(inbox::post_shared))
         .route("/ap/users/{username}/inbox", post(inbox::post_per_user))
+        // The instance actor's personal inbox — the actor document
+        // advertises it, and relays that answer our FEP-ae0c Follow
+        // handshake deliver their Accept there (yukimochi Activity-Relay
+        // auto-accepts to `actor.inbox`, not the shared inbox). Without
+        // this route those Accepts 405 and the subscription stays
+        // `requested` forever while the relay already forwards content.
+        .route("/ap/actor/inbox", post(inbox::post_shared))
         // C2S outbox — authenticated AP writes (Fedifox). Shares the
         // inbox bucket: it's the same untrusted-write surface.
         .route("/ap/users/{username}/outbox", post(c2s::post_outbox))

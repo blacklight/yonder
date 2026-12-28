@@ -124,27 +124,31 @@ async function remove() {
     </p>
     <ul v-else class="relays__list">
       <li v-for="r in relays" :key="r.id" class="relays__item">
-        <code class="relays__url">{{ r.inbox_url }}</code>
-        <span
-          class="relays__state"
-          :class="{
-            'relays__state--accepted': r.state === 'accepted',
-            'relays__state--rejected': r.state === 'rejected',
-          }"
-        >
-          {{ t(`admin.relays.states.${r.state}`) }}
-        </span>
-        <span
-          v-if="r.state === 'requested' && r.follow_delivery"
-          class="relays__delivery"
-          :class="{
-            'relays__delivery--failed': r.follow_delivery.state === 'failed',
-          }"
-          :title="r.follow_delivery.last_error ?? undefined"
-        >
-          {{ deliveryLabel(r.follow_delivery) }}
-        </span>
-        <span class="relays__buttons">
+        <div class="relays__main">
+          <div class="relays__head">
+            <code class="relays__url">{{ r.inbox_url }}</code>
+            <span
+              class="relays__state"
+              :class="{
+                'relays__state--accepted': r.state === 'accepted',
+                'relays__state--rejected': r.state === 'rejected',
+              }"
+            >
+              {{ t(`admin.relays.states.${r.state}`) }}
+            </span>
+          </div>
+          <span
+            v-if="r.state === 'requested' && r.follow_delivery"
+            class="relays__delivery"
+            :class="{
+              'relays__delivery--failed': r.follow_delivery.state === 'failed',
+            }"
+            :title="r.follow_delivery.last_error ?? undefined"
+          >
+            {{ deliveryLabel(r.follow_delivery) }}
+          </span>
+        </div>
+        <div class="relays__buttons">
           <Button
             v-if="r.state !== 'accepted'"
             variant="secondary"
@@ -162,7 +166,7 @@ async function remove() {
           >
             {{ t("admin.relays.remove") }}
           </Button>
-        </span>
+        </div>
       </li>
     </ul>
     <p v-if="error" class="relays__error" role="alert">{{ error }}</p>
@@ -195,25 +199,46 @@ async function remove() {
   list-style: none;
   margin: 0;
   padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
 }
+/* One card per relay: the URL gets the card's full width (the old
+   single flex row squeezed it to a character per line once the
+   delivery hint and buttons grew), the buttons stack on the right. */
 .relays__item {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: var(--space-3);
-  padding: var(--space-3) 0;
-  border-top: 1px solid var(--border);
+  padding: var(--space-3);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.relays__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.relays__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 .relays__url {
-  flex: 1;
   min-width: 0;
   word-break: break-all;
   font-size: var(--font-sm, 0.8125rem);
 }
 .relays__state {
+  flex-shrink: 0;
   font-size: var(--text-xs);
   padding: 0 var(--space-2);
   border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
   background: var(--bg-raised);
   color: var(--text-muted);
 }
@@ -232,8 +257,11 @@ async function remove() {
   color: var(--danger);
 }
 .relays__buttons {
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   gap: var(--space-2);
+  flex-shrink: 0;
 }
 .relays__status {
   color: var(--text-muted);

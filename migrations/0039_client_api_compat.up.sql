@@ -1,4 +1,4 @@
--- Migration 0039: storage for the Mastodon/Pleroma client
+-- Epic 26, migration 0039: storage for the Mastodon/Pleroma client
 -- API surface that mobile apps (Moshidon, the official Mastodon app)
 -- hit on every session — timeline markers, push subscriptions, edit
 -- history, featured tags, conversation mutes, notification policy.

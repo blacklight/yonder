@@ -217,6 +217,38 @@ describe("SettingsPage preference groups", () => {
       filter_languages: ["de", "ar", "es"],
     });
   });
+
+  it("patches the auto-delete thresholds, empty field as null", async () => {
+    useAuthStore().setToken("tok");
+    const spy = mockApi({
+      theme: "system",
+      accent: null,
+      auto_delete_min_favourites: 10,
+      auto_delete_min_reblogs: null,
+      email_notifications: {},
+    });
+    const { wrapper } = mountWith(SettingsPage);
+    await flushPromises();
+
+    const rowFor = (label: string) =>
+      wrapper.findAll(".settings__row").find((r) => r.text().includes(label))!;
+    const favourites = rowFor("favourites").get<HTMLInputElement>(
+      'input[type="number"]',
+    );
+    // Stored 10 seeds the input; empty boosts input means "no threshold".
+    expect(favourites.element.value).toBe("10");
+    await favourites.setValue("25");
+    await rowFor("boosts").get("button").trigger("click");
+    await flushPromises();
+
+    const patchCall = spy.mock.calls.find(
+      (c) => (c[1]?.method ?? "") === "PATCH",
+    )!;
+    expect(JSON.parse(patchCall[1]!.body as string)).toEqual({
+      auto_delete_min_favourites: 25,
+      auto_delete_min_reblogs: null,
+    });
+  });
 });
 
 describe("SettingsPage accent picker", () => {

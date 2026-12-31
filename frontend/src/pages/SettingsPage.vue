@@ -28,6 +28,8 @@ const accentInput = ref(theme.accent.value ?? "");
 const accentInvalid = ref(false);
 const filterLanguagesInput = ref("");
 const scheduledDaysInput = ref("0");
+const autoDeleteMinFavouritesInput = ref<string | number>("");
+const autoDeleteMinReblogsInput = ref<string | number>("");
 const quoteAuthorizations = ref<QuoteAuthorization[]>([]);
 const quoteAuthorizationError = ref("");
 const confirmingQuoteRevocation = ref<string | null>(null);
@@ -173,6 +175,30 @@ async function saveScheduledDays() {
   notifySaved();
 }
 
+// An empty field means "no threshold" (`null`); anything typed is clamped
+// into the server's 0–1,000,000 range so the input never shows an
+// out-of-range value the PATCH would reject. `v-model` on a number
+// input hands us a number, an emptied one a string — accept both.
+function parseThresholdInput(raw: string | number): number | null {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  return Math.max(0, Math.min(1_000_000, Math.trunc(Number(text) || 0)));
+}
+
+async function saveAutoDeleteThresholds() {
+  if (!auth.isLoggedIn) return;
+  const favourites = parseThresholdInput(autoDeleteMinFavouritesInput.value);
+  const reblogs = parseThresholdInput(autoDeleteMinReblogsInput.value);
+  autoDeleteMinFavouritesInput.value =
+    favourites === null ? "" : String(favourites);
+  autoDeleteMinReblogsInput.value = reblogs === null ? "" : String(reblogs);
+  await settings.patch({
+    auto_delete_min_favourites: favourites,
+    auto_delete_min_reblogs: reblogs,
+  });
+  notifySaved();
+}
+
 const HEX6 = /^#?[0-9a-f]{6}$/i;
 
 // <input type="color"> only speaks #rrggbb — fall back to the brand
@@ -246,6 +272,12 @@ onMounted(async () => {
     scheduledDaysInput.value = String(
       settings.settings?.scheduled_deletion_days ?? 0,
     );
+    const minFavourites = settings.settings?.auto_delete_min_favourites ?? null;
+    autoDeleteMinFavouritesInput.value =
+      minFavourites === null ? "" : String(minFavourites);
+    const minReblogs = settings.settings?.auto_delete_min_reblogs ?? null;
+    autoDeleteMinReblogsInput.value =
+      minReblogs === null ? "" : String(minReblogs);
     await loadQuoteAuthorizations();
   } catch {
     // Listing is best-effort while auth lands fully in epic 25.
@@ -800,6 +832,47 @@ onMounted(async () => {
                 </div>
                 <small class="settings__hint">{{
                   t("settings.scheduledDeletionHint")
+                }}</small>
+              </div>
+            </div>
+            <div class="settings__row settings__row--top">
+              <span>{{ t("settings.autoDeleteMinFavourites") }}</span>
+              <div class="settings__stack">
+                <input
+                  v-model="autoDeleteMinFavouritesInput"
+                  type="number"
+                  min="0"
+                  class="settings__days-input"
+                  :aria-label="t('settings.autoDeleteMinFavourites')"
+                  @keydown.enter.prevent="saveAutoDeleteThresholds"
+                />
+                <small class="settings__hint">{{
+                  t("settings.autoDeleteThresholdHint")
+                }}</small>
+              </div>
+            </div>
+            <div class="settings__row settings__row--top">
+              <span>{{ t("settings.autoDeleteMinBoosts") }}</span>
+              <div class="settings__stack">
+                <div class="settings__days">
+                  <input
+                    v-model="autoDeleteMinReblogsInput"
+                    type="number"
+                    min="0"
+                    class="settings__days-input"
+                    :aria-label="t('settings.autoDeleteMinBoosts')"
+                    @keydown.enter.prevent="saveAutoDeleteThresholds"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    @click="saveAutoDeleteThresholds"
+                  >
+                    {{ t("settings.save") }}
+                  </Button>
+                </div>
+                <small class="settings__hint">{{
+                  t("settings.autoDeleteThresholdHint")
                 }}</small>
               </div>
             </div>

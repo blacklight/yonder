@@ -5291,6 +5291,16 @@ export interface components {
        * @description Auto-delete posts after N days (`0`/`null` = never).
        */
       scheduled_deletion_days?: number | null;
+      /**
+       * Format: int32
+       * @description Keep posts with at least N favourites when auto-deleting old posts (`null` = no threshold).
+       */
+      auto_delete_min_favourites?: number | null;
+      /**
+       * Format: int32
+       * @description Keep posts with at least N boosts when auto-deleting old posts (`null` = no threshold).
+       */
+      auto_delete_min_reblogs?: number | null;
       /** @description Show which app authored a post. */
       show_app_display?: boolean | null;
       /** @description `light`/`dark`/`system` (`null` = system). */

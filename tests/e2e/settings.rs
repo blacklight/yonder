@@ -240,6 +240,8 @@ async fn fresh_account_reports_bootstrap_defaults() {
     assert_eq!(s["accent"], Value::Null);
     assert_eq!(s["block_stranger_notifications"], false);
     assert_eq!(s["scheduled_deletion_days"], 0);
+    assert_eq!(s["auto_delete_min_favourites"], Value::Null);
+    assert_eq!(s["auto_delete_min_reblogs"], Value::Null);
     assert_eq!(s["show_app_display"], true);
     assert_eq!(s["include_public_posts_in_search"], true);
     assert_eq!(s["directory_opt_in"], true);
@@ -388,6 +390,8 @@ async fn yonder_settings_set_read_unset() {
             "accent": "#A1B2C3",
             "block_stranger_notifications": true,
             "scheduled_deletion_days": 30,
+            "auto_delete_min_favourites": 10,
+            "auto_delete_min_reblogs": 0,
             "show_app_display": false,
             "include_public_posts_in_search": false,
             "directory_opt_in": false,
@@ -411,6 +415,9 @@ async fn yonder_settings_set_read_unset() {
     assert_eq!(body["accent"], "#a1b2c3");
     assert_eq!(body["block_stranger_notifications"], true);
     assert_eq!(body["scheduled_deletion_days"], 30);
+    // `0` is a real threshold (keep posts with none), not "off".
+    assert_eq!(body["auto_delete_min_favourites"], 10);
+    assert_eq!(body["auto_delete_min_reblogs"], 0);
     assert_eq!(body["show_app_display"], false);
     assert_eq!(body["include_public_posts_in_search"], false);
     assert_eq!(body["directory_opt_in"], false);
@@ -453,6 +460,8 @@ async fn yonder_settings_set_read_unset() {
             "accent": null,
             "block_stranger_notifications": null,
             "scheduled_deletion_days": null,
+            "auto_delete_min_favourites": null,
+            "auto_delete_min_reblogs": null,
             "show_app_display": null,
             "include_public_posts_in_search": null,
             "directory_opt_in": null,
@@ -475,6 +484,8 @@ async fn yonder_settings_set_read_unset() {
     assert_eq!(body["accent"], Value::Null);
     assert_eq!(body["block_stranger_notifications"], false);
     assert_eq!(body["scheduled_deletion_days"], 0);
+    assert_eq!(body["auto_delete_min_favourites"], Value::Null);
+    assert_eq!(body["auto_delete_min_reblogs"], Value::Null);
     assert_eq!(body["show_app_display"], true);
     assert_eq!(body["include_public_posts_in_search"], true);
     assert_eq!(body["directory_opt_in"], true);
@@ -516,6 +527,12 @@ async fn settings_validation_errors() {
         json!({"scheduled_deletion_days": -1}),
         json!({"scheduled_deletion_days": 3651}),
         json!({"scheduled_deletion_days": "soon"}),
+        json!({"auto_delete_min_favourites": -1}),
+        json!({"auto_delete_min_favourites": 1_000_001}),
+        json!({"auto_delete_min_favourites": "many"}),
+        json!({"auto_delete_min_reblogs": -1}),
+        json!({"auto_delete_min_reblogs": 1_000_001}),
+        json!({"auto_delete_min_reblogs": 1.5}),
         json!({"cw_always_expand": "yes"}),
         json!({"block_stranger_notifications": 1}),
         json!({"filter_languages": "it"}),

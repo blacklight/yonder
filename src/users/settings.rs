@@ -11,10 +11,11 @@
 //! `indexable`); everything else writes through the yonder setter.
 //!
 //! NULL is a meaningful state for `locale`, `theme`, `accent`,
-//! `default_language` and `scheduled_deletion_days`: the column stays
-//! NULL while the user has not chosen, and reads resolve the effective
-//! value (system language via `Accept-Language`, `theme = system`,
-//! `0` deletion days).
+//! `default_language`, `scheduled_deletion_days` and the auto-delete
+//! keep thresholds: the column stays NULL while the user has not
+//! chosen, and reads resolve the effective value (system language via
+//! `Accept-Language`, `theme = system`, `0` deletion days, no
+//! threshold).
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +30,11 @@ pub use crate::i18n::SUPPORTED_LOCALES;
 /// Upper bound for `scheduled_deletion_days` (BOOTSTRAP gives none;
 /// the epic-10 plan fixes 10 years). `0` means "never".
 pub const MAX_SCHEDULED_DELETION_DAYS: i32 = 3650;
+
+/// Upper bound for the auto-delete keep thresholds — an abuse cap,
+/// mirroring [`MAX_SCHEDULED_DELETION_DAYS`]. NULL means "no
+/// threshold", so `0` here is a real (keep-everything) value.
+pub const MAX_AUTO_DELETE_THRESHOLD: i32 = 1_000_000;
 
 /// `filter_languages` array bound — a cap against abuse, not a UI limit.
 pub const MAX_FILTER_LANGUAGES: usize = 100;
@@ -302,6 +308,17 @@ pub fn validate_deletion_days(days: i64) -> Result<i32> {
     Ok(days as i32)
 }
 
+/// Keep-threshold validation for the auto-delete sweep: a post with at
+/// least this many favourites/boosts is kept.
+pub fn validate_auto_delete_threshold(v: i64) -> Result<i32> {
+    if !(0..=MAX_AUTO_DELETE_THRESHOLD as i64).contains(&v) {
+        return Err(Error::Validation(format!(
+            "auto-delete threshold must be between 0 and {MAX_AUTO_DELETE_THRESHOLD}"
+        )));
+    }
+    Ok(v as i32)
+}
+
 /// Conservative BCP-47 shape: alpha primary subtag, alphanumeric
 /// subtags. Full validation is unnecessary — the value feeds a filter
 /// list, not a locale resolver.
@@ -459,6 +476,10 @@ pub struct UserSettings {
     pub block_stranger_notifications: bool,
     /// NULL in storage resolves to `0` (never).
     pub scheduled_deletion_days: i32,
+    /// Keep thresholds for the auto-delete sweep: a post with at least
+    /// this many favourites/boosts is kept. NULL = no threshold.
+    pub auto_delete_min_favourites: Option<i32>,
+    pub auto_delete_min_reblogs: Option<i32>,
     pub theme: Option<String>,
     pub accent: Option<String>,
     pub locale: Option<String>,
@@ -483,6 +504,7 @@ pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
                 u.indexable, u.include_public_posts_in_search, \
                 u.show_app_display, u.cw_always_expand, \
                 u.block_stranger_notifications, u.scheduled_deletion_days, \
+                u.auto_delete_min_favourites, u.auto_delete_min_reblogs, \
                 u.theme, u.accent, u.locale, u.frontend, u.filter_languages, \
                 u.email_notif_follow, u.email_notif_follow_request, \
                 u.email_notif_reblog, u.email_notif_favourite, \
@@ -513,6 +535,8 @@ pub async fn load(pool: &PgPool, user_id: i64) -> Result<UserSettings> {
         scheduled_deletion_days: row
             .get::<Option<i32>, _>("scheduled_deletion_days")
             .unwrap_or(0),
+        auto_delete_min_favourites: row.get("auto_delete_min_favourites"),
+        auto_delete_min_reblogs: row.get("auto_delete_min_reblogs"),
         theme: row.get("theme"),
         accent: row.get("accent"),
         locale: row.get("locale"),
@@ -564,6 +588,8 @@ impl UserSettings {
             "frontend": self.frontend,
             "block_stranger_notifications": self.block_stranger_notifications,
             "scheduled_deletion_days": self.scheduled_deletion_days,
+            "auto_delete_min_favourites": self.auto_delete_min_favourites,
+            "auto_delete_min_reblogs": self.auto_delete_min_reblogs,
             "show_app_display": self.show_app_display,
             "include_public_posts_in_search": self.include_public_posts_in_search,
             "directory_opt_in": self.directory_opt_in,
@@ -641,6 +667,8 @@ pub struct SettingsPatch {
     pub frontend: Patch<String>,
     pub block_stranger_notifications: Patch<bool>,
     pub scheduled_deletion_days: Patch<i32>,
+    pub auto_delete_min_favourites: Patch<Option<i32>>,
+    pub auto_delete_min_reblogs: Patch<Option<i32>>,
     pub show_app_display: Patch<bool>,
     pub include_public_posts_in_search: Patch<bool>,
     pub directory_opt_in: Patch<bool>,
@@ -672,6 +700,29 @@ fn patch_i32(body: &Value, key: &str) -> Result<Patch<i32>> {
                 .as_i64()
                 .ok_or_else(|| Error::Validation(format!("{key} must be an integer")))?;
             Ok(Patch::Set(validate_deletion_days(days)?))
+        }
+        _ => Err(Error::Validation(format!(
+            "{key} must be an integer or null"
+        ))),
+    }
+}
+
+/// Nullable-column variant of [`patch_i32`]: absent → Unset, `null` →
+/// Reset (clears to NULL, there is no non-NULL default), number →
+/// validated `Set(Some(_))`.
+fn patch_nullable_i32(
+    body: &Value,
+    key: &str,
+    validate: fn(i64) -> Result<i32>,
+) -> Result<Patch<Option<i32>>> {
+    match body.get(key) {
+        None => Ok(Patch::Unset),
+        Some(Value::Null) => Ok(Patch::Reset),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| Error::Validation(format!("{key} must be an integer")))?;
+            Ok(Patch::Set(Some(validate(v)?)))
         }
         _ => Err(Error::Validation(format!(
             "{key} must be an integer or null"
@@ -757,6 +808,8 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
             | "frontend"
             | "block_stranger_notifications"
             | "scheduled_deletion_days"
+            | "auto_delete_min_favourites"
+            | "auto_delete_min_reblogs"
             | "show_app_display"
             | "include_public_posts_in_search"
             | "directory_opt_in"
@@ -872,6 +925,16 @@ pub fn parse_patch(config: &Config, body: &Value) -> Result<SettingsPatch> {
         reply_policy,
         block_stranger_notifications: patch_bool(body, "block_stranger_notifications")?,
         scheduled_deletion_days: patch_i32(body, "scheduled_deletion_days")?,
+        auto_delete_min_favourites: patch_nullable_i32(
+            body,
+            "auto_delete_min_favourites",
+            validate_auto_delete_threshold,
+        )?,
+        auto_delete_min_reblogs: patch_nullable_i32(
+            body,
+            "auto_delete_min_reblogs",
+            validate_auto_delete_threshold,
+        )?,
         show_app_display: patch_bool(body, "show_app_display")?,
         include_public_posts_in_search: patch_bool(body, "include_public_posts_in_search")?,
         directory_opt_in: patch_bool(body, "directory_opt_in")?,
@@ -899,7 +962,8 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
     let user = sqlx::query(
         "SELECT indexable, include_public_posts_in_search, show_app_display, \
                 cw_always_expand, block_stranger_notifications, \
-                scheduled_deletion_days, theme, accent, locale, frontend, \
+                scheduled_deletion_days, auto_delete_min_favourites, \
+                auto_delete_min_reblogs, theme, accent, locale, frontend, \
                 filter_languages, email_notif_follow, \
                 email_notif_follow_request, email_notif_reblog, \
                 email_notif_favourite, email_notif_mention, email_notif_quote \
@@ -994,6 +1058,8 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
         || !patch.frontend.is_unset()
         || !patch.block_stranger_notifications.is_unset()
         || !patch.scheduled_deletion_days.is_unset()
+        || !patch.auto_delete_min_favourites.is_unset()
+        || !patch.auto_delete_min_reblogs.is_unset()
         || !patch.show_app_display.is_unset()
         || !patch.include_public_posts_in_search.is_unset()
         || !patch.cw_always_expand.is_unset()
@@ -1014,6 +1080,8 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
                     email_notif_reblog = $13, email_notif_favourite = $14, \
                     email_notif_mention = $15, email_notif_quote = $16, \
                     frontend = $17, \
+                    auto_delete_min_favourites = $18, \
+                    auto_delete_min_reblogs = $19, \
                     updated_at = now() WHERE id = $1",
         )
         .bind(auth.user_id)
@@ -1096,6 +1164,18 @@ pub async fn save(db: &PgPool, auth: &AuthContext, patch: &SettingsPatch) -> Res
                 .frontend
                 .clone()
                 .resolve_nullable(user.get("frontend")),
+        )
+        .bind(
+            patch
+                .auto_delete_min_favourites
+                .clone()
+                .resolve_nullable(user.get("auto_delete_min_favourites")),
+        )
+        .bind(
+            patch
+                .auto_delete_min_reblogs
+                .clone()
+                .resolve_nullable(user.get("auto_delete_min_reblogs")),
         )
         .execute(&mut *tx)
         .await?;
@@ -1201,5 +1281,45 @@ mod tests {
             Patch::Set(vec!["it".to_string(), "de-at".to_string()])
         );
         assert_eq!(patch.email_notifications.unwrap().follow, Patch::Set(true));
+    }
+
+    #[test]
+    fn parse_patch_auto_delete_thresholds() {
+        let config = Config::default();
+        let patch = parse_patch(
+            &config,
+            &json!({
+                "auto_delete_min_favourites": 0,
+                "auto_delete_min_reblogs": MAX_AUTO_DELETE_THRESHOLD,
+            }),
+        )
+        .unwrap();
+        assert_eq!(patch.auto_delete_min_favourites, Patch::Set(Some(0)));
+        assert_eq!(
+            patch.auto_delete_min_reblogs,
+            Patch::Set(Some(MAX_AUTO_DELETE_THRESHOLD))
+        );
+
+        for bad in [1_000_001i64, -1] {
+            assert!(parse_patch(&config, &json!({ "auto_delete_min_favourites": bad })).is_err());
+            assert!(parse_patch(&config, &json!({ "auto_delete_min_reblogs": bad })).is_err());
+        }
+        assert!(parse_patch(&config, &json!({ "auto_delete_min_favourites": "x" })).is_err());
+        assert!(parse_patch(&config, &json!({ "auto_delete_min_reblogs": "x" })).is_err());
+
+        let reset = parse_patch(
+            &config,
+            &json!({
+                "auto_delete_min_favourites": null,
+                "auto_delete_min_reblogs": null,
+            }),
+        )
+        .unwrap();
+        assert_eq!(reset.auto_delete_min_favourites, Patch::Reset);
+        assert_eq!(reset.auto_delete_min_reblogs, Patch::Reset);
+
+        let absent = parse_patch(&config, &json!({})).unwrap();
+        assert_eq!(absent.auto_delete_min_favourites, Patch::Unset);
+        assert_eq!(absent.auto_delete_min_reblogs, Patch::Unset);
     }
 }

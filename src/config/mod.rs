@@ -1448,6 +1448,10 @@ pub struct ContentConfig {
     /// Cron expression enqueueing due scheduled status deletions
     /// (`users.scheduled_deletion_days`). Set to `""` to disable.
     pub scheduled_deletion_sweep_schedule: Option<String>,
+    /// Cron expression stamping already-old posts of users with
+    /// `scheduled_deletion_days > 0` into the scheduled-deletion
+    /// pipeline (retroactive auto-delete). Set to `""` to disable.
+    pub auto_delete_sweep_schedule: Option<String>,
 }
 
 impl Default for ContentConfig {
@@ -1478,6 +1482,7 @@ impl Default for ContentConfig {
             link_preview_cache_hours: 24,
             scheduled_status_sweep_schedule: Some("0 * * * *".to_string()),
             scheduled_deletion_sweep_schedule: Some("0 * * * *".to_string()),
+            auto_delete_sweep_schedule: Some("0 4 * * *".to_string()),
         }
     }
 }

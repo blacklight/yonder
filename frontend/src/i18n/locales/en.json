@@ -105,6 +105,9 @@
     "scheduledDeletion": "Delete posts automatically after",
     "scheduledDeletionUnit": "days",
     "scheduledDeletionHint": "0 disables scheduled deletion (max 3650 days).",
+    "autoDeleteMinFavourites": "Keep posts with at least this many favourites",
+    "autoDeleteMinBoosts": "Keep posts with at least this many boosts",
+    "autoDeleteThresholdHint": "Minimum interactions for a post to be kept when auto-deleting old posts; leave empty for no threshold.",
     "save": "Save",
     "saved": "Saved",
     "postType": "Default post type"

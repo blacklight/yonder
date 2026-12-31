@@ -195,9 +195,21 @@ pub enum JobCommand {
     /// Tombstone statuses due for scheduled deletion.
     ///
     /// Payload: `{"status_id": <id>}` deletes one status; `{}` sweeps
-    /// every due row.
+    /// every due row. A per-status run re-checks the auto-delete keep
+    /// rules first — a stamped post the rules now keep is skipped and
+    /// its stamp cleared instead of tombstoned; add `"force": true`
+    /// (`--payload '{"status_id": <id>, "force": true}'`) to bypass
+    /// that re-check.
     #[command(name = "status_deletion")]
     StatusDeletion(JobArgs),
+    /// Stamp already-old posts of users with a `scheduled_deletion_days`
+    /// setting into the scheduled-deletion pipeline (retroactive
+    /// auto-delete).
+    ///
+    /// Payload: `{}` — normally cron-driven through
+    /// `content.auto_delete_sweep_schedule`.
+    #[command(name = "auto_delete_posts_sweep")]
+    AutoDeletePostsSweep(JobArgs),
     /// Delete unattached media uploads past the retention window.
     ///
     /// Payload: `{}`.
@@ -372,6 +384,7 @@ impl JobCommand {
             Self::ScheduledStatusPublish(a) => (JobKind::ScheduledStatusPublish, a),
             Self::FetchLinkPreview(a) => (JobKind::FetchLinkPreview, a),
             Self::StatusDeletion(a) => (JobKind::StatusDeletion, a),
+            Self::AutoDeletePostsSweep(a) => (JobKind::AutoDeletePostsSweep, a),
             Self::CleanupOrphanMedia(a) => (JobKind::CleanupOrphanMedia, a),
             Self::FollowEvent(a) => (JobKind::FollowEvent, a),
             Self::TimelineFanOut(a) => (JobKind::TimelineFanOut, a),

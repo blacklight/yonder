@@ -13,6 +13,7 @@ mod account_management;
 mod activitypub;
 mod admin;
 mod auth;
+mod auto_delete;
 mod cli;
 mod client_compat;
 mod collections;

@@ -22,6 +22,7 @@ lives under the `yonder` extension object.
 | Accent color | `users.accent` | yonder settings (`accent`) |
 | Stranger notifications | `users.block_stranger_notifications` | yonder settings |
 | Scheduled deletion (days) | `users.scheduled_deletion_days` | yonder settings |
+| Auto-delete keep thresholds | `users.auto_delete_min_favourites`, `users.auto_delete_min_reblogs` | yonder settings |
 | App display | `users.show_app_display` | yonder settings |
 | Public posts in search | `users.include_public_posts_in_search` | yonder settings |
 | Directory opt-in | `accounts.directory_opt_in` | yonder settings |
@@ -83,6 +84,10 @@ numbers are 422. Highlights:
 - `filter_languages`: up to 100 BCP-47-ish tags, lowercased and
   deduplicated — *not* limited to the UI set.
 - `scheduled_deletion_days`: integer 0–3650 (0/NULL = never).
+- `auto_delete_min_favourites` / `auto_delete_min_reblogs`: integer
+  0–1,000,000 or `null` (no threshold). While set, the auto-delete
+  sweep keeps posts whose `favourites_count`/`reblogs_count` has
+  reached the threshold.
 - `default_content_type` / `source.content_type`: `text/plain` or
   `text/markdown` (lowercased; NULL resolves to the instance
   `content.default_post_content_type`).
@@ -99,6 +104,33 @@ numbers are 422. Highlights:
 - `email_notifications`: `follow` (default false), `follow_request`
   (true), `reblog` (false), `favourite` (false), `mention` (true),
   `quote` (true); partial objects merge, `null` resets all six.
+
+## Auto-deletion of old posts
+
+`scheduled_deletion_days` ("delete posts automatically after N days",
+0/NULL = off) is retroactive: a daily sweep
+(`content.auto_delete_sweep_schedule`, default `0 4 * * *`, `""`
+disables) stamps every eligible post older than N days into
+`statuses.scheduled_deletion_at`, and the existing hourly deletion
+sweep tombstones them through the normal delete pipeline (media
+reclamation, search de-index, federated `Delete`). New posts are
+stamped at creation time as before.
+
+A post is kept while any of these hold:
+
+- it is pinned by its author;
+- it is bookmarked by a local account, or sits in a local account's
+  collection, or in a remote collection a local account follows;
+- its AP object type is `Article` (long-form posts survive retention);
+- `favourites_count` has reached `auto_delete_min_favourites` (when
+  set) or `reblogs_count` has reached `auto_delete_min_reblogs`
+  (when set) — each threshold independent, `null` = no threshold.
+
+Boosts, direct messages, remote posts and already-tombstoned rows are
+never candidates. The keep rules are re-evaluated when the deletion
+job runs, so a post that gained interactions (or whose author raised
+the age or disabled the setting) is skipped and unstamped instead of
+deleted. Backlogs drain oldest-first, batched and capped per sweep.
 
 ## Language resolution
 

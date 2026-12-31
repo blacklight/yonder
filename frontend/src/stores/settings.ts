@@ -30,6 +30,8 @@ interface YonderSettings {
   directory_opt_in?: boolean;
   include_public_posts_in_search?: boolean;
   scheduled_deletion_days?: number;
+  auto_delete_min_favourites?: number | null;
+  auto_delete_min_reblogs?: number | null;
   [key: string]: unknown;
 }
 

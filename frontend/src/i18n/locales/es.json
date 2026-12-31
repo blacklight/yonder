@@ -105,6 +105,9 @@
     "scheduledDeletion": "Eliminar publicaciones automáticamente después de",
     "scheduledDeletionUnit": "días",
     "scheduledDeletionHint": "0 desactiva la eliminación programada (máx. 3650 días).",
+    "autoDeleteMinFavourites": "Conservar las publicaciones con al menos este número de favoritos",
+    "autoDeleteMinBoosts": "Conservar las publicaciones con al menos este número de impulsos",
+    "autoDeleteThresholdHint": "Interacciones mínimas para conservar una publicación al eliminar publicaciones antiguas; déjalo vacío para no aplicar ningún umbral.",
     "save": "Guardar",
     "saved": "Guardado",
     "postType": "Tipo de publicación predeterminado"

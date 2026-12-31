@@ -117,6 +117,12 @@ pub struct SettingsPatchSchema {
     pub block_stranger_notifications: Option<bool>,
     /// Auto-delete posts after N days (`0`/`null` = never).
     pub scheduled_deletion_days: Option<i32>,
+    /// Keep posts with at least N favourites when auto-deleting old
+    /// posts (`null` = no threshold).
+    pub auto_delete_min_favourites: Option<i32>,
+    /// Keep posts with at least N boosts when auto-deleting old posts
+    /// (`null` = no threshold).
+    pub auto_delete_min_reblogs: Option<i32>,
     /// Show which app authored a post.
     pub show_app_display: Option<bool>,
     /// Include public posts in search results.

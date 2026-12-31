@@ -102,6 +102,10 @@ pub async fn start(config: &Config, dispatcher: &Dispatcher) -> Result<JobSchedu
             JobKind::StatusDeletion,
         ),
         (
+            config.content.auto_delete_sweep_schedule.as_deref(),
+            JobKind::AutoDeletePostsSweep,
+        ),
+        (
             config.media.orphan_cleanup_schedule.as_deref(),
             JobKind::CleanupOrphanMedia,
         ),

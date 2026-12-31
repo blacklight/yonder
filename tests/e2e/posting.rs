@@ -3979,6 +3979,22 @@ async fn scheduled_deletion_tombstones() {
     .execute(&env.state.db)
     .await
     .unwrap();
+    // The stamp marks the auto-delete origin, so the deletion-time
+    // re-check needs the setting enabled and the post old enough —
+    // the state a due stamp implies in the real sweep flow.
+    sqlx::query(
+        "UPDATE users SET scheduled_deletion_days = 1 \
+         WHERE account_id = (SELECT account_id FROM statuses WHERE id = $1)",
+    )
+    .bind(id)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE statuses SET created_at = now() - interval '10 days' WHERE id = $1")
+        .bind(id)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
     StatusDeletionJob::new(ctx(&env.state).ap.clone())
         .run(
             &JobContext {

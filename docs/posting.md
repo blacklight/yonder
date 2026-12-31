@@ -126,6 +126,18 @@ sweep (`content.scheduled_status_sweep_schedule`) re-enqueues due rows
 `statuses.scheduled_deletion_at` the same way
 (`content.scheduled_deletion_sweep_schedule`).
 
+Retroactive deletion of posts older than a user's
+`scheduled_deletion_days` is a second sweep
+(`content.auto_delete_sweep_schedule`, default daily): it stamps
+eligible old posts — minus the keep rules documented in
+[settings.md](settings.md) — with
+`scheduled_deletion_at = created_at + days`, so the hourly sweep
+drains a backlog oldest-first, batched and capped per run. The
+per-status deletion job re-checks the keep rules against the author's
+*current* settings before tombstoning and unstamps kept posts;
+`yonder run-job status_deletion --payload '{"status_id": N,
+"force": true}'` bypasses that re-check.
+
 ## Events
 
 `post_type=event` turns a status into an event (FEP-8a8e): the status

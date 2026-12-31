@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## Unreleased
+
+### Added
+
+- `settings`: Retroactive auto-deletion of old posts — the per-user
+  `scheduled_deletion_days` setting now also sweeps already-old posts
+  (daily cron `content.auto_delete_sweep_schedule`, default
+  `0 4 * * *`), stamping eligible rows into the existing
+  `scheduled_deletion_at` pipeline so deletion stays batched and
+  federates a normal `Delete`. Keep rules spare pinned posts, posts
+  bookmarked by or collected by local accounts, long-form `Article`
+  posts, and posts whose favourites/boosts counts reach the new
+  optional `auto_delete_min_favourites`/`auto_delete_min_reblogs`
+  thresholds (yonder settings, `null` = no threshold). Boosts, direct
+  messages and remote posts are never candidates, and the deletion
+  job re-checks the keep rules against the author's current settings
+  before tombstoning.
+
 ## 1.1.4
 
 ### Added

@@ -226,6 +226,10 @@ pub enum JobKind {
     /// Tombstone one status due for scheduled deletion, or sweep due
     /// ones (epic 12, `users.scheduled_deletion_days`).
     StatusDeletion,
+    /// Stamp already-old posts of opted-in users into the
+    /// scheduled-deletion pipeline (retroactive auto-delete,
+    /// `content.auto_delete_sweep_schedule`).
+    AutoDeletePostsSweep,
     /// Delete unattached media uploads past the retention window
     /// (epic 12).
     CleanupOrphanMedia,
@@ -335,6 +339,7 @@ impl JobKind {
         JobKind::ScheduledStatusPublish,
         JobKind::FetchLinkPreview,
         JobKind::StatusDeletion,
+        JobKind::AutoDeletePostsSweep,
         JobKind::CleanupOrphanMedia,
         JobKind::InstanceStatsRefresh,
         JobKind::FollowEvent,
@@ -388,6 +393,7 @@ impl JobKind {
             JobKind::ScheduledStatusPublish => "scheduled_status_publish",
             JobKind::FetchLinkPreview => "fetch_link_preview",
             JobKind::StatusDeletion => "status_deletion",
+            JobKind::AutoDeletePostsSweep => "auto_delete_posts_sweep",
             JobKind::CleanupOrphanMedia => "cleanup_orphan_media",
             JobKind::InstanceStatsRefresh => "instance_stats_refresh",
             JobKind::FollowEvent => "follow_event",
@@ -465,6 +471,7 @@ impl JobKind {
             | JobKind::CleanupOrphanMedia
             | JobKind::AuditLogCleanup
             | JobKind::ImportSweep
+            | JobKind::AutoDeletePostsSweep
             | JobKind::CollectionFollowersSweep
             | JobKind::CollectionPullRefresh
             | JobKind::DeleteMediaObject => Queue::Cleanup,

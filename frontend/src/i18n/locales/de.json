@@ -105,6 +105,9 @@
     "scheduledDeletion": "Beiträge automatisch löschen nach",
     "scheduledDeletionUnit": "Tagen",
     "scheduledDeletionHint": "0 deaktiviert die geplante Löschung (max. 3650 Tage).",
+    "autoDeleteMinFavourites": "Beiträge mit mindestens dieser Anzahl an Favoriten behalten",
+    "autoDeleteMinBoosts": "Beiträge mit mindestens dieser Anzahl an Boosts behalten",
+    "autoDeleteThresholdHint": "Mindestanzahl an Interaktionen, damit ein Beitrag beim automatischen Löschen alter Beiträge behalten wird; leer lassen für keinen Schwellenwert.",
     "save": "Speichern",
     "saved": "Gespeichert",
     "postType": "Standard-Beitragstyp"

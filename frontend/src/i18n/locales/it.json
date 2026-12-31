@@ -105,6 +105,9 @@
     "scheduledDeletion": "Elimina automaticamente i post dopo",
     "scheduledDeletionUnit": "giorni",
     "scheduledDeletionHint": "0 disattiva l'eliminazione programmata (max 3650 giorni).",
+    "autoDeleteMinFavourites": "Conserva i post con almeno questo numero di preferiti",
+    "autoDeleteMinBoosts": "Conserva i post con almeno questo numero di condivisioni",
+    "autoDeleteThresholdHint": "Interazioni minime per conservare un post durante l'eliminazione dei post vecchi; lascia vuoto per non applicare alcuna soglia.",
     "save": "Salva",
     "saved": "Salvato",
     "postType": "Tipo di post predefinito"

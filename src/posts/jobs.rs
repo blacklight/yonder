@@ -26,6 +26,14 @@ const SWEEP_BATCH: i64 = 200;
 
 /// `JobKind::StatusDeletion` — `{status_id}` tombstones one status;
 /// `{}` sweeps and enqueues every due row.
+///
+/// A per-status run re-checks the auto-delete keep rules when the row
+/// carries a `scheduled_deletion_at` stamp (the auto-delete origin —
+/// only the posting pipeline and the sweep write it): a post the
+/// current settings keep is skipped and its stamp cleared instead of
+/// tombstoned, unless the payload carries `"force": true` (the CLI's
+/// admin path). Manual API deletes never set the stamp, so they
+/// tombstone unconditionally as before.
 pub struct StatusDeletionJob {
     ap: Option<ApContext>,
 }
@@ -46,7 +54,28 @@ impl JobHandler for StatusDeletionJob {
                 // Idempotent: a tombstoned/foreign row is a no-op.
                 if let Some(status) = super::load_any(&post_ctx.db, id).await? {
                     if !status.tombstone {
-                        super::create::tombstone(&post_ctx, &status).await?;
+                        // The stamp is not part of `StatusRow` — read
+                        // it separately; only stamped (auto-delete
+                        // origin) rows go through the re-check.
+                        let stamped: Option<Option<chrono::DateTime<chrono::Utc>>> =
+                            sqlx::query_scalar(
+                                "SELECT scheduled_deletion_at FROM statuses WHERE id = $1",
+                            )
+                            .bind(id)
+                            .fetch_optional(&post_ctx.db)
+                            .await?;
+                        let forced = payload
+                            .get("force")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let skip = !forced
+                            && stamped.flatten().is_some()
+                            && super::auto_delete::should_skip(&post_ctx.db, &status).await?;
+                        if skip {
+                            super::auto_delete::clear_stamp(&post_ctx.db, id).await?;
+                        } else {
+                            super::create::tombstone(&post_ctx, &status).await?;
+                        }
                     }
                 }
                 Ok(())
@@ -114,6 +143,10 @@ impl JobHandler for CleanupOrphanMediaJob {
 /// Register this epic's handlers (called by [`crate::posts::register_jobs`]).
 pub(crate) fn register(registry: &mut crate::jobs::Registry, ap: Option<&ApContext>) {
     registry.register(JobKind::StatusDeletion, StatusDeletionJob::new(ap.cloned()));
+    registry.register(
+        JobKind::AutoDeletePostsSweep,
+        super::auto_delete::AutoDeletePostsSweepJob,
+    );
     registry.register(JobKind::CleanupOrphanMedia, CleanupOrphanMediaJob);
     registry.register(
         JobKind::CleanupRemoteActivities,
